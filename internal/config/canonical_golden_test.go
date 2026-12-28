@@ -29,6 +29,8 @@ import (
 // body. Do not silently regenerate: the whole point of this test is to
 // make the drift visible in review.
 
+// Media-policy fixtures resolve image admission, metadata removal and SVG defaults
+// explicitly, distinguishing them from the earlier nil/empty projection.
 const (
 	// goldenHashDefaults pins CanonicalPolicyHash for a freshly
 	// constructed Defaults() config, post-ApplyDefaults + Validate.
@@ -455,7 +457,35 @@ const (
 	// Re-bumped when GitHub package registries gained a compiled Basic
 	// audience, RubyGems gained Bearer, and the container-registry JWT
 	// gained a bearer audience for ghcr.io.
-	goldenHashDefaults = "57cf6ccb637f0070db5dd5f05ac563991a8758217d1107071b57ec0820dff92d"
+	// Re-bumped for the RFC 9110 section 4.1 default URI size (8000 octets).
+	// Bound to compiled API endpoint carriers and the Api-Key sensitive header.
+	// Re-bumped when the Anthropic audience admitted its documented Bearer carrier.
+	// Re-bumped for the structured Discord Gateway carrier and the publisher SDK Together host.
+	// Re-bumped when the built-in Anthropic API Key pattern's credential
+	// audience added platform.claude.com and mcp-proxy.anthropic.com
+	// (Claude Code first-party credential endpoints). The default
+	// pattern corpus is part of the canonical policy view.
+	// Re-bumped for the compiled sign-in bearer carrier on the JWT pattern.
+	// Re-bumped when the default corpus added Bedrock and Heroku patterns and
+	// widened the Slack and Vault patterns.
+	// Re-bumped when the Vault service body became base64url with a
+	// case-insensitive prefix, matching the published token example.
+	// Re-bumped for request_policy.on_undecodable_encoding: a body in a
+	// coding the request-policy path does not decode is blocked by default,
+	// separate from on_parse_error. The field is present in Defaults().
+	// Bumped for the shipped Google route ID-only path-entropy scope.
+	// Bumped for the boundary-preserving canonical card candidate grammar.
+	// CardBareAction is included in the effective DLP policy identity.
+	// Re-bumped for the Google OAuth coding-client audience hosts.
+	// Re-bumped when Memory Persistence Directive and Memory Persistence
+	// Clause left the default response corpus. The pattern set is part of
+	// the canonical policy view, so ph moves.
+	// Re-bumped when Instruction Downgrade left the default response patterns.
+	// Bumped for the two Microsoft Graph drive ID slots.
+	// Re-bumped for the forwarded-header ignore defaults: three end-to-end
+	// carriers now receive full inspection in all mode.
+	// Re-bumped for Extended Private Key Base58Check validation (validator: xprv).
+	goldenHashDefaults = "15b859d0990dc9a4ae27450d7728a3e5f04bb7be69301fdb4297014d023d4cc5"
 
 	// goldenHashRichConfig pins the hash for goldenRichYAML loaded via
 	// config.Load, post-ApplyDefaults + Validate. Covers a broad,
@@ -695,7 +725,26 @@ const (
 	// Re-bumped for the Azure SAS Token ReleaseGrantSAS audience; see
 	// goldenHashDefaults above. The rich fixture inherits the default DLP
 	// pattern set, so the hash shifts in lockstep.
-	goldenHashRichConfig = "3dfb5e4b36f15a3e20559aa5650e5a6f1695dfbf98af6935a2730d99c43483a4"
+	// Bound to the narrowed compiled credential audiences and carriers.
+	// Re-bumped with goldenHashDefaults for compiled credential-audience metadata.
+	// Re-bumped when the built-in Anthropic API Key pattern's credential
+	// audience added platform.claude.com and mcp-proxy.anthropic.com
+	// (Claude Code first-party credential endpoints). The default
+	// pattern corpus is part of the canonical policy view.
+	// Re-bumped with goldenHashDefaults for the sign-in bearer carrier.
+	// Re-bumped with goldenHashDefaults for the Bedrock, Heroku, and Vault corpus change.
+	// Re-bumped with goldenHashDefaults for the Vault service base64url body.
+	// Re-bumped for request_policy.on_undecodable_encoding. The rich fixture
+	// omits request_policy, so ApplyDefaults fills the new field.
+	// Re-bumped with goldenHashDefaults for the canonical card grammar.
+	// Re-bumped with goldenHashDefaults for Google OAuth audience hosts.
+	// Re-bumped with goldenHashDefaults when the memory-persistence response
+	// patterns left the default corpus. The rich fixture inherits that corpus.
+	// Re-bumped with goldenHashDefaults when Instruction Downgrade left the
+	// default response patterns. The rich fixture inherits that set.
+	// Re-bumped with goldenHashDefaults for the forwarded-header ignore defaults.
+	// Re-bumped with goldenHashDefaults for Extended Private Key validator: xprv.
+	goldenHashRichConfig = "747346c00ebf048472a5aa3870b9d16037e177cc57d8c816962f643b403c9a39"
 )
 
 // goldenRichYAML is the canonical fixture for goldenHashRichConfig. It
@@ -1225,6 +1274,16 @@ func loadGoldenConfig(t *testing.T, yamlSrc string) *Config {
 	return cfg
 }
 
+// policyHashGoldenHint is appended to every policy-hash golden failure. The
+// goldens pin different inputs and stay independent, but one new or changed
+// default config field usually moves all of them.
+const policyHashGoldenHint = "\n\nPolicy hashes are pinned in four places that move separately. Check each:\n" +
+	"  internal/config/canonical_golden_test.go (goldenHashDefaults, goldenHashRichConfig, TestCanonicalPolicyHash_NewToolAdmissionVocabularyGolden)\n" +
+	"  internal/config/dlp_keywords_test.go (TestDLPKeywordsLegacyPolicyHashGolden)\n" +
+	"  internal/config/taint_form_fields_test.go (TestTaintFormFieldsCloneAndCanonicalPolicyHash)\n" +
+	"  internal/proxy/testdata/decision-inventory-policy.golden.jsonl\n" +
+	"    regenerate: go test ./internal/proxy -run '^TestDecisionInventory$' -update-decision-inventory"
+
 // TestCanonicalPolicyHash_GoldenDefaults pins the canonical hash of
 // the out-of-the-box Defaults() config. Any drift in this value after
 // a refactor means Defaults() or a component of policySemanticView
@@ -1238,7 +1297,7 @@ func TestCanonicalPolicyHash_GoldenDefaults(t *testing.T) {
 	}
 	got := cfg.computeCanonicalPolicyHash()
 	if got != goldenHashDefaults {
-		t.Errorf("Defaults() canonical hash drifted.\n  want %s\n  got  %s\n\nIf this is an intentional policy-semantics change, update goldenHashDefaults and document the bump in the PR body.", goldenHashDefaults, got)
+		t.Errorf("Defaults() canonical hash drifted.\n  want %s\n  got  %s\n\nIf this is an intentional policy-semantics change, update goldenHashDefaults and document the bump in the PR body.%s", goldenHashDefaults, got, policyHashGoldenHint)
 	}
 }
 
@@ -1250,7 +1309,7 @@ func TestCanonicalPolicyHash_GoldenRichConfig(t *testing.T) {
 	cfg := loadGoldenConfig(t, goldenRichYAML)
 	got := cfg.computeCanonicalPolicyHash()
 	if got != goldenHashRichConfig {
-		t.Errorf("rich-config canonical hash drifted.\n  want %s\n  got  %s\n\nIf this is an intentional policy-semantics change, update goldenHashRichConfig and document the bump in the PR body.", goldenHashRichConfig, got)
+		t.Errorf("rich-config canonical hash drifted.\n  want %s\n  got  %s\n\nIf this is an intentional policy-semantics change, update goldenHashRichConfig and document the bump in the PR body.%s", goldenHashRichConfig, got, policyHashGoldenHint)
 	}
 }
 
@@ -1264,19 +1323,23 @@ func TestCanonicalPolicyHash_NewToolAdmissionVocabularyGolden(t *testing.T) {
 		admission string
 		wantHash  string
 	}{
-		// These YAML fixtures reflect both the inherited shipped blocklist and
-		// the compiled Authorization-only Google credential audience policy, and
-		// the GitLab native token headers in the default sensitive headers.
-		// the compiled Authorization-only Google credential audience policy and the
-		// JWT Token URL-query audience.
-		{name: "admit remains warn", admission: NewToolAdmit, wantHash: "e9b56ac324d2bfb7bfe7e7d642c206e2ee08e6a88646e09b57ef155960e9e4b3"},
-		{name: "withhold remains block", admission: NewToolWithhold, wantHash: "568505b4feef4d0ab453316c46f31cf4848629dd536b9786d90ea8886e6d96f0"},
+		// These fixtures inherit the default credential audiences and sensitive
+		// headers, including Api-Key. The hashes include the structured Discord
+		// Gateway carrier, the publisher SDK Together host and the JWT sign-in
+		// bearer carrier, matching the default and rich-config goldens above.
+		// They inherit the RFC 9110 default URI limit of 8000 octets.
+		// Rebaselined when the memory-persistence response patterns left the
+		// default corpus. These fixtures inherit that corpus.
+		// Re-bumped when Instruction Downgrade left the default response patterns.
+		// Re-bumped when Extended Private Key gained Base58Check validator: xprv.
+		{name: "admit remains warn", admission: NewToolAdmit, wantHash: "b50c56fbb06f5601c5ce622c2e784af6547b4979fbfa22c8763a12cfcb0d45b1"},
+		{name: "withhold remains block", admission: NewToolWithhold, wantHash: "10235738e55eb9244fb3f09977394fad5b8c1233ca3ab41c38e4f7910ca4dbf6"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			cfg := loadGoldenConfig(t, "mcp_tool_scanning:\n  enabled: true\n  action: warn\n  detect_drift: true\n  new_tool_admission: "+tt.admission+"\n")
 			if got := cfg.computeCanonicalPolicyHash(); got != tt.wantHash {
-				t.Errorf("new-tool admission canonical hash drifted: want %s, got %s", tt.wantHash, got)
+				t.Errorf("new-tool admission canonical hash drifted: want %s, got %s%s", tt.wantHash, got, policyHashGoldenHint)
 			}
 		})
 	}

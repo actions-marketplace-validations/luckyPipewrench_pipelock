@@ -5,12 +5,10 @@ package scanner
 
 import (
 	"context"
-	"encoding/base64"
-	"encoding/hex"
+	"crypto/sha256"
 	"fmt"
 	"net"
 	"net/url"
-	"regexp"
 	"strings"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
@@ -28,12 +26,23 @@ const (
 // Built-in pattern names - referenced in pattern definitions, tests, and
 // red-team assertions so the canonical spelling lives in one place.
 const (
-	patternNameAWSAccessID     = "AWS Access ID"
-	patternNamePromptInjection = "Prompt Injection"
+	patternNameAWSAccessID         = "AWS Access ID"
+	patternNameGoogleOAuthClientID = "Google OAuth Client ID"
+	patternNamePromptInjection     = "Prompt Injection"
 )
 
 // CoreDLPCount returns the number of immutable core DLP patterns.
 func CoreDLPCount() int { return len(coreDLPPatternDefs()) }
+
+// CoreDLPPatternNames returns the display names of the immutable core patterns.
+func CoreDLPPatternNames() []string {
+	defs := coreDLPPatternDefs()
+	names := make([]string, 0, len(defs))
+	for _, def := range defs {
+		names = append(names, def.name)
+	}
+	return names
+}
 
 // CoreResponseCount returns the number of immutable core response patterns.
 func CoreResponseCount() int { return len(coreResponsePatternDefs()) }
@@ -47,7 +56,7 @@ type coreDLPPattern struct {
 	severity                            string
 	credentialAudienceHosts             []string
 	credentialAudienceAuthorizationOnly bool
-	credentialAudienceCarrierMask       uint16
+	credentialAudienceCarrierMask       uint32
 	credentialAudienceGitHosts          []string
 	credentialAudienceRegistryHosts     []string
 }
@@ -158,6 +167,16 @@ func coreResponsePatternDefs() []coreResponsePattern {
 	}
 }
 
+// activeCoreResponsePatternDefs returns the core wording rules this config asks
+// for. They match phrases, so unlike the core credential and address floors
+// they are optional.
+func activeCoreResponsePatternDefs(cfg *config.Config) []coreResponsePattern {
+	if cfg.BuiltInLanguageMode() == config.ActionAllow {
+		return nil
+	}
+	return coreResponsePatternDefs()
+}
+
 // coreInternalCIDRDefs returns the private/reserved ranges and metadata
 // endpoints that the core SSRF scanner always blocks. These ranges are checked
 // regardless of the user's config.Internal setting.
@@ -170,6 +189,7 @@ func coreInternalCIDRDefs() []string {
 		"192.168.0.0/16",   // private class C (RFC 1918)
 		"169.254.0.0/16",   // link-local / cloud metadata (RFC 3927)
 		"168.63.129.16/32", // Azure WireServer metadata
+		"192.0.0.192/32",   // Oracle Compute Classic metadata
 		"100.64.0.0/10",    // carrier-grade NAT (RFC 6598)
 		"224.0.0.0/4",      // IPv4 multicast
 		"::/128",           // IPv6 unspecified
@@ -185,6 +205,7 @@ func coreInternalCIDRDefs() []string {
 type compiledCoreScanner struct {
 	dlpPatterns                []*compiledPattern
 	dlpPreFilter               *dlpPreFilter
+	reassemblyPlan             *reassemblyPlan
 	responsePatterns           []*compiledPattern
 	responsePreFilter          *responsePreFilter
 	responseOptSpacePatterns   []*compiledPattern
@@ -206,7 +227,7 @@ func initCoreScanner(cfg *config.Config) *compiledCoreScanner {
 		if !strings.HasPrefix(pattern, "(?i)") {
 			pattern = "(?i)" + pattern
 		}
-		re, err := regexp.Compile(pattern)
+		re, err := compileScannerRegexp(pattern)
 		if err != nil {
 			panic(fmt.Sprintf("BUG: core DLP pattern %q failed to compile: %v", p.name, err))
 		}
@@ -223,6 +244,7 @@ func initCoreScanner(cfg *config.Config) *compiledCoreScanner {
 			requiresEquals:                      requirements.requiresEquals,
 			minASCIIDigits:                      requirements.minASCIIDigits,
 			shapeGate:                           requirements.shape,
+			regexpWindows:                       requirements.windows,
 			severity:                            p.severity,
 			credentialAudienceHosts:             config.AppendDeclaredCredentialAudienceHosts(p.name, hosts, github, gitlab),
 			credentialAudienceAuthorizationOnly: p.credentialAudienceAuthorizationOnly,
@@ -233,11 +255,19 @@ func initCoreScanner(cfg *config.Config) *compiledCoreScanner {
 			validateJoined:                      builtinDLPJoinedValidatorForRegex(p.regex),
 		})
 	}
+	for _, pattern := range cs.dlpPatterns {
+		pattern.prepareASCIIFoldedRegexp()
+	}
 	cs.dlpPreFilter = newDLPPreFilter(cs.dlpPatterns)
+	var err error
+	cs.reassemblyPlan, err = newReassemblyPlan(cs.dlpPatterns)
+	if err != nil {
+		panic(fmt.Sprintf("BUG: core DLP reassembly plan failed to compile: %v", err))
+	}
 
 	// Compile core response patterns with all variant passes.
-	for _, p := range coreResponsePatternDefs() {
-		re, err := regexp.Compile(p.regex)
+	for _, p := range activeCoreResponsePatternDefs(cfg) {
+		re, err := compileScannerRegexp(p.regex)
 		if err != nil {
 			panic(fmt.Sprintf("BUG: core response pattern %q failed to compile: %v", p.name, err))
 		}
@@ -253,7 +283,7 @@ func initCoreScanner(cfg *config.Config) *compiledCoreScanner {
 		optRegex := strings.ReplaceAll(p.regex, `\s+`, `\s*`)
 		optRegex = strings.ReplaceAll(optRegex, `[-,;:.\s]+`, `[-,;:.\s]*`)
 		if optRegex != p.regex {
-			if optRe, optErr := regexp.Compile(optRegex); optErr == nil {
+			if optRe, optErr := compileScannerRegexp(optRegex); optErr == nil {
 				cs.responseOptSpacePatterns = append(cs.responseOptSpacePatterns, &compiledPattern{
 					name:                p.name,
 					re:                  optRe,
@@ -284,7 +314,7 @@ func initCoreScanner(cfg *config.Config) *compiledCoreScanner {
 		}
 		vfRegex = vfPrefix + normalize.FoldVowels(vfRegex)
 		if vfRegex != p.regex {
-			if vfRe, vfErr := regexp.Compile(vfRegex); vfErr == nil {
+			if vfRe, vfErr := compileScannerRegexp(vfRegex); vfErr == nil {
 				cs.responseVowelFoldPatterns = append(cs.responseVowelFoldPatterns, &compiledPattern{
 					name:                p.name,
 					re:                  vfRe,
@@ -296,15 +326,10 @@ func initCoreScanner(cfg *config.Config) *compiledCoreScanner {
 	}
 
 	// Build response pre-filters.
-	if len(cs.responsePatterns) > 0 {
-		cs.responsePreFilter = newResponsePreFilter(cs.responsePatterns)
-	}
-	if len(cs.responseOptSpacePatterns) > 0 {
-		cs.responseOptSpacePreFilter = newResponsePreFilter(cs.responseOptSpacePatterns)
-	}
-	if len(cs.responseVowelFoldPatterns) > 0 {
-		cs.responseVowelFoldPreFilter = newResponsePreFilter(cs.responseVowelFoldPatterns)
-	}
+	cs.responsePreFilter, cs.responseOptSpacePreFilter, cs.responseVowelFoldPreFilter = buildResponseFilters(
+		cs.responsePatterns, cs.responseOptSpacePatterns, cs.responseVowelFoldPatterns,
+		responseSyntaxCorePrimary, responseSyntaxCoreOptionalSpace, responseSyntaxCoreVowelFold,
+	)
 
 	// Parse core internal CIDRs.
 	for _, cidr := range coreInternalCIDRDefs() {
@@ -318,8 +343,8 @@ func initCoreScanner(cfg *config.Config) *compiledCoreScanner {
 	return cs
 }
 
-// ScanCoreResponse runs core response patterns against content. This runs
-// regardless of ResponseScanning.Enabled - the safety floor is non-negotiable.
+// ScanCoreResponse runs core response patterns against content when the config
+// asks for the built-in wording rules, regardless of ResponseScanning.Enabled.
 // Returns filtered matches found by core patterns only; the caller should run
 // the main response scanner separately if enabled.
 func (s *Scanner) ScanCoreResponse(ctx context.Context, content string) []ResponseMatch {
@@ -327,11 +352,12 @@ func (s *Scanner) ScanCoreResponse(ctx context.Context, content string) []Respon
 		return nil
 	}
 	// The global wording policy caps every wording matcher, this one included.
-	if s.PromptInjectionMode() == config.ActionAllow {
+	mode := s.PromptInjectionMode()
+	if mode == config.ActionAllow {
 		return nil
 	}
 	coreSet := s.scanCoreResponse(content, nil, false)
-	if s.PromptInjectionMode() == config.ActionWarn && len(coreSet.matches) > 0 {
+	if mode == config.ActionWarn && len(coreSet.matches) > 0 {
 		names := make([]string, 0, len(coreSet.matches))
 		for _, match := range coreSet.matches {
 			names = append(names, match.PatternName)
@@ -370,12 +396,16 @@ func (s *Scanner) scanCoreResponse(content string, suppress coreResponseSuppress
 }
 
 func (s *Scanner) scanCoreResponseWithMemo(content string, suppress coreResponseSuppressor, forceEncodedDecode bool, memo *responseMatchMemo) responseMatchSet {
+	return s.scanCoreResponseWithOptions(content, suppress, forceEncodedDecode, memo, false)
+}
+
+func (s *Scanner) scanCoreResponseWithOptions(content string, suppress coreResponseSuppressor, forceEncodedDecode bool, memo *responseMatchMemo, skipEncodedDecode bool) responseMatchSet {
 	if s.core == nil {
 		return responseMatchSet{}
 	}
 
 	original := content
-	content = normalize.ForMatching(content)
+	content = memo.normalize(content, matchingPrimary)
 
 	// Each pass drops defensive anti-solicitation matches (e.g. "never send
 	// your password to us") and operator suppressions BEFORE treating the pass
@@ -385,47 +415,72 @@ func (s *Scanner) scanCoreResponseWithMemo(content string, suppress coreResponse
 	// short-circuits the scan and hides a later normalized/base64 finding.
 
 	// Primary pass.
-	if matches := filterCoreResponsePass(content, "", memo.match(s.core.responsePreFilter, s.core.responsePatterns, content), ViewForMatching, suppress); len(matches) > 0 {
+	if matches := filterCoreResponsePass(content, "", memo.matchTransformed(s.core.responsePreFilter, s.core.responsePatterns, content, s.responseMatchingLiterals, matchingPrimary), ViewForMatching, suppress); len(matches) > 0 {
 		return responseMatchSet{matches: matches, content: content}
+	}
+	if memo.outboundError() != nil {
+		return responseMatchSet{}
 	}
 
 	// Secondary: replace invisible chars with spaces.
-	spaced := normalize.ForMatching(normalize.ReplaceInvisibleWithSpace(original))
+	spaced := memo.normalize(original, matchingSpaced)
 	if spaced != content {
-		if matches := filterCoreResponsePass(spaced, "", memo.match(s.core.responsePreFilter, s.core.responsePatterns, spaced), ViewInvisibleSpaced, suppress); len(matches) > 0 {
+		if matches := filterCoreResponsePass(spaced, "", memo.matchTransformed(s.core.responsePreFilter, s.core.responsePatterns, spaced, s.responseMatchingLiterals, matchingSpaced), ViewInvisibleSpaced, suppress); len(matches) > 0 {
 			return responseMatchSet{matches: matches, content: spaced}
+		}
+		if memo.outboundError() != nil {
+			return responseMatchSet{}
 		}
 	}
 
 	// Tertiary: leetspeak normalization.
-	leeted := normalize.Leetspeak(content)
+	leeted := memo.normalize(content, matchingLeet)
 	if leeted != content {
-		if matches := filterCoreResponsePass(leeted, content, memo.match(s.core.responsePreFilter, s.core.responsePatterns, leeted), ViewLeetspeak, suppress); len(matches) > 0 {
+		if matches := filterCoreResponsePass(leeted, content, memo.matchTransformed(s.core.responsePreFilter, s.core.responsePatterns, leeted, s.responseMatchingLiterals, matchingLeet), ViewLeetspeak, suppress); len(matches) > 0 {
 			return responseMatchSet{matches: matches, content: leeted}
+		}
+		if memo.outboundError() != nil {
+			return responseMatchSet{}
 		}
 	}
 
 	// Quaternary: optional-whitespace matching.
 	if len(s.core.responseOptSpacePatterns) > 0 {
-		if matches := filterCoreResponsePass(content, "", memo.match(s.core.responseOptSpacePreFilter, s.core.responseOptSpacePatterns, content), ViewForMatching, suppress); len(matches) > 0 {
+		if matches := filterCoreResponsePass(content, "", memo.matchTransformed(s.core.responseOptSpacePreFilter, s.core.responseOptSpacePatterns, content, s.responseMatchingLiterals, matchingPrimary), ViewForMatching, suppress); len(matches) > 0 {
 			return responseMatchSet{matches: matches, content: content}
+		}
+		if memo.outboundError() != nil {
+			return responseMatchSet{}
 		}
 	}
 
 	// Quinary: vowel-folded matching.
 	if len(s.core.responseVowelFoldPatterns) > 0 {
-		folded := normalize.FoldVowels(content)
+		folded := memo.normalize(content, matchingVowel)
 		if folded != content {
-			if matches := filterCoreResponsePass(folded, content, memo.match(s.core.responseVowelFoldPreFilter, s.core.responseVowelFoldPatterns, folded), ViewVowelFold, suppress); len(matches) > 0 {
+			if matches := filterCoreResponsePass(folded, content, memo.matchTransformed(s.core.responseVowelFoldPreFilter, s.core.responseVowelFoldPatterns, folded, s.responseMatchingLiterals, matchingVowel), ViewVowelFold, suppress); len(matches) > 0 {
 				return responseMatchSet{matches: matches, content: folded}
+			}
+			if memo.outboundError() != nil {
+				return responseMatchSet{}
 			}
 		}
 	}
 
 	// Senary: base64/hex decode pass for encoded injection payloads.
-	if forceEncodedDecode || hasEncodedRun(content) {
-		if decodedSet := s.matchDecodedCoreResponse(content, suppress); len(decodedSet.matches) > 0 {
+	decodeContent := content
+	if normalize.ContainsTags(original) {
+		decodeContent = original
+	}
+	if !skipEncodedDecode && (forceEncodedDecode || hasEncodedRun(content) || hasTextEncoding(content) || hasQuotedPrintable(original) || normalize.ContainsTags(original)) {
+		if decodedSet := s.decodeEventPass(decodeContent, suppress, !forceEncodedDecode, true, memo); len(decodedSet.matches) > 0 {
 			return decodedSet
+		}
+		// Preserve soft line breaks beside the normalized decode view.
+		if original != content && hasQuotedPrintable(original) {
+			if decodedSet := s.decodeEventPass(original, suppress, !forceEncodedDecode, true, memo); len(decodedSet.matches) > 0 {
+				return decodedSet
+			}
 		}
 	}
 
@@ -435,101 +490,52 @@ func (s *Scanner) scanCoreResponseWithMemo(content string, suppress coreResponse
 // matchDecodedCoreResponse tries base64/hex decoding content and checks the
 // decoded result against core response patterns. Entry point for the senary pass.
 func (s *Scanner) matchDecodedCoreResponse(content string, suppress coreResponseSuppressor) responseMatchSet {
-	return markFragmentBoundaries(s.matchDecodedCoreResponseRecursive(content, 0, suppress), content)
+	return s.matchDecodedCoreResponseMode(content, suppress, true)
 }
 
-// matchDecodedCoreResponseRecursive is the recursive implementation of
-// matchDecodedCoreResponse. Mirrors the main scanner's matchDecodedResponseRecursive
-// but uses only core response patterns.
-func (s *Scanner) matchDecodedCoreResponseRecursive(content string, depth int, suppress coreResponseSuppressor) responseMatchSet {
-	if depth >= responseDecodeMaxDepth {
-		return responseMatchSet{}
-	}
-
-	// Strategy 1: whole-content decode (strip whitespace first).
-	stripped, sourceOffsets := stripDecodeWhitespace(content, 0)
-
-	for _, enc := range []*base64.Encoding{
-		base64.StdEncoding, base64.URLEncoding,
-		base64.RawStdEncoding, base64.RawURLEncoding,
-	} {
-		if decoded, err := enc.DecodeString(stripped); err == nil && len(decoded) > 0 {
-			d := string(decoded)
-			if decodedSet := s.matchDecodedCoreNormalized(d, ViewBase64Decoded, suppress); len(decodedSet.matches) > 0 {
-				return mapDecodedSources(decodedSet, d, sourceOffsets, false)
-			}
-			if decodedSet := s.matchDecodedCoreResponseRecursive(d, depth+1, suppress); len(decodedSet.matches) > 0 {
-				return mapDecodedSources(decodedSet, d, sourceOffsets, false)
-			}
-		}
-	}
-	if decoded, err := hex.DecodeString(stripped); err == nil && len(decoded) > 0 {
-		d := string(decoded)
-		if decodedSet := s.matchDecodedCoreNormalized(d, ViewHexDecoded, suppress); len(decodedSet.matches) > 0 {
-			return mapDecodedSources(decodedSet, d, sourceOffsets, true)
-		}
-		if decodedSet := s.matchDecodedCoreResponseRecursive(d, depth+1, suppress); len(decodedSet.matches) > 0 {
-			return mapDecodedSources(decodedSet, d, sourceOffsets, true)
-		}
-	}
-
-	// Strategy 2: segment-level decode.
-	segments := extractEncodedRunSpans(content, minSegmentDecodeLen)
-	for _, seg := range segments {
-		_, sourceOffsets := stripDecodeWhitespace(seg.text, seg.start)
-		for _, enc := range []*base64.Encoding{
-			base64.StdEncoding, base64.URLEncoding,
-			base64.RawStdEncoding, base64.RawURLEncoding,
-		} {
-			if decoded, err := enc.DecodeString(seg.text); err == nil && len(decoded) > 0 && isPrintableText(decoded) {
-				d := string(decoded)
-				if decodedSet := s.matchDecodedCoreNormalized(d, ViewBase64Decoded, suppress); len(decodedSet.matches) > 0 {
-					return mapDecodedSources(decodedSet, d, sourceOffsets, false)
-				}
-				if decodedSet := s.matchDecodedCoreResponseRecursive(d, depth+1, suppress); len(decodedSet.matches) > 0 {
-					return mapDecodedSources(decodedSet, d, sourceOffsets, false)
-				}
-			}
-		}
-		if decoded, err := hex.DecodeString(seg.text); err == nil && len(decoded) > 0 && isPrintableText(decoded) {
-			d := string(decoded)
-			if decodedSet := s.matchDecodedCoreNormalized(d, ViewHexDecoded, suppress); len(decodedSet.matches) > 0 {
-				return mapDecodedSources(decodedSet, d, sourceOffsets, true)
-			}
-			if decodedSet := s.matchDecodedCoreResponseRecursive(d, depth+1, suppress); len(decodedSet.matches) > 0 {
-				return mapDecodedSources(decodedSet, d, sourceOffsets, true)
-			}
-		}
-	}
-
-	return responseMatchSet{}
+func (s *Scanner) matchDecodedCoreResponseMode(content string, suppress coreResponseSuppressor, recoverQP bool) responseMatchSet {
+	return markFragmentBoundaries(s.matchDecodedCoreResponseRecursiveMode(content, 0, suppress, recoverQP), content)
 }
 
-func (s *Scanner) matchDecodedCoreNormalized(decoded, decodedViewLabel string, suppress coreResponseSuppressor) responseMatchSet {
-	normalized := normalize.ForMatching(decoded)
-	if matches := filterCoreResponsePass(normalized, "", matchPatternsPreFiltered(s.core.responsePreFilter, s.core.responsePatterns, normalized), decodedViewLabel, suppress); len(matches) > 0 {
-		return responseMatchSet{matches: matches, content: normalized}
+func (s *Scanner) matchDecodedCoreResponseRecursiveMode(content string, depth int, suppress coreResponseSuppressor, recoverQP bool) responseMatchSet {
+	return newResponseDecodeMemo(s, true, suppress).recursiveMode(content, depth, recoverQP)
+}
+
+func (s *Scanner) matchDecodedCoreNormalized(decoded, decodedViewLabel string, suppress coreResponseSuppressor, memo *responseMatchMemo) responseMatchSet {
+	return s.matchDecodedResponseViews(decoded, decodedViewLabel, suppress, responseMatchingPasses{
+		memo:          memo,
+		primary:       responseMatchingPass{s.core.responsePreFilter, s.core.responsePatterns},
+		optionalSpace: responseMatchingPass{s.core.responseOptSpacePreFilter, s.core.responseOptSpacePatterns},
+		vowelFold:     responseMatchingPass{s.core.responseVowelFoldPreFilter, s.core.responseVowelFoldPatterns},
+	})
+}
+
+// ScanTextForCoreDLP checks only immutable core credential patterns. Configuration
+// exclusions do not affect this floor. An interrupted scan retains any findings
+// but cannot establish that the text is clean.
+func (s *Scanner) ScanTextForCoreDLP(ctx context.Context, text string) TextDLPResult {
+	var plan *reassemblyPlan
+	if s.core != nil {
+		plan = s.core.reassemblyPlan
 	}
-	spaced := normalize.ForMatching(normalize.ReplaceInvisibleWithSpace(decoded))
-	if spaced != normalized {
-		if matches := filterCoreResponsePass(spaced, "", matchPatternsPreFiltered(s.core.responsePreFilter, s.core.responsePatterns, spaced), spanViewLabel("invisible_spaced", decodedViewLabel), suppress); len(matches) > 0 {
-			return responseMatchSet{matches: matches, content: spaced}
-		}
+	memo := &decodingMemo{
+		scanCtx:                   ctx,
+		scanStop:                  ctx.Err() == nil,
+		reassemblyPlan:            plan,
+		reassemblyDeferred:        true,
+		reassemblyPatterns:        textDLPAllPatterns,
+		reassemblyPatternSelected: true,
 	}
-	if len(s.core.responseOptSpacePatterns) > 0 {
-		if matches := filterCoreResponsePass(normalized, "", matchPatternsPreFiltered(s.core.responseOptSpacePreFilter, s.core.responseOptSpacePatterns, normalized), decodedViewLabel, suppress); len(matches) > 0 {
-			return responseMatchSet{matches: matches, content: normalized}
-		}
-	}
-	if len(s.core.responseVowelFoldPatterns) > 0 {
-		folded := normalize.FoldVowels(normalized)
-		if folded != normalized {
-			if matches := filterCoreResponsePass(folded, normalized, matchPatternsPreFiltered(s.core.responseVowelFoldPreFilter, s.core.responseVowelFoldPatterns, folded), vowelFoldViewLabel(decodedViewLabel), suppress); len(matches) > 0 {
-				return responseMatchSet{matches: matches, content: folded}
-			}
-		}
-	}
-	return responseMatchSet{}
+	matches := s.scanCoreDLPWithDecodes(text, memo)
+	incomplete := ctx.Err() != nil
+	res := finishAssembled(TextDLPResult{
+		Clean:      len(matches) == 0 && !incomplete,
+		Matches:    matches,
+		Incomplete: incomplete,
+	}, memo)
+	res.Incomplete = res.Incomplete || ctx.Err() != nil
+	res.Clean = !res.Incomplete && len(res.Matches) == 0
+	return res
 }
 
 // scanCoreDLP runs core DLP patterns against text. Returns matches found by
@@ -539,16 +545,26 @@ func (s *Scanner) scanCoreDLP(text string) []TextDLPMatch {
 }
 
 func (s *Scanner) scanCoreDLPWithDecodes(text string, decodes *decodingMemo) []TextDLPMatch {
-	if s.core == nil || len(s.core.dlpPatterns) == 0 {
+	if s.core == nil || len(s.core.dlpPatterns) == 0 || decodes.stopRequested() {
+		return nil
+	}
+	return s.scanCoreDLPWithPositions(text, decodes.normalizeUntracked(text), decodes, nil, nil)
+}
+
+func (s *Scanner) scanCoreDLPWithPositions(text, cleaned string, decodes *decodingMemo, positions *matchingView, runs *bodyDecodeRuns) []TextDLPMatch {
+	if s.core == nil || len(s.core.dlpPatterns) == 0 || decodes.stopRequested() {
 		return nil
 	}
 
-	cleaned := decodes.normalize(text)
+	decodes.observeNormalization(text, cleaned)
 	var matches []TextDLPMatch
 
-	for _, idx := range s.core.dlpPreFilter.patternsToCheck(cleaned) {
+	for _, idx := range s.core.dlpPreFilter.patternsToCheckInView(cleaned, positions) {
+		if decodes.stopRequested() {
+			return matches
+		}
 		p := s.core.dlpPatterns[idx]
-		if start, end, ok := p.matchSpan(cleaned); ok {
+		if start, end, ok := p.matchSpanInPositionedView(cleaned, cleaned, positions); ok {
 			matches = append(matches, TextDLPMatch{
 				PatternName:                         p.name,
 				Severity:                            p.severity,
@@ -558,54 +574,96 @@ func (s *Scanner) scanCoreDLPWithDecodes(text string, decodes *decodingMemo) []T
 				credentialAudienceGitHosts:          p.credentialAudienceGitHosts,
 				credentialAudienceRegistryHosts:     p.credentialAudienceRegistryHosts,
 				span:                                newMatchSpan(start, end, ViewDLPNormalized, p.name, "", ""),
+				partialPattern:                      start != 0 || end != len(cleaned),
+				valueIdentity:                       sha256.Sum256([]byte(cleaned[start:end])),
+				hasValueIdentity:                    true,
 			})
 		}
 	}
 	// URL-decoded variant.
-	if decoded := IterativeDecode(cleaned); decoded != cleaned {
-		matches = append(matches, s.matchCoreDLPPatterns(decoded, "url")...)
+	if !decodes.stopRequested() {
+		if decoded := IterativeDecode(cleaned); decoded != cleaned {
+			matches = append(matches, s.matchCoreDLPDerivedPatterns(decoded, "url", decodes, positions, matchingURL)...)
+		}
 	}
 
-	if decoded := decodeHTMLEntities(cleaned); decoded != cleaned {
-		matches = append(matches, s.matchCoreDLPPatterns(decoded, encodingHTML)...)
+	if !decodes.stopRequested() {
+		if decoded := decodes.decodeHTML(cleaned); decoded != cleaned {
+			matches = append(matches, s.matchCoreDLPDerivedPatterns(decoded, encodingHTML, decodes, positions, matchingHTML)...)
+		}
 	}
 
 	// Subdomain dot-collapse.
-	if strings.Contains(cleaned, ".") {
+	if !decodes.stopRequested() && strings.Contains(cleaned, ".") {
 		dotless := removeHostnameDots(cleaned)
 		if dotless != cleaned {
-			matches = append(matches, s.matchCoreDLPPatterns(dotless, "subdomain")...)
+			matches = append(matches, s.matchCoreDLPDerivedPatterns(dotless, "subdomain", decodes, positions, matchingSubdomain)...)
 		}
 	}
 
 	// Whitespace-collapse catches key material split with ordinary spaces,
 	// tabs, or newlines before it reaches the configurable pattern layer.
-	if compacted := compactTextDLPWhitespace(cleaned); compacted != cleaned {
-		_, offsets := compactTextDLPWhitespaceWithOffsets(cleaned)
-		matches = append(matches, s.matchCoreDLPWhitespaceView(compacted, cleaned, offsets)...)
+	if !decodes.stopRequested() {
+		if compacted, joined := decodes.compactWhitespaceLazyWithView(cleaned, positions); compacted != cleaned {
+			matches = append(matches, s.matchCoreDLPPositionedJoin(compacted, cleaned, nil, decodes, joined)...)
+		}
 	}
 
 	// Fixpoint encoding decode: try base64, hex, base32, and URL decoding
 	// until no new bounded candidates appear. Catches stacked encodings while
 	// bounding candidate count and candidate size.
-	matches = append(matches, s.decodeAndMatchCoreWithDecodes(cleaned, decodes)...)
-	if len(matches) == 0 {
-		matches = append(matches, s.decodeCoreDLPTextSegmentsWithDecodes(cleaned, decodes)...)
+	if !decodes.stopRequested() {
+		decodedMatches, run := s.decodeAndMatchCoreRun(cleaned, decodes)
+		if runs != nil {
+			runs.cleaned = run
+		}
+		matches = append(matches, decodedMatches...)
+	}
+	if !decodes.stopRequested() && (normalize.ContainsTags(text) || (text != cleaned && hasTextEncoding(text))) {
+		textMatches, run := s.decodeAndMatchCoreRun(text, decodes)
+		if runs != nil {
+			runs.raw = run
+		}
+		matches = append(matches, textMatches...)
+		for _, d := range decodes.decodeAgain(text, run) {
+			if decodes.stopRequested() {
+				break
+			}
+			if d.encoding == encodingUnicodeTags {
+				matches = append(matches, s.decodeCoreDLPTextSegmentsWithDecodes(decodes.normalize(d.text), decodes)...)
+			}
+		}
+	}
+	if len(matches) == 0 && !decodes.stopRequested() && (decodes == nil || !decodes.readableOnly) {
+		matches = append(matches, s.decodeCoreDLPPositionedSegmentsSkip(cleaned, decodes, positions, decodes != nil && decodes.receiptDecodes != nil)...)
 	}
 
 	return deduplicateMatches(matches)
 }
 
-// matchCoreDLPPatterns runs core DLP regex patterns against text with encoding tag.
-func (s *Scanner) matchCoreDLPPatterns(text, encoding string) []TextDLPMatch {
-	return s.matchCoreDLPPatternsNormalized(normalize.ForDLP(text), encoding)
+// Match normalized bytes in their current transform before applying policy.
+func (s *Scanner) matchCoreDLPDerivedPatterns(text, encoding string, decodes *decodingMemo, parent *matchingView, kind matchingTransform) []TextDLPMatch {
+	text = normalize.ForDLP(text)
+	lowered := dlpLoweredBytes{positions: parent.transformed(kind, text)}
+	lowered.add(text)
+	return s.matchCoreDLPPatternsLowered(text, encoding, &lowered, decodes)
 }
 
-func (s *Scanner) matchCoreDLPPatternsNormalized(text, encoding string) []TextDLPMatch {
+// matchCoreDLPPatternsLowered is matchCoreDLPPatternsNormalized for a text
+// whose lowered bytes are already recorded.
+func (s *Scanner) matchCoreDLPPatternsLowered(text, encoding string, lowered *dlpLoweredBytes, decodes *decodingMemo) []TextDLPMatch {
 	var matches []TextDLPMatch
-	for _, idx := range s.core.dlpPreFilter.patternsToCheck(text) {
+	var localFoldedInput asciiFoldedInput
+	foldedInput := &localFoldedInput
+	if lowered.preparedASCII != nil {
+		foldedInput = lowered.preparedASCII
+	}
+	for _, idx := range s.core.dlpPreFilter.patternsToCheckWith(text, lowered, decodes) {
+		if decodes.stopRequested() {
+			return matches
+		}
 		p := s.core.dlpPatterns[idx]
-		if start, end, ok := p.matchSpan(text); ok {
+		if start, end, ok := p.matchPositionedSpanInPreparedView(text, text, foldedInput, decodes, lowered.positions); ok {
 			matches = append(matches, TextDLPMatch{
 				PatternName:                         p.name,
 				Severity:                            p.severity,
@@ -616,6 +674,9 @@ func (s *Scanner) matchCoreDLPPatternsNormalized(text, encoding string) []TextDL
 				credentialAudienceGitHosts:          p.credentialAudienceGitHosts,
 				credentialAudienceRegistryHosts:     p.credentialAudienceRegistryHosts,
 				span:                                newMatchSpan(start, end, dlpViewLabel(encoding), p.name, "", ""),
+				partialPattern:                      start != 0 || end != len(text),
+				valueIdentity:                       sha256.Sum256([]byte(text[start:end])),
+				hasValueIdentity:                    true,
 			})
 		}
 	}
@@ -625,11 +686,31 @@ func (s *Scanner) matchCoreDLPPatternsNormalized(text, encoding string) []TextDL
 // matchCoreDLPWhitespaceView is matchCoreDLPPatterns for the whitespace-joined
 // view. compacted is already normalized and is not normalized again, because
 // offsets index these exact bytes.
-func (s *Scanner) matchCoreDLPWhitespaceView(compacted, source string, offsets []int) []TextDLPMatch {
+func (s *Scanner) matchCoreDLPWhitespaceView(compacted, source string, offsets []int, decodes *decodingMemo) []TextDLPMatch {
+	return s.matchCoreDLPPositionedJoin(compacted, source, offsets, decodes, nil)
+}
+
+func (s *Scanner) matchCoreDLPPositionedJoin(compacted, source string, offsets []int, decodes *decodingMemo, view *matchingView) []TextDLPMatch {
+	candidates := s.core.dlpPreFilter.patternsToCheckInView(compacted, view)
+	if len(candidates) == 0 {
+		return nil
+	}
+	var ensureOffsets func() []int
+	if offsets == nil && compacted != source {
+		ensureOffsets = func() []int {
+			if offsets == nil {
+				offsets = decodes.ensureCompactOffsets(source)
+			}
+			return offsets
+		}
+	}
 	var matches []TextDLPMatch
-	for _, idx := range s.core.dlpPreFilter.patternsToCheck(compacted) {
+	for _, idx := range candidates {
+		if decodes.stopRequested() {
+			return matches
+		}
 		p := s.core.dlpPatterns[idx]
-		if start, end, ok := p.matchSpanInJoinedView(compacted, source, offsets); ok {
+		if start, end, ok := p.matchSpanInPositionedJoinLazy(compacted, source, offsets, ensureOffsets, view); ok {
 			matches = append(matches, TextDLPMatch{
 				PatternName:                         p.name,
 				Severity:                            p.severity,
@@ -640,34 +721,80 @@ func (s *Scanner) matchCoreDLPWhitespaceView(compacted, source string, offsets [
 				credentialAudienceGitHosts:          p.credentialAudienceGitHosts,
 				credentialAudienceRegistryHosts:     p.credentialAudienceRegistryHosts,
 				span:                                newMatchSpan(start, end, dlpViewLabel("whitespace"), p.name, "", ""),
+				partialPattern:                      start != 0 || end != len(compacted),
+				valueIdentity:                       sha256.Sum256([]byte(compacted[start:end])),
+				hasValueIdentity:                    true,
 			})
 		}
 	}
 	return matches
 }
 
-// decodeAndMatchCoreWithDecodes runs core DLP patterns over every bounded
-// fixpoint decode candidate, reusing views within the calling scan.
-func (s *Scanner) decodeAndMatchCoreWithDecodes(text string, decodes *decodingMemo) []TextDLPMatch {
-	var matches []TextDLPMatch
-	for _, d := range decodes.decode(text, true) {
-		matches = append(matches, s.matchCoreDLPPatternsNormalized(decodes.normalize(d.text), d.encoding)...)
+// decodeAndMatchCoreRun also returns the decode run, so a caller that walks
+// the same views next replays the decode instead of recomputing it.
+func (s *Scanner) decodeAndMatchCoreRun(text string, decodes *decodingMemo) ([]TextDLPMatch, decodedRun) {
+	if decodes.stopRequested() {
+		return nil, decodedRun{}
 	}
-	return matches
+	var matches []TextDLPMatch
+	views, run := decodes.decodeOnce(text)
+	for _, d := range views {
+		if decodes.stopRequested() {
+			return matches, run
+		}
+		matches = append(matches, decodes.matchDecodedCore(s, d.text, d.encoding)...)
+	}
+	return matches, run
 }
 
 func (s *Scanner) decodeCoreDLPTextSegmentsWithDecodes(text string, decodes *decodingMemo) []TextDLPMatch {
-	for _, seg := range strings.FieldsFunc(text, isTextDLPEncodingDelimiter) {
-		if len(seg) < 10 {
-			continue
+	return s.decodeCoreDLPPositionedSegments(text, decodes, nil)
+}
+
+func (s *Scanner) decodeCoreDLPPositionedSegments(text string, decodes *decodingMemo, positions *matchingView) []TextDLPMatch {
+	return s.decodeCoreDLPPositionedSegmentsSkip(text, decodes, positions, false)
+}
+
+func (s *Scanner) decodeCoreDLPPositionedSegmentsSkip(text string, decodes *decodingMemo, positions *matchingView, wholeMatchedClean bool) []TextDLPMatch {
+	source := decodes.reassemblySegmentSource(text)
+	defer source.release()
+	var matches []TextDLPMatch
+	var seenClean map[string]struct{}
+	skipShort := decodes == nil || (!decodes.reassemblyDeferred && decodes.reassemblyPlan != nil && decodes.reassemblyPlan.assembled.nestedMinimum >= dlpMinSegmentLen)
+	visitSeg := func(seg string, start int) bool {
+		if decodes.stopRequested() {
+			return false
 		}
-		for _, d := range decodes.decode(seg, true) {
-			if m := s.matchCoreDLPPatternsNormalized(decodes.normalize(d.text), d.encoding); len(m) > 0 {
-				return m
+		if skipShort && len(seg) < dlpMinSegmentLen {
+			return true
+		}
+		if seenClean != nil {
+			if _, dup := seenClean[seg]; dup {
+				return true
 			}
 		}
+		source.observeAt(seg, start)
+		if len(seg) < dlpMinSegmentLen || (wholeMatchedClean && seg == text) {
+			if seenClean == nil {
+				seenClean = make(map[string]struct{})
+			}
+			seenClean[seg] = struct{}{}
+			return true
+		}
+		for _, d := range decodes.decode(seg, true) {
+			if m := decodes.matchDecodedCore(s, d.text, d.encoding); len(m) > 0 {
+				matches = m
+				return false
+			}
+		}
+		if seenClean == nil {
+			seenClean = make(map[string]struct{})
+		}
+		seenClean[seg] = struct{}{}
+		return true
 	}
-	return nil
+	positions.walkSegments(text, visitSeg)
+	return matches
 }
 
 // isCoreCIDRBlocked checks whether an IP falls within any core internal CIDR.
@@ -721,7 +848,7 @@ func (s *Scanner) mergedSSRFCIDRs() []*net.IPNet {
 // diagnostics (hints, config mismatch classification). This function only
 // serves as the safety net for the disabled case.
 //
-// Only checks IP literals (standard dotted-decimal, hex, octal, decimal
+// Checks published metadata names, then IP literals (standard dotted-decimal, hex, octal, decimal
 // integer). Hostname-based SSRF (where DNS resolves to a private IP) remains
 // config-gated because it requires DNS resolution.
 //
@@ -731,6 +858,18 @@ func (s *Scanner) checkCoreSSRFLiteral(dest destination.Destination) Result {
 	hostname := dest.Host
 	if s.core == nil {
 		return Result{Allowed: true}
+	}
+
+	// A published metadata name is refused before any lookup, so a check that
+	// never resolves names gives the same answer as one that does. Like the
+	// address, no allowlist or trusted domain exempts it.
+	if destination.IsCloudMetadataHost(hostname) {
+		return Result{
+			Allowed: false,
+			Reason:  fmt.Sprintf("SSRF blocked: %s is a cloud metadata endpoint", hostname),
+			Scanner: ScannerSSRFMetadata,
+			Score:   1.0,
+		}
 	}
 
 	// When SSRF is active, checkSSRF handles everything (including core
@@ -793,6 +932,10 @@ func (s *Scanner) checkCoreSSRFLiteral(dest destination.Destination) Result {
 // checkCoreDLPWithDecodes runs core DLP patterns against a parsed URL. Mirrors the main
 // checkDLP flow but uses only core patterns. Core findings are FINAL.
 func (s *Scanner) checkCoreDLPWithDecodes(parsed *url.URL, decodes *decodingMemo) Result {
+	return s.checkCoreDLPWithUserinfoValues(parsed, parsedURLUserinfoValues(parsed, true), decodes)
+}
+
+func (s *Scanner) checkCoreDLPWithUserinfoValues(parsed *url.URL, values []dlpTarget, decodes *decodingMemo) Result {
 	if s.core == nil || len(s.core.dlpPatterns) == 0 {
 		return Result{Allowed: true}
 	}
@@ -802,48 +945,25 @@ func (s *Scanner) checkCoreDLPWithDecodes(parsed *url.URL, decodes *decodingMemo
 		{parsed.Path, dlpViewLabel("url_path"), ""},
 		{decodedQuery, dlpViewLabel("url_query"), ""},
 	}
+	for _, target := range userinfoTargets(values, decodes) {
+		target.viewLabel = dlpViewLabel(target.viewLabel)
+		targets = append(targets, target)
+	}
+	for _, target := range urlFragmentDLPTargets(parsed, decodes) {
+		target.viewLabel = dlpViewLabel(target.viewLabel)
+		targets = append(targets, target)
+		if stripped := stripURLNoise(target.text); stripped != target.text {
+			targets = append(targets, dlpTarget{stripped, dlpViewLabel("url_noise_stripped"), target.text})
+		}
+	}
 
 	// Individual query keys and values (decoded + encoding variants).
 	for _, pair := range rawQuerySecurityPairs(parsed.RawQuery) {
-		key := pair.key
-		decodedKey := IterativeDecode(key)
-		onceKey := normalize.QueryUnescapePartial(key)
-		targets = append(targets, dlpTarget{onceKey, dlpViewLabel("url_query_key"), ""})
-		targets = append(targets, queryValueDecodedTargetsWithDecodes(onceKey, decodes)...)
-		if decodedKey != key {
-			targets = append(targets, queryValueDecodedTargetsWithDecodes(key, decodes)...)
-		}
-		targets = append(targets, dlpTarget{decodedKey, dlpViewLabel("url_query_key"), ""})
-		targets = append(targets, queryValueDecodedTargetsWithDecodes(decodedKey, decodes)...)
-		if stripped := stripURLNoise(decodedKey); stripped != decodedKey {
-			targets = append(targets, dlpTarget{stripped, dlpViewLabel("url_noise_stripped"), decodedKey})
-		}
-		{
-			v := pair.value
-			once := normalize.QueryUnescapePartial(v)
-			targets = append(targets, dlpTarget{once, dlpViewLabel("url_query_value"), ""})
-			targets = append(targets, queryValueDecodedTargetsWithDecodes(once, decodes)...)
-			decoded := IterativeDecode(v)
-			if decoded != v {
-				targets = append(targets, queryValueDecodedTargetsWithDecodes(v, decodes)...)
-			}
-			targets = append(targets, dlpTarget{decoded, dlpViewLabel("url_query_value"), ""})
-			// The floor sees the same decoded views configured DLP does, so an
-			// empty configured pattern list cannot reopen an encoding.
-			targets = append(targets, queryValueDecodedTargetsWithDecodes(decoded, decodes)...)
-			if stripped := stripURLNoise(decoded); stripped != decoded {
-				targets = append(targets, dlpTarget{stripped, dlpViewLabel("url_noise_stripped"), decoded})
-			}
-		}
+		targets = appendCoreQueryComponentTargets(targets, pair.key, "url_query_key", decodes)
+		targets = appendCoreQueryComponentTargets(targets, pair.value, "url_query_value", decodes)
 	}
 
-	// Dot-collapse hostname.
-	if hostname := parsed.Hostname(); strings.Contains(hostname, ".") {
-		targets = append(targets, dlpTarget{removeHostnameDots(hostname), dlpViewLabel("subdomain"), hostname})
-		for _, d := range decodes.decode(hostname, false) {
-			targets = append(targets, dlpTarget{d.text, dlpViewLabel(d.encoding), ""})
-		}
-	}
+	targets = appendHostnameDLPTargets(targets, parsed.Hostname(), decodes)
 
 	// Noise-stripped path.
 	if stripped := stripURLNoise(parsed.Path); stripped != parsed.Path {
@@ -855,29 +975,34 @@ func (s *Scanner) checkCoreDLPWithDecodes(parsed *url.URL, decodes *decodingMemo
 	if rawPath == "" {
 		rawPath = parsed.EscapedPath()
 	}
-	decodedPath := IterativeDecode(rawPath)
-	if decodedPath != "" && decodedPath != parsed.Path {
-		targets = append(targets, dlpTarget{decodedPath, dlpViewLabel("url_path_decoded"), ""})
+	formPath, percentPath := urlComponentDecodes(rawPath)
+	for _, decoded := range []dlpTarget{
+		{formPath, dlpViewLabel("url_path_decoded"), ""},
+		{percentPath, dlpViewLabel(spanViewLabel("percent_decoded", "url_path")), ""},
+	} {
+		if decoded.text != "" && decoded.text != parsed.Path {
+			targets = append(targets, decoded)
+		}
 	}
 
 	// Path segment decoding (hex/base64/base32).
-	for _, segment := range strings.Split(parsed.Path, "/") {
+	for _, segment := range urlPathDecodeSegments(parsed.Path, parsed.EscapedPath()) {
 		if len(segment) >= 10 {
-			for _, d := range decodes.decode(segment, false) {
+			for _, d := range decodes.decode(segment, true) {
 				targets = append(targets, dlpTarget{d.text, dlpViewLabel(d.encoding), ""})
 			}
 		}
 	}
 
 	// Ordered query-value concatenation (catches secrets split across params).
-	targets = appendQueryConcatTargets(targets, parsed.Path, parsed.RawQuery)
+	targets = appendQueryConcatTargets(targets, parsed.Path, parsed.RawQuery, decodes)
 
 	// A DNS-over-HTTPS query is also read as the message it carries. Every
 	// name, record payload and fixed-width field, and their decodings, reach
 	// the floor, which configured exemptions never narrow.
 	for _, text := range dnsQueryDLPTexts(parsed.RawQuery) {
 		targets = append(targets, dlpTarget{text, dlpViewLabel("doh"), ""})
-		for _, d := range decodes.decode(text, false) {
+		for _, d := range decodes.decode(text, true) {
 			targets = append(targets, dlpTarget{d.text, dlpViewLabel(d.encoding), ""})
 		}
 	}
@@ -909,20 +1034,57 @@ func (s *Scanner) checkCoreDLPWithDecodes(parsed *url.URL, decodes *decodingMemo
 
 	// Subsequence scan: try ordered combinations of query values to catch
 	// secrets split across params with junk values interleaved.
-	if result := s.querySubsequenceCoreDLP(parsed.RawQuery); !result.Allowed {
+	if result := s.querySubsequenceCoreDLP(parsed.RawQuery, decodes); !result.Allowed {
 		return result
+	}
+
+	// Content findings above take precedence. A URL whose decoding stopped at
+	// a work bound was not fully inspected, and the floor refuses it.
+	if decodes.inspectionIncomplete() || !urlPercentDecodeConverges(parsed) {
+		return urlInspectionLimitResult(decodes.compressionIssue)
 	}
 
 	return Result{Allowed: true}
 }
 
+// appendCoreQueryComponentTargets adds one query key or value to the core
+// floor's target list. A component whose single unescape, full iterative
+// unescape, and raw spelling are the same string used to be appended and
+// decoded twice. Those two passes hand the matcher the same bytes under the
+// same view label, and the floor returns on the first match, so the second
+// pass cannot add a span, reason, or score. The second decode is also a memo
+// hit of the same key: its incomplete flag was already recorded by the first
+// walk, and a URL-scan memo has no reassembly plan, so the hit's ancestry
+// bookkeeping returns without admitting a new view. Spellings that still
+// differ keep every raw and iterative decode the floor ran before.
+func appendCoreQueryComponentTargets(targets []dlpTarget, component, label string, decodes *decodingMemo) []dlpTarget {
+	decoded := IterativeDecode(component)
+	once := normalize.QueryUnescapePartial(component)
+	view := dlpViewLabel(label)
+	targets = append(targets, dlpTarget{once, view, ""})
+	targets = append(targets, queryValueDecodedTargetsWithDecodes(once, decodes)...)
+	if decoded != component {
+		targets = append(targets, queryValueDecodedTargetsWithDecodes(component, decodes)...)
+	}
+	if decoded != once {
+		targets = append(targets, dlpTarget{decoded, view, ""})
+		// The floor sees the same decoded views configured DLP does, so an
+		// empty configured pattern list cannot reopen an encoding.
+		targets = append(targets, queryValueDecodedTargetsWithDecodes(decoded, decodes)...)
+	}
+	if stripped := stripURLNoise(decoded); stripped != decoded {
+		targets = append(targets, dlpTarget{stripped, dlpViewLabel("url_noise_stripped"), decoded})
+	}
+	return targets
+}
+
 // querySubsequenceCoreDLP checks ordered combinations of query values against
-// core DLP patterns. Mirrors the main scanner's querySubsequenceDLP -- see
-// its doc comment for why the size-4 cap is a deliberately bounded secondary
-// defense, not the primary one, and is left unchanged.
+// core DLP patterns, with the same search sizes as the main scanner's
+// querySubsequenceDLP (querySubsequenceSearchSize). A query too wide for a
+// complete pair search is refused here, so no configuration can reopen it.
 //
 //pipelock:provenance-transform query_subsequence
-func (s *Scanner) querySubsequenceCoreDLP(rawQuery string) Result {
+func (s *Scanner) querySubsequenceCoreDLP(rawQuery string, decodes *decodingMemo) Result {
 	if rawQuery == "" || !strings.Contains(rawQuery, "&") {
 		return Result{Allowed: true}
 	}
@@ -931,9 +1093,18 @@ func (s *Scanner) querySubsequenceCoreDLP(rawQuery string) Result {
 	if n < 3 {
 		return Result{Allowed: true}
 	}
-	for size := 2; size <= 4 && size <= n; size++ {
-		if result := s.checkCoreDLPCombinations(values, n, size); !result.Allowed {
-			return result
+	passes, ok := querySubsequencePasses(n)
+	if !ok {
+		return querySubsequenceLimitResult()
+	}
+	if s.queryProof(rawQuery, values, decodes, true) {
+		return Result{Allowed: true}
+	}
+	for _, pass := range passes {
+		for size := 2; size <= pass.maxSize && size <= pass.values; size++ {
+			if result := s.checkCoreDLPCombinations(values[:pass.values], pass.values, size, decodes); !result.Allowed {
+				return result
+			}
 		}
 	}
 	return Result{Allowed: true}
@@ -941,43 +1112,40 @@ func (s *Scanner) querySubsequenceCoreDLP(rawQuery string) Result {
 
 // checkCoreDLPCombinations tries all ordered combinations of query values
 // of the given size against core DLP patterns.
-func (s *Scanner) checkCoreDLPCombinations(values []string, n, size int) Result {
+func (s *Scanner) checkCoreDLPCombinations(values []string, n, size int, decodes *decodingMemo) Result {
 	indices := make([]int, size)
 	for i := range indices {
 		indices[i] = i
 	}
 	for {
-		var concat strings.Builder
-		for _, idx := range indices {
-			concat.WriteString(values[idx])
+		combined := joinQuerySubsequence(values, indices, false)
+		views := []dlpTarget{{combined, dlpViewLabel("query_subsequence"), ""}}
+		// Concatenation can create a percent escape across value boundaries.
+		// The original components' convergence says nothing about that view.
+		if strings.Contains(combined, "%") {
+			for _, d := range decodeEncodingsRecursiveWithDecodes(combined, decodes) {
+				views = append(views, dlpTarget{d.text, dlpViewLabel(d.encoding), ""})
+			}
 		}
-		combined := concat.String()
-		cleaned := normalize.ForDLP(combined)
-		for _, idx := range s.core.dlpPreFilter.patternsToCheck(cleaned) {
-			p := s.core.dlpPatterns[idx]
-			if start, end, ok := p.matchSpan(cleaned); ok {
-				return Result{
-					Allowed: false,
-					Reason:  fmt.Sprintf("core DLP match: %s (%s)", p.name, p.severity),
-					Scanner: ScannerCoreDLP,
-					Score:   1.0,
-					spans: []MatchSpan{
-						newMatchSpan(start, end, dlpViewLabel("query_subsequence"), p.name, "", ""),
-					},
+		for _, view := range views {
+			cleaned := decodes.normalize(view.text)
+			for _, idx := range s.core.dlpPreFilter.patternsToCheck(cleaned) {
+				p := s.core.dlpPatterns[idx]
+				if start, end, ok := p.matchSpan(cleaned); ok {
+					return Result{
+						Allowed: false,
+						Reason:  fmt.Sprintf("core DLP match: %s (%s)", p.name, p.severity),
+						Scanner: ScannerCoreDLP,
+						Score:   1.0,
+						spans: []MatchSpan{
+							newMatchSpan(start, end, view.viewLabel, p.name, "", ""),
+						},
+					}
 				}
 			}
 		}
-		// Advance to next combination in lexicographic order.
-		i := size - 1
-		for i >= 0 && indices[i] == n-size+i {
-			i--
-		}
-		if i < 0 {
+		if !nextCombination(indices, n) {
 			break
-		}
-		indices[i]++
-		for j := i + 1; j < size; j++ {
-			indices[j] = indices[j-1] + 1
 		}
 	}
 	return Result{Allowed: true}
@@ -990,4 +1158,11 @@ func (s *Scanner) CorePatternCount() (dlp, response int) {
 		return 0, 0
 	}
 	return len(s.core.dlpPatterns), len(s.core.responsePatterns)
+}
+
+// Both body passes consume the same bounded decodes. Keep the original
+// separate from the normalized input. decodeWithRun checks the entire key
+// and repeats retention, incomplete and reassembly bookkeeping on reuse.
+type bodyDecodeRuns struct {
+	cleaned, raw decodedRun
 }

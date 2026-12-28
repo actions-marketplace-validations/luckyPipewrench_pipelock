@@ -5,34 +5,44 @@ package mcp
 
 import (
 	"errors"
+	"io"
 	"sync"
 
 	"github.com/luckyPipewrench/pipelock/internal/audit"
+	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/transport"
+	"github.com/luckyPipewrench/pipelock/internal/receipt"
+	"github.com/luckyPipewrench/pipelock/internal/receiptcontent"
 )
 
 type mcpDenialAudit struct {
-	kind    mcpDenialKind
-	pattern string
-	context *audit.LogContext
+	recordedID string
+	policyHash string
+	kind       mcpDenialKind
+	pattern    string
+	context    *audit.LogContext
+	detail     audit.BlockDetail
 }
 
 type mcpDenialScope struct {
 	transport string
 	direction string
 	method    string
+	requestID string
 }
 
 type mcpTerminalDecision struct {
-	once   sync.Once
-	audit  mcpDenialAudit
-	scope  mcpDenialScope
-	logger *audit.Logger
+	once         sync.Once
+	audit        mcpDenialAudit
+	scope        mcpDenialScope
+	logger       *audit.Logger
+	projectReply func([]byte) []byte
 }
 
 type mcpDenial struct {
 	decision *mcpTerminalDecision
 	reply    []byte
+	framed   bool // HTTP/SSE bytes have already passed the message projection
 }
 
 type (
@@ -53,10 +63,18 @@ func newMCPDenial(opts MCPProxyOpts, descriptor mcpDenialAudit, direction string
 		method = "CEE"
 	}
 	create := func() *mcpTerminalDecision {
-		return &mcpTerminalDecision{
-			audit: descriptor, logger: opts.AuditLogger,
-			scope: mcpDenialScope{transport: firstNonEmpty(opts.Transport, transportMCPStdio), direction: direction, method: method},
+		requestID := opts.requestID
+		if requestID == "" {
+			requestID = receiptcontent.NewRequestID()
 		}
+		terminal := &mcpTerminalDecision{
+			audit: descriptor, logger: opts.AuditLogger,
+			scope: mcpDenialScope{transport: firstNonEmpty(opts.Transport, transportMCPStdio), direction: direction, method: method, requestID: requestID},
+		}
+		if !descriptor.keepsOwnRefusal() {
+			terminal.projectReply = func(reply []byte) []byte { return adaptiveDeniedReply(opts, reply) }
+		}
+		return terminal
 	}
 	terminal := create
 	if opts.denialTerminal != nil {
@@ -75,7 +93,7 @@ func finishMCPDenial(d *mcpDenial, adapter mcpDenialAdapter) error {
 		}
 		spec, _ := denialSpec(terminal.audit.kind)
 		reason := spec.reason
-		if reason == "" {
+		if reason == "" || (spec.kind == "cee_fragment_decode_limit" && terminal.audit.pattern != "") {
 			reason = terminal.audit.pattern
 		}
 		if reason == "" {
@@ -85,21 +103,57 @@ func finishMCPDenial(d *mcpDenial, adapter mcpDenialAdapter) error {
 		if terminal.audit.context != nil {
 			ctx = *terminal.audit.context
 		}
-		ctx = ctx.WithMCPRoute(terminal.scope.transport, terminal.scope.direction)
-		terminal.logger.LogMCPBlocked(ctx, spec.label, reason, audit.BlockDetail{Class: spec.class})
+		ctx = ctx.WithMCPRoute(terminal.scope.transport, terminal.scope.direction).WithRequestID(terminal.scope.requestID)
+		ctx = ctx.WithDecisionEvidence(terminal.audit.recordedID, terminal.audit.policyHash)
+		detail := terminal.audit.detail
+		detail.Class = spec.class
+		terminal.logger.LogMCPBlocked(ctx, spec.label, reason, detail)
 	})
-	if err := adapter.deliverDeniedReply(d.reply); err != nil {
+	reply := d.reply
+	if !d.framed && d.decision.projectReply != nil {
+		reply = d.decision.projectReply(reply)
+	}
+	if err := adapter.deliverDeniedReply(reply); err != nil {
 		return &mcpFinalizedDenialError{err: err}
 	}
 	return nil
 }
 
 func dropMCPDenial(opts MCPProxyOpts, descriptor mcpDenialAudit, direction string) {
+	if direction == "response" && opts.responseDropped != nil {
+		opts.responseDropped()
+	}
 	_ = finishMCPDenial(newMCPDenial(opts, descriptor, direction, nil), mcpDeniedDelivery(func([]byte) error { return nil }))
 }
 
+func mcpInputDenialEvidence(opts MCPProxyOpts, frame MCPFrame, descriptor mcpDenialAudit, evidence receipt.EmitOpts) receipt.EmitOpts {
+	evidence.Transport = firstNonEmpty(evidence.Transport, opts.Transport)
+	evidence.RequestID = canonicalID(frame.ID)
+	evidence.Method = firstNonEmpty(evidence.Method, frame.Method)
+	evidence.Target = firstNonEmpty(evidence.Target, firstNonEmpty(frame.ToolCallName, frame.Method))
+	evidence.Layer = firstNonEmpty(evidence.Layer, mcpReceiptLayerInput)
+	evidence.Pattern = firstNonEmpty(evidence.Pattern, descriptor.pattern)
+	evidence.Severity = firstNonEmpty(evidence.Severity, config.SeverityHigh)
+	return opts.withReceiptPolicyHash(evidence)
+}
+
+func dropMCPInputNotification(opts MCPProxyOpts, logW io.Writer, descriptor mcpDenialAudit, frame MCPFrame) {
+	dropMCPDenial(opts, descriptor, "input")
+	if !opts.receiptEffects.enabled {
+		return
+	}
+	evidence := mcpInputDenialEvidence(opts, frame, descriptor, receipt.EmitOpts{})
+	logMCPV3Error(logW, opts.refuseV3Reply(opts.warnContext(), mcpV3ReplyEvidence(evidence)))
+}
+
 func writeMCPDenial(opts MCPProxyOpts, descriptor mcpDenialAudit, writer transport.MessageWriter, reply []byte) error {
-	return finishMCPDenial(newMCPDenial(opts, descriptor, "response", reply), mcpDeniedDelivery(func(reply []byte) error { return deliverMCPDeniedMessage(writer, reply) }))
+	d := newMCPDenial(opts, descriptor, "response", reply)
+	return finishMCPDenial(d, mcpDeniedDelivery(func(reply []byte) error {
+		if opts.responseDenial != nil {
+			opts.responseDenial(d.decision)
+		}
+		return deliverMCPDeniedMessage(writer, reply)
+	}))
 }
 
 // sendMCPDenial is the stdio input handoff adapter. Notification suppression is
@@ -107,6 +161,7 @@ func writeMCPDenial(opts MCPProxyOpts, descriptor mcpDenialAudit, writer transpo
 func sendMCPDenial(opts MCPProxyOpts, descriptor mcpDenialAudit, br BlockedRequest, out chan<- BlockedRequest) {
 	d := newMCPDenial(opts, descriptor, "input", nil)
 	br.terminal = d.decision
+	adaptiveBlockedRequest(opts, descriptor, &br)
 	_ = finishMCPDenial(d, mcpDeniedDelivery(func([]byte) error { out <- br; return nil }))
 }
 
@@ -118,6 +173,7 @@ func inputMCPDenial(opts MCPProxyOpts, descriptor mcpDenialAudit, br *BlockedReq
 	}
 	d := newMCPDenial(opts, descriptor, "input", nil)
 	br.terminal = d.decision
+	adaptiveBlockedRequest(opts, descriptor, br)
 	_ = finishMCPDenial(d, mcpDeniedDelivery(func([]byte) error { return nil }))
 	return br
 }
@@ -146,7 +202,24 @@ func writeMCPResponseDisposition(opts MCPProxyOpts, descriptor mcpDenialAudit, w
 	if denied {
 		return writeMCPDenial(opts, descriptor, writer, reply)
 	}
-	return writer.WriteMessage(reply)
+	return writeMCPForwardedMessage(writer, reply)
+}
+
+func writeMCPForwardedMessage(writer transport.MessageWriter, msg []byte) error {
+	return writer.WriteMessage(msg)
+}
+
+// writeMCPMessageBefore runs beforeWrite after delivery checks and before the
+// first write. Writers with their own admission checks pass it to the next
+// writer after those checks succeed.
+func writeMCPMessageBefore(writer transport.MessageWriter, msg []byte, beforeWrite func()) error {
+	if beforeWrite != nil {
+		if guarded, ok := writer.(interface{ writeMessageBefore([]byte, func()) error }); ok {
+			return guarded.writeMessageBefore(msg, beforeWrite)
+		}
+		beforeWrite()
+	}
+	return writer.WriteMessage(msg)
 }
 
 // deliverMCPInputResult preserves the shared terminal identity across input
@@ -169,6 +242,9 @@ func deliverMCPInputResult(opts MCPProxyOpts, br BlockedRequest, writer transpor
 		terminal = newMCPDenial(opts, mcpDenialAudit{}, "input", nil).decision
 	}
 	return finishMCPDenial(&mcpDenial{decision: terminal, reply: reply}, mcpDeniedDelivery(func(reply []byte) error {
+		if local, ok := writer.(*mcpV3LocalWriter); ok {
+			return local.writeInputDenial(br, reply)
+		}
 		if br.IsNotification {
 			return nil
 		}
@@ -176,8 +252,11 @@ func deliverMCPInputResult(opts MCPProxyOpts, br BlockedRequest, writer transpor
 	}))
 }
 
-func writeMCPInputDenial(opts MCPProxyOpts, descriptor mcpDenialAudit, writer transport.MessageWriter, reply []byte) error {
-	return finishMCPDenial(newMCPDenial(opts, descriptor, "input", reply), mcpDeniedDelivery(func(reply []byte) error { return deliverMCPDeniedMessage(writer, reply) }))
+func writeMCPInputDenial(opts MCPProxyOpts, descriptor mcpDenialAudit, writer transport.MessageWriter, frame MCPFrame, reply []byte) error {
+	br := BlockedRequest{ID: frame.ID, SyntheticResponse: reply}
+	br.v3Evidence = mcpInputDenialEvidence(opts, frame, descriptor, receipt.EmitOpts{})
+	inputMCPDenial(opts, descriptor, &br)
+	return deliverMCPInputResult(opts, br, writer)
 }
 
 // mcpDeferredTerminal shares one decision across retries of a held call's

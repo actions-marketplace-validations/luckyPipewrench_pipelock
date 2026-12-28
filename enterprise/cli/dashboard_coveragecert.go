@@ -17,6 +17,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/luckyPipewrench/pipelock/internal/evidence/receiptinput"
+
 	"github.com/spf13/cobra"
 
 	"github.com/luckyPipewrench/pipelock/internal/atomicfile"
@@ -121,6 +123,9 @@ func runCoverageCertGenerate(cmd *cobra.Command, opts coverageCertGenerateOption
 	}
 
 	cleanDir := filepath.Clean(opts.receiptDir)
+	if err := receiptinput.RefuseLocation(cleanDir, "dashboard coverage-cert generate", "coverage certificates"); err != nil {
+		return fmt.Errorf("--receipt-dir: %w", err)
+	}
 	protected := map[string]string{
 		"the signing key":    opts.signingKeyFile,
 		"--license-crl-file": effectiveCoverageLicenseCRLFile(opts.licenseCRLFile),
@@ -170,7 +175,6 @@ func runCoverageCertGenerate(cmd *cobra.Command, opts coverageCertGenerateOption
 		if extractErr != nil {
 			return extractErr
 		}
-		receipts = filterReceiptsToWindow(receipts, windowStart, windowEnd)
 		if len(receipts) == 0 {
 			return nil
 		}
@@ -184,6 +188,18 @@ func runCoverageCertGenerate(cmd *cobra.Command, opts coverageCertGenerateOption
 
 		chainResult := receipt.VerifyChainTrusted(receipts, trustedReceiptKeys)
 		report := completeness.Analyze(receipts, chainResult)
+		windowReceipts := filterReceiptsToWindow(receipts, windowStart, windowEnd)
+		if len(windowReceipts) == 0 {
+			return nil
+		}
+		report.ReceiptCount = uint64(len(windowReceipts))
+		if report.Status == completeness.StatusLimited && report.Reason == completeness.ReasonBoundedClosed &&
+			isSessionClose(receipts[len(receipts)-1]) && !isSessionClose(windowReceipts[len(windowReceipts)-1]) {
+			// Chain integrity and lifecycle are verified from the full source
+			// session. A window that excludes its terminal close still describes
+			// only a prefix of that session, so it cannot carry endpoint proof.
+			report.Reason = completeness.ReasonAbnormalEnd
+		}
 
 		intact := chainResult.Valid
 		sc := coveragecert.SessionCoverage{
@@ -290,7 +306,7 @@ func loadCoverageCertSessionReceipts(dir, sessionID string) ([]receipt.Receipt, 
 }
 
 func filterReceiptsToWindow(receipts []receipt.Receipt, start, end time.Time) []receipt.Receipt {
-	filtered := receipts[:0]
+	filtered := make([]receipt.Receipt, 0, len(receipts))
 	for _, r := range receipts {
 		ts := r.ActionRecord.Timestamp
 		if ts.Before(start) || !ts.Before(end) {
@@ -299,6 +315,11 @@ func filterReceiptsToWindow(receipts []receipt.Receipt, start, end time.Time) []
 		filtered = append(filtered, r)
 	}
 	return filtered
+}
+
+func isSessionClose(r receipt.Receipt) bool {
+	control := r.ActionRecord.SessionControl
+	return control != nil && control.Kind == receipt.SessionControlClose && control.Close != nil
 }
 
 // coverageCertAnonymousActor is pipelock's default actor for unattributed
@@ -357,9 +378,24 @@ func sessionBelongsToAgent(sessionID string, receipts []receipt.Receipt, agent s
 		}
 	}
 	if hasDeclaredAgent && hasOtherActor {
+		if otherActor == coverageCertControlActor && onlyControlRecordsDiffer(receipts, agent) {
+			return false, fmt.Errorf("session %q contains mixed actors: %q and %q. Only session-control records carry the other label. Certificate generation includes those records and cannot certify this session for %q", sessionID, agent, otherActor, agent)
+		}
 		return false, fmt.Errorf("session %q contains mixed actors: %q and %q", sessionID, agent, otherActor)
 	}
 	return hasDeclaredAgent, nil
+}
+
+// Explain an existing refusal. The input has not yet been verified, so this
+// describes the recorded fields only and never makes a session eligible.
+func onlyControlRecordsDiffer(receipts []receipt.Receipt, agent string) bool {
+	for _, r := range receipts {
+		actor := strings.TrimSpace(r.ActionRecord.Actor)
+		if actor != agent && (actor != coverageCertControlActor || r.ActionRecord.SessionControl == nil) {
+			return false
+		}
+	}
+	return true
 }
 
 type coverageCertVerifyOptions struct {

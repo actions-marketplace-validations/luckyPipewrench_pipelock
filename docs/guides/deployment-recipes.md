@@ -60,7 +60,7 @@ networks:
 
 services:
   pipelock:
-    image: ghcr.io/luckypipewrench/pipelock@sha256:3936eaa3a400e61584d67212d25aa9000c60b0e32850d72b1e459e3559aa159a
+    image: ghcr.io/pipelab-org/pipelock@sha256:9ac2bdf26ca104a5b2f5dfe4e90f0396ec9feb554152d50aac42f75ec268197f
     command: run --config /config/pipelock.yaml --listen 0.0.0.0:8888
     stop_grace_period: 10m   # Receipt-group close at shutdown; Compose default is 10 s
     volumes:
@@ -201,7 +201,7 @@ spec:
       # Init container: copy pipelock binary for MCP stdio wrapping
       initContainers:
         - name: pipelock-init
-          image: ghcr.io/luckypipewrench/pipelock-init@sha256:64b5e62dd93585ff4a11eae2ef3ba9360375833601d48c27d7b013dae2aa7202
+          image: ghcr.io/pipelab-org/pipelock-init@sha256:80c69f4ba9b71cb2a9cbaa25c61e1976cf973e7029d01cae51c72a3d1591f94c
           command: ["cp", "/pipelock", "/shared-bin/pipelock"]
           volumeMounts:
             - name: shared-bin
@@ -210,7 +210,7 @@ spec:
       containers:
         # Pipelock sidecar
         - name: pipelock
-          image: ghcr.io/luckypipewrench/pipelock@sha256:3936eaa3a400e61584d67212d25aa9000c60b0e32850d72b1e459e3559aa159a
+          image: ghcr.io/pipelab-org/pipelock@sha256:9ac2bdf26ca104a5b2f5dfe4e90f0396ec9feb554152d50aac42f75ec268197f
           args:
             - run
             - --config
@@ -243,10 +243,10 @@ spec:
           resources:
             requests:
               cpu: 25m
-              memory: 32Mi
+              memory: 160Mi
             limits:
               cpu: 200m
-              memory: 128Mi
+              memory: 256Mi
 
         # Your agent
         - name: agent
@@ -273,6 +273,15 @@ spec:
         - name: shared-bin
           emptyDir: {}
 ```
+
+> **Memory with receipts on.** The 160Mi request and 256Mi limit cover ordinary
+> traffic with small requests. Large responses take turns being scanned to
+> limit memory use, so several at once are slower, and one that waits longer than
+> `fetch_proxy.timeout_seconds` is refused with HTTP 503. One very large response
+> can still need more than a small container has. If agents often fetch
+> large responses in parallel, raise the memory limit or lower
+> `fetch_proxy.max_response_mb`. See
+> [Deployment sizing](../performance.md#deployment-sizing).
 
 If you enable learn-and-lock capture in Kubernetes, mount the capture directory
 on durable storage. `emptyDir` is acceptable for a smoke test, but it is
@@ -325,21 +334,23 @@ spec:
     # The sidecar pattern works because they share the same network namespace.
 
   ingress:
-    # Allow monitoring (Prometheus scrape)
+    # Allow monitoring (Prometheus scrape of the dedicated metrics port)
     - from:
         - namespaceSelector:
             matchLabels:
               kubernetes.io/metadata.name: monitoring
       ports:
         - protocol: TCP
-          port: 8888
+          port: 9091
 ```
 
 **Important:** K8s NetworkPolicy controls traffic between pods, not between containers within a pod. In the sidecar pattern, the agent container shares the pod's network namespace and can reach the internet directly (same egress rules as pipelock). The `HTTPS_PROXY` env var tells the agent to route through pipelock, but nothing at the network level enforces it. For enforced isolation, run pipelock as a separate pod and restrict the agent pod's egress to only the pipelock Service.
 
 ### PodMonitor (Prometheus Scraping)
 
-If you use the Prometheus Operator, add a PodMonitor to scrape pipelock metrics:
+Configure `metrics_listen: "0.0.0.0:9091"` in the proxy config and declare a container port named `metrics` with `containerPort: 9091`. If you use the Prometheus Operator, add a PodMonitor for that dedicated port:
+
+The metrics listener has no authentication. Restrict it to the monitoring namespace with NetworkPolicy and deny agent pods access. Containers in the same pod share networking, so a sidecar's metrics port remains directly reachable by its agent; use a separate proxy pod for network isolation.
 
 ```yaml
 apiVersion: monitoring.coreos.com/v1
@@ -354,7 +365,7 @@ spec:
     matchLabels:
       app: my-agent
   podMetricsEndpoints:
-    - port: proxy
+    - port: metrics
       path: /metrics
       interval: 30s
       metricRelabelings:
@@ -478,7 +489,7 @@ Topology assumption: service-routed Docker Compose, same as the earlier Compose 
 ```yaml
 services:
   pipelock:
-    image: ghcr.io/luckypipewrench/pipelock@sha256:3936eaa3a400e61584d67212d25aa9000c60b0e32850d72b1e459e3559aa159a
+    image: ghcr.io/pipelab-org/pipelock@sha256:9ac2bdf26ca104a5b2f5dfe4e90f0396ec9feb554152d50aac42f75ec268197f
     command: run --config /config/pipelock.yaml --listen 0.0.0.0:8888
     stop_grace_period: 10m   # Receipt-group close at shutdown; Compose default is 10 s
     volumes:
@@ -528,7 +539,7 @@ Mount both into the pipelock sidecar, and the CA (not the key) into the agent co
 ```yaml
 containers:
   - name: pipelock
-    image: ghcr.io/luckypipewrench/pipelock@sha256:3936eaa3a400e61584d67212d25aa9000c60b0e32850d72b1e459e3559aa159a
+    image: ghcr.io/pipelab-org/pipelock@sha256:9ac2bdf26ca104a5b2f5dfe4e90f0396ec9feb554152d50aac42f75ec268197f
     args: ["run", "--config", "/etc/pipelock/pipelock.yaml"]
     volumeMounts:
       - name: pipelock-config
@@ -622,7 +633,7 @@ curl -s "http://localhost:8888/fetch?url=https://example.com/?key=sk-ant-api03-f
 # Expected: blocked response
 ```
 
-For Docker Compose deployments, the [`examples/quickstart/`](../../examples/quickstart/) includes an automated verification suite that tests network isolation, DLP blocking, response injection detection, and MCP tool poisoning in one command:
+For Docker Compose deployments, the [`examples/quickstart/`](../../examples/quickstart/) includes an automated verification suite that tests network isolation, DLP blocking, and a listed phrase in a page and in a tool description, in one command:
 
 ```bash
 cd examples/quickstart

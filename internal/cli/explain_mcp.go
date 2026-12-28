@@ -300,7 +300,7 @@ func buildMCPExplainReportWithA2AContext(cfg *config.Config, cfgLabel, serverNam
 		Version:    cliutil.Version,
 		ServerName: serverName,
 		Target:     mcpResponseTargetDisplay(serverName),
-		Scanned:    []string{jsonrpc.ScanScopeResponseInjection, jsonrpc.ScanScopeResponseDLP},
+		Scanned:    []string{jsonrpc.ScanScopeResponseDLP},
 	}
 
 	// Merge installed rule bundles exactly as the runtime scanner would so
@@ -311,6 +311,12 @@ func buildMCPExplainReportWithA2AContext(cfg *config.Config, cfgLabel, serverNam
 	}
 	for _, w := range bundleResult.Warnings {
 		report.Notes = append(report.Notes, "rule bundle warning: "+w)
+	}
+
+	if cfg.PromptInjectionMode() == config.ActionAllow {
+		report.Notes = append(report.Notes, explainNoWordingRuleNote)
+	} else {
+		report.Scanned = []string{jsonrpc.ScanScopeResponseInjection, jsonrpc.ScanScopeResponseDLP}
 	}
 
 	// MCP response scanning does not touch DNS; disabling the SSRF layer keeps
@@ -333,6 +339,9 @@ func buildMCPExplainReportWithA2AContext(cfg *config.Config, cfgLabel, serverNam
 	report.TrustClass = trust
 	for _, diagnostic := range cfg.MCPTaintDiagnostics() {
 		report.Notes = append(report.Notes, diagnostic.Field+": "+diagnostic.Message)
+	}
+	for _, w := range cfg.LegacyAskWarnings() {
+		report.Notes = append(report.Notes, w.Field+": "+w.Message)
 	}
 	report.Notes = append(report.Notes, "This one-shot response explanation has no live recorder or caller history; it cannot decide whether a later action will be refused by taint policy.")
 
@@ -368,10 +377,15 @@ func buildMCPExplainReportWithA2AContext(cfg *config.Config, cfgLabel, serverNam
 		}
 	} else {
 		verdict = mcp.ScanResponseDispatch(line, sc, cfg.MCPToolScanning.Enabled, scanOpts)
+		if cfg.MCPToolScanning.Enabled && responseIsToolsList(line) {
+			report.Notes = append(report.Notes, "This is a tools/list response. The runtime tool scanner checks tool definitions (mcp_tool_scanning), which this one-shot explanation does not run, so a clean result covers only the other response fields. Tool description, parameter-name and tool-name wording rules follow prompt_injection_detection.")
+		}
 		report.Notes = append(report.Notes, "A2A request context was not supplied; generic MCP response scanning was used, so this result does not evaluate A2A-specific response or Agent Card signature policy.")
 	}
 
 	if verdict.Error != "" {
+		// Nothing finished, so no check is listed.
+		report.Scanned = nil
 		report.Error = verdict.Error
 		return report, nil
 	}
@@ -388,11 +402,17 @@ func buildMCPExplainReportWithA2AContext(cfg *config.Config, cfgLabel, serverNam
 	report.Action = effectiveMCPExplainAction(verdict)
 	if kinds := mcp.ResponseTaintFindingKinds(verdict); len(kinds) > 0 {
 		report.Notes = append(report.Notes, "Response finding kinds: "+session.DescribeFindingKinds(kinds)+".")
+		if session.OnlyWordingFindings(kinds) {
+			report.Notes = append(report.Notes, explainWordingTaintWarning)
+		}
 	}
-	report.Patterns = dedupeMCPResponsePatternNames(verdict.Matches, verdict.DLPMatches)
+	report.Patterns = dedupeMCPResponsePatternNames(verdict.Matches, verdict.DLPMatches, verdict.ToolFindings)
+	if views := scanner.TextDLPMatchViews(verdict.DLPMatches); len(views) > 0 {
+		report.Notes = append(report.Notes, "DLP match views: "+strings.Join(views, ", ")+".")
+	}
 	report.Allowed = report.Action == config.ActionWarn
-	if scanner.HasInspectionLimit(verdict.DLPMatches) {
-		report.Notes = append(report.Notes, scanner.OperatorHintForPatterns(scanner.ScannerBodyDLP, []string{scanner.UninspectableJSONNumberPattern}))
+	if limit := firstInspectionLimitPattern(verdict.DLPMatches); limit != "" {
+		report.Notes = append(report.Notes, scanner.OperatorHintForPatterns(scanner.ScannerBodyDLP, []string{limit}))
 	} else if a2aActive {
 		if len(report.Patterns) == 0 {
 			report.Notes = append(report.Notes, "The A2A dispatcher returned a policy finding without a pattern name. Correct the response or its configured origin-scoped Agent Card trust.")
@@ -405,7 +425,8 @@ func buildMCPExplainReportWithA2AContext(cfg *config.Config, cfgLabel, serverNam
 		report.Remediation = mcpExplainRemediationFor(report.Patterns, serverName)
 		for _, pattern := range report.Patterns {
 			if config.IsCoreResponsePatternName(pattern) {
-				report.Notes = append(report.Notes, "core response floor finding "+pattern+" cannot be suppressed; fix the pattern precision in a release.")
+				// The match carries only a name, which a configured rule can share.
+				report.Notes = append(report.Notes, pattern+" is the name of a built-in core rule and cannot be suppressed through response_scanning. If the built-in rule matched, prompt_injection_detection.action: warn (or enabled: false) stops phrase matches from refusing responses. If a rule in your config has this name and matched, change its regex, or rename it and then suppress it for this server. If a bundle's rule did, add its ID to rules.disabled.")
 			}
 		}
 	}
@@ -439,8 +460,20 @@ func effectiveMCPExplainAction(verdict jsonrpc.ScanVerdict) string {
 
 // dedupeMCPResponsePatternNames returns the unique blocking response and DLP
 // pattern names in sorted order.
-func dedupeMCPResponsePatternNames(responseMatches []scanner.ResponseMatch, dlpMatches []scanner.TextDLPMatch) []string {
+func dedupeMCPResponsePatternNames(responseMatches []scanner.ResponseMatch, dlpMatches []scanner.TextDLPMatch, toolFindings []jsonrpc.ToolFinding) []string {
 	seen := make(map[string]struct{}, len(responseMatches)+len(dlpMatches))
+	for _, finding := range toolFindings {
+		for _, m := range finding.Matches {
+			if m.PatternName != "" {
+				seen[m.PatternName] = struct{}{}
+			}
+		}
+		for _, name := range finding.ToolPoison {
+			if name != "" {
+				seen[name] = struct{}{}
+			}
+		}
+	}
 	for _, m := range responseMatches {
 		if m.PatternName != "" {
 			seen[m.PatternName] = struct{}{}
@@ -563,4 +596,30 @@ func printMCPExplainReport(w io.Writer, report mcpExplainReport) {
 	for _, note := range report.Notes {
 		_, _ = fmt.Fprintf(w, "note: %s\n", note)
 	}
+}
+
+// firstInspectionLimitPattern names the inspection limit that refused the
+// content, so the note matches the limit that applied.
+func firstInspectionLimitPattern(matches []scanner.TextDLPMatch) string {
+	for _, match := range matches {
+		if match.IsInspectionLimit() {
+			return match.PatternName
+		}
+	}
+	return ""
+}
+
+// responseIsToolsList reports whether a JSON-RPC response carries a result.tools
+// array, the shape the runtime hands to the dedicated tool scanner.
+func responseIsToolsList(line []byte) bool {
+	var response struct {
+		Result struct {
+			Tools json.RawMessage `json:"tools"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(line, &response); err != nil {
+		return false
+	}
+	trimmed := bytes.TrimSpace(response.Result.Tools)
+	return len(trimmed) > 0 && trimmed[0] == '['
 }

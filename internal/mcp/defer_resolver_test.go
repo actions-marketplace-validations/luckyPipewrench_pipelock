@@ -212,7 +212,11 @@ func TestDeferredHTTPActivationDuringScanInvalidatesHold(t *testing.T) {
 	policyCfg := deferApprovalPolicy(config.DeferResolverProfile{})
 	policyCfg.Rules[0].ResolutionPolicy.ResolverProfile = ""
 	var calls atomic.Int32
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !isMCPUpstreamRequest(r) {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
 		calls.Add(1)
 		_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{}}`))
 	}))
@@ -267,7 +271,11 @@ func testDeferredHTTPKillSwitchRelease(t *testing.T, concurrent bool) {
 	var calls atomic.Int32
 	upstreamStarted := make(chan struct{})
 	upstreamRelease := make(chan struct{})
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !isMCPUpstreamRequest(r) {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
 		calls.Add(1)
 		close(upstreamStarted)
 		<-upstreamRelease
@@ -603,7 +611,7 @@ func TestRunHTTPProxy_DeferResolverAllowsBridge(t *testing.T) {
 		if !strings.Contains(body, "send_tool") {
 			t.Fatalf("upstream body = %s, want held call", body)
 		}
-	case <-time.After(time.Second):
+	case <-time.After(testwait.Deadline(time.Second)):
 		t.Fatalf("timed out waiting for bridge forward; stderr=%s stdout=%s", &stderr, &stdout)
 	}
 	if err := inputW.Close(); err != nil {
@@ -852,7 +860,7 @@ func TestForwardScannedInput_DeferCapacityBlocksAudit(t *testing.T) {
 		if !strings.Contains(blocked.ErrorMessage, "defer capacity exceeded") {
 			t.Fatalf("blocked = %+v, want defer capacity exceeded", blocked)
 		}
-	case <-time.After(time.Second):
+	case <-time.After(testwait.Deadline(time.Second)):
 		t.Fatalf("timed out waiting for capacity block; log=%s", &logBuf)
 	}
 	if strings.Contains(serverBuf.String(), "send_tool") {
@@ -922,7 +930,7 @@ func TestForwardScanned_ToolInventoryResolvesHeldActions(t *testing.T) {
 				if got.FinalDecision != tt.want || got.ResolutionSource != deferred.SourceToolInventory {
 					t.Fatalf("resolution = (%q,%q), want (%q,%q)", got.FinalDecision, got.ResolutionSource, tt.want, deferred.SourceToolInventory)
 				}
-			case <-time.After(time.Second):
+			case <-time.After(testwait.Deadline(time.Second)):
 				t.Fatal("inventory did not resolve held action")
 			}
 		})
@@ -966,7 +974,7 @@ func TestForwardScannedInput_DeferResolverShutdownDoesNotPanic(t *testing.T) {
 		}
 		select {
 		case <-done:
-		case <-time.After(time.Second):
+		case <-time.After(testwait.Deadline(time.Second)):
 			t.Fatalf("ForwardScannedInput did not shut down; log=%s server=%s", &logBuf, &serverBuf)
 		}
 		for range blockedCh {

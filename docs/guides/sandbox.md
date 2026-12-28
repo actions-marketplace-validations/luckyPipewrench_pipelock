@@ -1,5 +1,7 @@
 # Sandbox launch posture
 
+For flags and examples, see the [`pipelock sandbox` CLI reference](../cli/sandbox.md).
+
 `pipelock sandbox` applies three independent Linux containment layers at launch: a network namespace, Landlock filesystem rules, and a seccomp filter on `linux/amd64`. The launch status is evidence from the child after it applies those layers; a preflight result is only a capability probe.
 
 ## Child environment restrictions
@@ -18,6 +20,14 @@ For a [verified local MCP service](../configuration.md#registered-local-mcp-serv
 
 These are MCP and sandbox launch checks. `pipelock exec` steers cooperative clients through proxy environment settings, and `pipelock contain` uses a separate host containment boundary; neither command inherits this child-environment contract. The checks don't establish complete runtime or direct-egress coverage.
 
+## Cooperative MCP child proxy
+
+On Windows, macOS, or Linux, `pipelock mcp proxy --child-proxy -- <command>` starts an authenticated loopback HTTP proxy for a local unsandboxed MCP server. Pipelock supplies `HTTP_PROXY` and `HTTPS_PROXY` in both cases, clears `NO_PROXY`, enables Node's environment proxy support, and supplies a CA bundle when TLS interception is enabled. User-provided proxy overrides through `--env` or environment carriers are still refused.
+
+The helper handles CONNECT and absolute-URI HTTP requests. It shares the MCP invocation's taint state, receipts, audit log, and kill switch. [`egress_proxy`](../configuration.md#egress-proxy) can route the helper's outbound traffic through an HTTP parent.
+
+This is cooperative routing. A child can ignore the environment or use its own proxy settings, including WinINET or WPAD on Windows. Use the Linux sandbox bridge if you need network enforcement. `--child-proxy` and sandbox options are mutually exclusive.
+
 ## Outcomes
 
 | Outcome | Meaning |
@@ -31,11 +41,23 @@ Unix socket access is restricted separately from filesystem reads and writes. On
 
 The fallback notice appears on the launch outcome line, including `FULL`: full means the three required layers applied, but these Unix socket restrictions still limit runtime features. Python 3.14 and newer multiprocessing with the `forkserver` start method and Node `child_process.fork` with IPC require Landlock ABI 9 or newer; the fallback can refuse the forkserver or leave Node IPC waiting. Ordinary Node subprocess spawn with piped stdio and Tokio signal handling retain their connected socketpairs.
 
+The sandbox forwards MCP termination signals and standalone command cancellation from the OS thread that launched the command. This preserves signal delivery on ABI 6 and 7, where different Go threads can enter distinct Landlock domains even with identical rules. The command retains its filesystem and IPC restrictions.
+
 Landlock is mandatory for the normal Linux sandbox. A host that cannot apply it refuses the launch because the process would otherwise retain access to host files the sandbox claims to fence off. Use host-level `pipelock contain` when that is the deployment boundary available on an older kernel.
 
 On `linux/arm64` below Landlock ABI 9, a strict launch reports the missing Unix socket isolation requirement. ABI 9 does not remove the separate strict-mode seccomp requirement.
 
 `--strict` requires seccomp and descendant cleanup (the Linux child subreaper) as well as the network namespace; it refuses to start without either. A non-strict launch prints one startup warning when descendant cleanup is degraded: a detached descendant can then outlive the session and hold proxy shutdown open. On `linux/arm64`, the normal non-strict launch can be `partial` because the seccomp filter is not built for that architecture. Do not describe that launch as fully contained.
+
+## Refusals and audit lookup
+
+A refusal of a mediated HTTP request can carry `X-Pipelock-Request-ID` and a block reason. When `logging.output` is `file` or `both`, `logging.file` names a valid audit file, and `logging.include_blocked` is enabled, the refusal also carries `X-Pipelock-Operator` with the event lookup command. Run it with the sandbox config:
+
+```bash
+pipelock explain event <request-id> --config pipelock.yaml
+```
+
+Use a private regular file outside the workspace and other filesystem grants. The path must be canonical, with no symbolic links in the path or hard links to the file. The child checks that path again after it adds its private temp directory and the bridge socket directory, and refuses to start if either grant reaches the file. Move a config-relative audit file out of a granted directory by setting an absolute `logging.file` path. The sandbox writes audit records only to the file, even when `logging.output` is `both`. If there is no file sink or blocked-event logging is disabled, the startup message explains why refusal responses omit `X-Pipelock-Operator`.
 
 ## Workspace renames and hard links
 
@@ -45,21 +67,15 @@ Landlock ABI 1 permits same-directory operations but denies cross-directory rena
 
 A kernel that does not report erratum 3 as fixed, including one too old to report Landlock errata at all, gets the same `EXDEV` behavior as ABI 1. Without that fix, a rename or link through a bind mount can widen access and bypass `REFER` limits, so the sandbox withholds `REFER` rather than rely on it. See the kernel's [Errata](https://docs.kernel.org/userspace-api/landlock.html#landlock-errata) section.
 
-On Landlock ABI 6 or newer, the filesystem rules and the IPC scope rules stay separate layers. Both layers grant `LANDLOCK_ACCESS_FS_REFER` on the writable directory grants, because the kernel denies an ungranted `REFER` in every layer, even one that only sets IPC scopes. See the kernel's [Filesystem flags](https://docs.kernel.org/userspace-api/landlock.html#filesystem-flags), [Layers of file path access rights](https://docs.kernel.org/userspace-api/landlock.html#layers-of-file-path-access-rights), and [File renaming and linking (ABI < 2)](https://docs.kernel.org/userspace-api/landlock.html#file-renaming-and-linking-abi-2) documentation (`Documentation/userspace-api/landlock.rst`).
+On Landlock ABI 6 or newer, the filesystem rules and the IPC scope rules stay separate layers. When the kernel reports erratum 3 fixed, both layers grant `LANDLOCK_ACCESS_FS_REFER` on the writable directory grants, because the kernel denies an ungranted `REFER` in every layer, even one that only sets IPC scopes. See the kernel's [Filesystem flags](https://docs.kernel.org/userspace-api/landlock.html#filesystem-flags), [Layers of file path access rights](https://docs.kernel.org/userspace-api/landlock.html#layers-of-file-path-access-rights), and [File renaming and linking (ABI < 2)](https://docs.kernel.org/userspace-api/landlock.html#file-renaming-and-linking-abi-2) documentation (`Documentation/userspace-api/landlock.rst`).
 
 ## Ubuntu and AppArmor user-namespace restriction
 
-Ubuntu 24.04 and later restrict unprivileged user namespaces with AppArmor by default (`kernel.apparmor_restrict_unprivileged_userns = 1`). On such a host `pipelock sandbox --dry-run` can report `CAPABILITIES_OK` with the network layer `available`, because the dry run only probes capabilities, and the real launch then fails after the network layer reports `ACTIVE`:
+[Ubuntu restricts unprivileged user namespaces through AppArmor](https://documentation.ubuntu.com/release-notes/24.04/). The kernel can allow a process to create a user namespace and still deny the permission needed to bring up the local network interface (loopback) inside it. The sandbox needs loopback to reach its proxy.
 
-```text
-[sandbox] loopback: netlink error: operation not permitted
-exit status 1
-```
+Run `pipelock sandbox --dry-run -- COMMAND` with the same flags and account you plan to use. The dry run tests the private network in a temporary process. If the host denies loopback setup, the network layer reports `unavailable` and the dry run exits 2. An actual launch stops before your command starts. The dry run doesn't start the proxy bridge, apply the file rules to your command, or test whether the command can use the proxy.
 
-Check the setting with `sysctl kernel.apparmor_restrict_unprivileged_userns`. A value of `1` means the restriction is on. There are two ways to let the sandbox start, and each one changes host policy:
-
-- Give the `pipelock` binary an AppArmor profile that allows the `userns` permission. The rest of the host keeps the restriction, but AppArmor confinement carries across `exec`, so the agent the sandbox launches runs under the same profile and gets the same permission unless the profile moves it to a separate profile when it starts.
-- Set `kernel.apparmor_restrict_unprivileged_userns=0` with `sysctl`. This lifts the restriction for every unprivileged program on the host, which gives up a hardening Ubuntu applies against user-namespace kernel exploits, so use it only on a machine you accept that for (a disposable test VM, for example).
+Check the kernel log for an AppArmor denial at the time of the test. A container policy can also restrict network setup. Ask the host administrator to review the policy for this program, or use a host that supports the required isolation. The advisory override below can't recover from a failure after user namespace creation.
 
 ## Advisory network override
 

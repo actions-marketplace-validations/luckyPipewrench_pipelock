@@ -7,6 +7,39 @@ import (
 	"testing"
 )
 
+func TestLogBlockedDetailMatchView(t *testing.T) {
+	logger, sink := newLoggerWithEmitter(t)
+	defer logger.Close()
+	const view = "dlp_normalized:query_subsequence"
+	logger.LogBlockedDetail(NewMethodLogContext("GET"), ScannerDLP, "DLP match: Credit Card Number (medium)", BlockDetail{MatchView: view})
+	event, ok := sink.lastEvent()
+	if !ok || event.Fields["match_view"] != view {
+		t.Fatalf("missing match view in operator event: %+v", event)
+	}
+}
+
+func TestLogBlockedDetailIssuerIDEvidence(t *testing.T) {
+	for _, reason := range []string{"", "history_unread_body"} {
+		t.Run(reason, func(t *testing.T) {
+			logger, sink := newLoggerWithEmitter(t)
+			defer logger.Close()
+			logger.LogBlockedDetail(NewMethodLogContext("GET"), "entropy", "high entropy path segment", BlockDetail{IssuerIDEvidence: reason})
+			event, ok := sink.lastEvent()
+			if !ok {
+				t.Fatal("missing operator event")
+			}
+			value, present := event.Fields["issuer_id_evidence"]
+			if reason == "" {
+				if present {
+					t.Fatal("legacy event acquired an evidence status")
+				}
+			} else if value != reason {
+				t.Fatalf("operator reason = %v", value)
+			}
+		})
+	}
+}
+
 // TestLogBlockedDetail_InfrastructureErrorOmitsMITRETechnique pins the
 // headline label fix from issue #440: a DNS resolver wobble blocked by the
 // SSRF layer must not emit mitre_technique=T1046, because the resolver had no
@@ -46,8 +79,8 @@ func TestLogBlockedDetail_InfrastructureErrorOmitsMITRETechnique(t *testing.T) {
 			if tech, present := ev.Fields["mitre_technique"]; present && tech != "" {
 				t.Errorf("infrastructure_error must NOT carry mitre_technique; got %v", tech)
 			}
-			if _, present := ev.Fields["block_class"]; present {
-				t.Error("HTTP event must not export block_class")
+			if ev.Fields["block_class"] != BlockClassInfrastructureError {
+				t.Errorf("HTTP infrastructure_error block_class = %v", ev.Fields["block_class"])
 			}
 			if got := ev.Fields["display_label"]; got != tc.wantDisplayLabel {
 				t.Errorf("display_label = %v, want %s", got, tc.wantDisplayLabel)
@@ -78,6 +111,9 @@ func TestLogBlockedDetail_ThreatClassKeepsMITRETechnique(t *testing.T) {
 	if ev.Fields["mitre_technique"] != "T1046" {
 		t.Errorf("real SSRF must still emit mitre_technique=T1046; got %v", ev.Fields["mitre_technique"])
 	}
+	if ev.Fields["block_class"] != BlockClassThreat {
+		t.Errorf("explicit threat class = %v", ev.Fields["block_class"])
+	}
 	if got, present := ev.Fields["display_label"]; present && got != "" {
 		t.Errorf("threat-class block must not surface a display_label; got %v", got)
 	}
@@ -103,6 +139,9 @@ func TestLogBlockedDetail_LegacyLogBlockedKeepsMITRE_T1046(t *testing.T) {
 	}
 	if ev.Fields["mitre_technique"] != "T1046" {
 		t.Errorf("legacy LogBlocked wrapper must keep T1046 on threat class; got %v", ev.Fields["mitre_technique"])
+	}
+	if _, present := ev.Fields["block_class"]; present {
+		t.Errorf("LogBlocked must not export block_class, got %v", ev.Fields["block_class"])
 	}
 }
 

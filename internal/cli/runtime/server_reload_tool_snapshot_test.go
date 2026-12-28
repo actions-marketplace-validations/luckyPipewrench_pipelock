@@ -6,6 +6,7 @@ package runtime
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -37,7 +38,7 @@ func TestServerReloadToolPoisonSnapshotAfterConcurrentRequest(t *testing.T) {
 		t.Run(testCase.name, func(t *testing.T) {
 			xdgDataHome := t.TempDir()
 			t.Setenv("XDG_DATA_HOME", xdgDataHome)
-			testport.WithRetry(t, 2, func(addrs []string) error {
+			testport.WithAddrs(t, 2, func(addrs []string) error {
 				var bundleDir string
 				wantInitialPatterns, wantFinalPatterns := 0, 1
 				if testCase.removeBundle {
@@ -77,7 +78,7 @@ logging:
   format: json
   output: stdout
 `, fetchAddr))
-				s, buf := newTestServer(t, func(o *ServerOpts) {
+				s, buf := newTestServerForStart(t, func(o *ServerOpts) {
 					o.ConfigFile = cfgPath
 					o.Listen = fetchAddr
 					o.ListenChanged = true
@@ -146,16 +147,25 @@ logging:
 					defer reloader.Done()
 					reloadDone <- s.Reload(next)
 				}()
+				var earlyReloadErr error
+				earlyReload := false
 				testwait.For(t, 5*time.Second, func() bool {
 					select {
 					case <-paused:
 						return true
 					case err := <-reloadDone:
-						t.Fatalf("reload returned before publication hook: %v", err)
+						earlyReloadErr, earlyReload = err, true
+						return true
 					default:
 					}
 					return false
 				}, "reload to publish proxy config")
+				if earlyReload {
+					if earlyReloadErr == nil {
+						return errors.New("reload returned before publication hook")
+					}
+					return fmt.Errorf("reload returned before publication hook: %w", earlyReloadErr)
+				}
 				if testCase.requestDuringReload {
 					// Until server state is published, both reload directions
 					// must keep enforcing the previous tool-rule snapshot.
@@ -166,7 +176,7 @@ logging:
 				select {
 				case err := <-reloadDone:
 					if err != nil {
-						t.Fatalf("reload: %v", err)
+						return fmt.Errorf("reload: %w", err)
 					}
 				case <-time.After(testwait.Deadline(5 * time.Second)):
 					t.Fatal("reload did not finish")

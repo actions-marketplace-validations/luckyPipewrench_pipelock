@@ -9,7 +9,7 @@ import * as path from "node:path";
 import { parseArgs } from "node:util";
 import { verifyAuditPacket } from "./audit-packet.js";
 import { evidenceChainKey, verifyChain } from "./chain.js";
-import { analyzeLifecycle } from "./lifecycle.js";
+import { analyzeLifecycle, closeEndsChain } from "./lifecycle.js";
 import {
   baseHealthy,
   baseUnlinked,
@@ -22,7 +22,6 @@ import {
   readSessionReceipts,
   resolveBaseSessions,
   runSessionBase,
-  isRunSession,
   verifyBase,
   withBaseHistorySnapshot,
   type BaseFinding,
@@ -45,6 +44,7 @@ import {
 } from "./rotation.js";
 import type { Receipt } from "./types.js";
 import { runAARPCommand } from "./aarp/cli.js";
+import { runV3Command } from "./v3/cli.js";
 import { comparableProvenance, runProvenanceFixture } from "./provenance-proof.js";
 import {
   RuntimeError,
@@ -90,7 +90,7 @@ function usage(command?: string): string {
   if (command === "provenance") {
     return "Usage: pipelock-verifier-ts provenance PATH [--allow-incomplete]";
   }
-  return "Usage: pipelock-verifier-ts {audit-packet|chain|receipt|aarp|provenance} PATH [flags]";
+  return "Usage: pipelock-verifier-ts {audit-packet|chain|receipt|aarp|provenance|v3} PATH [flags]";
 }
 
 function requireOneArg(positionals: string[], command: string): string {
@@ -125,7 +125,7 @@ async function runAuditPacketCommand(args: string[]): Promise<number> {
   if (!report.valid) {
     reportFailure(`audit packet ${report.path}: ${report.errors?.[0] ?? "not valid"}`);
   }
-  return report.valid ? 0 : 1;
+  return report.valid ? 0 : report.status === prefixStatus ? 3 : 1;
 }
 
 // resolveSignerKeys resolves every --key value and joins the trusted set.
@@ -177,21 +177,6 @@ export interface ChainSetReport {
 // ("proxy") after its close, so deleting the later runs leaves a chain that
 // ends at a genuine close. The session comes from the closed run's signed
 // session_open. Called only after the chain verified.
-function closeEndsChain(receipts: Receipt[]): boolean {
-  const close = receipts.at(-1)?.action_record?.session_control;
-  if (close?.["kind"] !== "session_close") return false;
-  const runNonce = (close["close"] as Record<string, unknown> | undefined)?.["run_nonce"];
-  for (let i = receipts.length - 1; i >= 0; i--) {
-    const ctrl = receipts[i]?.action_record?.session_control;
-    const open = ctrl?.["open"] as Record<string, unknown> | undefined;
-    if (ctrl?.["kind"] !== "session_open" || open === undefined || open["run_nonce"] !== runNonce)
-      continue;
-    const session = open["recorder_session"];
-    return typeof session === "string" && isRunSession(session);
-  }
-  return false;
-}
-
 async function chainReportFor(
   label: string,
   receipts: Receipt[],
@@ -775,6 +760,8 @@ async function main(): Promise<number> {
       return runChainCommand(args);
     case "receipt":
       return runReceiptCommand(args);
+    case "v3":
+      return runV3Command(args);
     case "aarp":
       return runAARPCommand(args);
     case "provenance":

@@ -490,6 +490,7 @@ func extractEvidenceReceiptsFromBytes(data []byte, label string) ([]EvidenceRece
 // delivers each v2 evidence receipt, so a caller retains only receipts.
 func walkEvidenceReceiptLines(input io.Reader, label string, deliver func(EvidenceReceipt)) error {
 	scanner := bufio.NewScanner(input)
+	scanner.Split(evidencename.SplitLegacyJSONLines)
 	scanner.Buffer(make([]byte, 0, 64<<10), maxChainLineBytes)
 	line := 0
 	for scanner.Scan() {
@@ -498,7 +499,9 @@ func walkEvidenceReceiptLines(input io.Reader, label string, deliver func(Eviden
 		if len(raw) == 0 {
 			continue
 		}
-		if err := jsonscan.RejectDuplicateKeys(raw); err != nil {
+		// Check outer names against the full entry schema, as
+		// recorder.ParseEntryLine does, so unread fields cannot diverge.
+		if err := jsonscan.RejectNonCanonicalFields(raw, new(recorder.Entry)); err != nil {
 			return fmt.Errorf("%s line %d: decode recorder entry: %w", label, line, err)
 		}
 		var entry recorderLine

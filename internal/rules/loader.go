@@ -72,6 +72,9 @@ type LoadResult struct {
 	Warnings         []string       // non-fatal warnings (expired bundles, etc.)
 	StandardDLP      StandardSource // where DLP standard tier came from
 	StandardResponse StandardSource // where response standard tier came from
+	// InactiveLanguageRules counts official wording rules left out because the
+	// config doesn't ask for the built-in rules.
+	InactiveLanguageRules int
 }
 
 // CompiledToolPoisonRule is a pre-compiled regex for tool-poison detection.
@@ -414,7 +417,7 @@ func loadOneBundle(bundleDir, dirName string, opts LoadOptions, ctx *bundleExecC
 	// Check pipelock-* name reservation: only official signers allowed.
 	// Track official status for degraded-mode detection (based on verified
 	// signature, not directory name).
-	official := strings.HasPrefix(bundle.Name, reservedBundlePrefix) && isOfficialFingerprint(lock.SignerFingerprint, trustEmbeddedKeys)
+	official := !lock.Unsigned && strings.HasPrefix(bundle.Name, reservedBundlePrefix) && isOfficialFingerprint(lock.SignerFingerprint, trustEmbeddedKeys)
 	if strings.HasPrefix(bundle.Name, reservedBundlePrefix) && !official {
 		ctx.Result.Errors = append(ctx.Result.Errors, BundleError{
 			Name:   dirName,

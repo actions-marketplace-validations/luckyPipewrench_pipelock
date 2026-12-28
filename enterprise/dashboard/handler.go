@@ -24,6 +24,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/luckyPipewrench/pipelock/internal/evidence/receiptinput"
+
 	"github.com/luckyPipewrench/pipelock/internal/evidenceview"
 	"github.com/luckyPipewrench/pipelock/internal/license"
 )
@@ -868,6 +870,10 @@ func (d *dashboardHandler) handleOverview(w http.ResponseWriter, r *http.Request
 }
 
 func writeEvidenceReadError(w http.ResponseWriter, err error, fallback string) {
+	if errors.Is(err, receiptinput.ErrUnsupported) {
+		http.Error(w, err.Error(), http.StatusConflict)
+		return
+	}
 	if errors.Is(err, errReceiptGroupNeedsVerification) {
 		http.Error(w, "receipt group evidence requires group verification; run pipelock verify-receipt with --chain set to the evidence directory and --key set to a trusted public key", http.StatusConflict)
 		return
@@ -945,7 +951,12 @@ type investigatorPageData struct {
 	SessionID   string
 	Seq         string
 	Explanation evidenceview.DecisionExplanation
-	RawAllowed  bool
+	// Records lists every record of the action in chain order.
+	Records []evidenceview.DecisionExplanation
+	// Incomplete marks a bounded view in which a later record of the action
+	// may be missing, so the verdict shown may not be final.
+	Incomplete bool
+	RawAllowed bool
 }
 
 func (d *dashboardHandler) handleAgents(w http.ResponseWriter, r *http.Request) {
@@ -959,7 +970,7 @@ func (d *dashboardHandler) handleAgents(w http.ResponseWriter, r *http.Request) 
 	filter := d.model.ResolveFilter(r)
 	groups, err := d.model.Agents(filter)
 	if err != nil {
-		http.Error(w, "could not read agent evidence", http.StatusInternalServerError)
+		writeEvidenceReadError(w, err, "could not read agent evidence")
 		return
 	}
 	data := agentsPageData{
@@ -990,7 +1001,7 @@ func (d *dashboardHandler) handleAgent(w http.ResponseWriter, r *http.Request) {
 	filter := d.model.ResolveFilter(r)
 	group, found, err := d.model.Agent(agentID, filter)
 	if err != nil {
-		http.Error(w, "could not read agent evidence", http.StatusInternalServerError)
+		writeEvidenceReadError(w, err, "could not read agent evidence")
 		return
 	}
 	if !found {
@@ -1246,9 +1257,9 @@ func (d *dashboardHandler) handleSessionReceipt(w http.ResponseWriter, r *http.R
 		return
 	}
 	actionID := parts[2]
-	explanation, found, err := d.model.ReceiptDetail(sessionID, actionID)
+	detail, found, err := d.model.ReceiptActionDetail(sessionID, actionID)
 	if err != nil {
-		http.Error(w, "could not read receipt detail", http.StatusInternalServerError)
+		writeEvidenceReadError(w, err, "could not read receipt detail")
 		return
 	}
 	if !found {
@@ -1256,14 +1267,22 @@ func (d *dashboardHandler) handleSessionReceipt(w http.ResponseWriter, r *http.R
 		return
 	}
 	raw := rawAllowedFromContext(r)
+	explanation, records := detail.Headline, detail.Records
 	if !raw {
 		explanation = evidenceview.RedactExplanation(explanation)
+		redacted := make([]evidenceview.DecisionExplanation, len(records))
+		for i, rec := range records {
+			redacted[i] = evidenceview.RedactExplanation(rec)
+		}
+		records = redacted
 	}
 	data := investigatorPageData{
 		Nav:         navFromContext(r),
 		SessionID:   sessionID,
 		Seq:         explanation.ChainSeq.Detail,
 		Explanation: explanation,
+		Records:     records,
+		Incomplete:  detail.Incomplete,
 		RawAllowed:  raw,
 	}
 	var buf bytes.Buffer

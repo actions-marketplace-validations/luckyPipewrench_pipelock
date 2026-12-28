@@ -186,3 +186,87 @@ func TestSummarizeCommandValidatesInput(t *testing.T) {
 		}
 	}
 }
+
+func TestFormatStatusCounts(t *testing.T) {
+	t.Parallel()
+
+	if got := formatStatusCounts(nil); got != "none" {
+		t.Fatalf("empty counts = %q, want none", got)
+	}
+	if got := formatStatusCounts(map[int]int{503: 2, 0: 1, 200: 7}); got != "0=1 200=7 503=2" {
+		t.Fatalf("counts = %q", got)
+	}
+}
+
+// TestLogSummaryNamesStatusCountsOnFailure swaps os.Stderr, so it must not run
+// in parallel with other tests.
+func TestLogSummaryNamesStatusCountsOnFailure(t *testing.T) {
+	old := os.Stderr
+	t.Cleanup(func() { os.Stderr = old })
+	capture := func(res *result) string {
+		t.Helper()
+		f, err := os.CreateTemp(t.TempDir(), "stderr")
+		if err != nil {
+			t.Fatalf("create stderr capture: %v", err)
+		}
+		os.Stderr = f
+		logSummary("on", res)
+		os.Stderr = old
+		if err := f.Close(); err != nil {
+			t.Fatalf("close stderr capture: %v", err)
+		}
+		out, err := os.ReadFile(f.Name())
+		if err != nil {
+			t.Fatalf("read stderr capture: %v", err)
+		}
+		return string(out)
+	}
+
+	for _, tc := range []struct {
+		name string
+		perf performanceReport
+		want string
+	}{
+		{"unexpected", performanceReport{Unexpected: 2, StatusCounts: map[int]int{503: 2, 200: 7}}, "200=7 503=2"},
+		{"errors", performanceReport{Errors: 1, StatusCounts: map[int]int{0: 1, 200: 7}}, "0=1 200=7"},
+		{"body read errors", performanceReport{BodyReadErrors: 1, StatusCounts: map[int]int{200: 8}}, "200=8"},
+	} {
+		out := capture(&result{Performance: tc.perf})
+		want := `"on": performance: measured status counts ` + tc.want + "\n"
+		if !strings.Contains(out, want) {
+			t.Errorf("%s: log does not name the status counts\nwant line containing %q\ngot:\n%s", tc.name, want, out)
+		}
+	}
+
+	if out := capture(&result{Performance: performanceReport{StatusCounts: map[int]int{200: 9}}}); strings.Contains(out, "measured status counts") {
+		t.Errorf("clean run logged status counts:\n%s", out)
+	}
+}
+
+func TestSampleIdentityDestinationPools(t *testing.T) {
+	a := fakeResult(100, 100, 100, verdictPass, perfMeasured)
+	a.Inputs.Workload.Destinations = destinationsPerRequest
+	a.Inputs.Workload.DestinationPool = newDestinationPlan(4, []string{"10001", "10002"})
+	b := a
+	b.Inputs.Workload.DestinationPool = newDestinationPlan(4, []string{"20001", "20002"})
+	if sampleIdentity(a) != sampleIdentity(b) {
+		t.Fatal("ephemeral ports changed sample identity")
+	}
+	if a.Inputs.Workload.DestinationPool.Ports[0] != "10001" {
+		t.Fatal("comparison mutated recorded ports")
+	}
+	b.Inputs.Workload.Destinations = destinationsSingle
+	b.Inputs.Workload.DestinationPool = nil
+	if sampleIdentity(a) == sampleIdentity(b) {
+		t.Fatal("different destination modes shared sample identity")
+	}
+	b = a
+	b.Inputs.Workload.DestinationPool = newDestinationPlan(4, []string{"10001"})
+	if sampleIdentity(a) == sampleIdentity(b) {
+		t.Fatal("different pool dimensions shared sample identity")
+	}
+	b.Inputs.Workload.DestinationPool = newDestinationPlan(4, []string{"10001", "10002", "10003"})
+	if len(b.Inputs.Workload.DestinationPool.Aliases) != len(a.Inputs.Workload.DestinationPool.Aliases) || sampleIdentity(a) == sampleIdentity(b) {
+		t.Fatal("different port counts with equal aliases shared sample identity")
+	}
+}

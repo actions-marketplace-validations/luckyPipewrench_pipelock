@@ -92,6 +92,10 @@ func TestInterceptIssuerQueryEndToEnd(t *testing.T) {
 			if got := do(step.path, step.agent); got != step.want {
 				t.Fatalf("status=%d, want %d", got, step.want)
 			}
+			if step.name == "issued value" {
+				assertMetricSampleValue(t, m, `pipelock_url_check_decisions_total{check="entropy",outcome="relieved",part="url",transport="intercept"}`, 1)
+				assertMetricSampleValue(t, m, `pipelock_url_check_decisions_total{check="entropy",outcome="blocked",part="url",transport="intercept"}`, 1)
+			}
 		})
 	}
 	auditBytes, err := os.ReadFile(filepath.Clean(auditPath))
@@ -552,7 +556,7 @@ func TestIssuerQueryJSONPositions(t *testing.T) {
 // its input: two values differing only in invalid UTF-8 bytes must not share
 // an allowance, and moving bytes across a field boundary must change it.
 func TestIssuerQueryDigestIsByteExact(t *testing.T) {
-	s := &issuerQueryStore{}
+	s := &issuerQueryStore{issuerIDLedger: &issuerIDLedger{}}
 	a := s.digest("https", "api.vendor.example", "443", "/page", "cursor", "tok\xff")
 	b := s.digest("https", "api.vendor.example", "443", "/page", "cursor", "tok\xfe")
 	if a == b {

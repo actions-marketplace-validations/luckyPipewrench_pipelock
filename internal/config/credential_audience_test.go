@@ -74,8 +74,8 @@ func TestMarkBuiltInCredentialAudienceHosts_OnlyExactBuiltins(t *testing.T) {
 
 	patterns := []DLPPattern{builtIn}
 	markBuiltInCredentialAudienceHosts(patterns)
-	if got := patterns[0].CredentialAudienceHosts; len(got) != 1 || got[0] != "*.anthropic.com" {
-		t.Fatalf("exact built-in audience hosts = %#v, want [*.anthropic.com]", got)
+	if got := patterns[0].CredentialAudienceHosts; len(got) != 3 || got[0] != "api.anthropic.com" || got[1] != "platform.claude.com" || got[2] != "mcp-proxy.anthropic.com" {
+		t.Fatalf("exact built-in audience hosts = %#v, want the three compiled Anthropic hosts", got)
 	}
 
 	patterns[0].CredentialAudienceHosts = nil
@@ -173,7 +173,7 @@ suppress:
 	}
 	foundAudience := false
 	for _, pattern := range cfg.DLP.Patterns {
-		if pattern.Name == "OpenAI API Key" && len(pattern.CredentialAudienceHosts) == 1 && pattern.CredentialAudienceHosts[0] == "*.openai.com" {
+		if pattern.Name == "OpenAI API Key" && len(pattern.CredentialAudienceHosts) == 1 && pattern.CredentialAudienceHosts[0] == "api.openai.com" {
 			foundAudience = true
 			break
 		}
@@ -194,7 +194,7 @@ suppress:
 		case strings.HasPrefix(warning.Field, "dlp.patterns[") && strings.HasSuffix(warning.Field, ".exempt_domains"):
 			patternWarning = strings.Contains(warning.Message, warning.Field)
 		case warning.Field == "suppress[0].path":
-			suppressWarning = strings.Contains(warning.Message, warning.Field)
+			suppressWarning = strings.Contains(warning.Message, "suppress[0]")
 		}
 	}
 	if !patternWarning || !suppressWarning {
@@ -363,7 +363,7 @@ func TestJWTCredentialAudience_CompiledQueryOnlyMetadata(t *testing.T) {
 	}
 	wantHosts := []string{"release-assets.githubusercontent.com"}
 	if strings.Join(builtIn.CredentialAudienceHosts, ",") != strings.Join(wantHosts, ",") ||
-		builtIn.CredentialAudienceCarrierMask != CredentialAudienceCarrierURLQuery|CredentialAudienceCarrierRegistryBearer|CredentialAudienceCarrierRegistryBasic ||
+		builtIn.CredentialAudienceCarrierMask != CredentialAudienceCarrierURLQuery|CredentialAudienceCarrierRegistryBearer|CredentialAudienceCarrierRegistryBasic|CredentialAudienceCarrierSignInBearer ||
 		builtIn.CredentialAudienceAuthorizationOnly || len(builtIn.CredentialAudienceGitHosts) != 0 {
 		t.Fatalf("JWT compiled audience = %#v", builtIn)
 	}
@@ -380,7 +380,6 @@ func TestJWTCredentialAudience_CompiledQueryOnlyMetadata(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			p := builtIn
-			p.CredentialAudienceHosts, p.CredentialAudienceCarrierMask = nil, 0
 			mutate(&p)
 			patterns := []DLPPattern{p}
 			markBuiltInCredentialAudienceHosts(patterns)
@@ -404,7 +403,7 @@ func TestJWTCredentialAudience_CompiledQueryOnlyMetadata(t *testing.T) {
 	exact.CredentialAudienceHosts, exact.CredentialAudienceCarrierMask = nil, 0
 	patterns := []DLPPattern{exact}
 	markBuiltInCredentialAudienceHosts(patterns)
-	if len(patterns[0].CredentialAudienceHosts) != 1 || patterns[0].CredentialAudienceCarrierMask != CredentialAudienceCarrierURLQuery|CredentialAudienceCarrierRegistryBearer|CredentialAudienceCarrierRegistryBasic {
+	if len(patterns[0].CredentialAudienceHosts) != 1 || patterns[0].CredentialAudienceCarrierMask != CredentialAudienceCarrierURLQuery|CredentialAudienceCarrierRegistryBearer|CredentialAudienceCarrierRegistryBasic|CredentialAudienceCarrierSignInBearer {
 		t.Fatalf("exact built-in lost its audience: %#v", patterns[0])
 	}
 }

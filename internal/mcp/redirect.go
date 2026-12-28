@@ -6,8 +6,6 @@ package mcp
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os/exec"
@@ -16,6 +14,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/a2amethods"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/jsonrpc"
+	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
 
 // redirectManifest describes the operation context passed to built-in
@@ -37,11 +36,11 @@ type RedirectRuntime struct {
 	QuarantineDir string // resolved path, default: os.TempDir()+"/pipelock-quarantine"
 }
 
-// argsDigest returns a SHA-256 prefix + length summary of tool arguments
-// for audit logging. Never log raw args - they may contain secrets.
+// argsDigest returns a keyed fingerprint prefix and byte count for audit logging.
+// Tool arguments may contain secrets.
 func argsDigest(args string) string {
-	h := sha256.Sum256([]byte(args))
-	return fmt.Sprintf("sha256:%s len=%d", hex.EncodeToString(h[:8]), len(args))
+	digest := fingerprint("args-summary", []byte(args))
+	return fmt.Sprintf("hmac-sha256:%x len=%d", digest[:8], len(args))
 }
 
 // redirectTimeout is the maximum time a redirect handler may run before
@@ -172,4 +171,15 @@ func executeRedirect(profile config.RedirectProfile, profileName string, request
 		Response:  data,
 		LatencyMs: latencyMs,
 	}
+}
+
+// mergeRedirectResponseDLP preserves scan failures before output attribution.
+func mergeRedirectResponseDLP(verdict jsonrpc.ScanVerdict, dlp scanner.TextDLPResult) jsonrpc.ScanVerdict {
+	verdict.DLPMatches = append(verdict.DLPMatches, dlp.Findings()...)
+	verdict.Clean = verdict.Clean && dlp.Clean
+	if err := dlp.Err(); err != nil && verdict.Error == "" {
+		verdict.Error = err.Error()
+		verdict.Action = config.ActionBlock
+	}
+	return verdict
 }

@@ -24,6 +24,7 @@ func dlpAgentTrafficFixtures(t *testing.T) map[string]string {
 		"Anthropic API Key":                  "sk-" + "ant-" + strings.Repeat("A", 24),
 		"OpenAI API Key":                     "sk-" + "proj-" + strings.Repeat("B", 24),
 		"OpenAI Service Key":                 "sk-" + "svcacct-" + strings.Repeat("C", 24),
+		"OpenAI Admin Key":                   "sk-" + "admin-" + strings.Repeat("C", 24),
 		"Fireworks API Key":                  "fw_" + strings.Repeat("D", 22),
 		"LLM Router API Key":                 "sk-or-v1-" + strings.Repeat("a", 24),
 		"Answer Engine API Key":              "pplx-" + strings.Repeat("E", 24),
@@ -48,12 +49,16 @@ func dlpAgentTrafficFixtures(t *testing.T) map[string]string {
 		"Redis Connection String":            "redis://:" + strings.Repeat("s", 12) + "@cache.example:6379",
 		"AWS Access ID":                      "AKIA" + strings.Repeat("V", 16),
 		"AWS Secret Key":                     "aws_secret_access_key = " + strings.Repeat("W", 40),
+		"Amazon Bedrock Long-Term API Key":   "ABSK" + "QmVkcm9j" + "a0FQSU" + "tleS" + strings.Repeat("Ab", 4) + "+/=",
+		"Amazon Bedrock Short-Term API Key":  "bedrock-" + "api-key-" + bedrockShortPreamble() + "Ab9",
 		"Google OAuth Token":                 "ya29." + strings.Repeat("X", 24),
 		"GCP Service Account Private Key ID": `"private_key_id":"` + strings.Repeat("a", 40) + `"`,
 		"Azure Storage Account Key":          "AccountKey=" + strings.Repeat("Y", 86) + "==",
 		"Azure SAS Token":                    "sig=" + strings.Repeat("Z", 43) + "=",
 		"Slack Token":                        "xoxb-" + strings.Repeat("1", 16),
 		"Slack App Token":                    "xapp-1-" + strings.Repeat("A", 12) + "-2-" + strings.Repeat("b", 16),
+		"Slack Refresh Token":                "xoxe-" + "1-" + strings.Repeat("A", 16),
+		"Slack Workflow Token":               "xwfp-" + strings.Repeat("1", 16),
 		"Discord Bot Token":                  "M" + strings.Repeat("A", 23) + "." + strings.Repeat("B", 6) + "." + strings.Repeat("C", 27),
 		"Twilio API Key":                     "SK" + strings.Repeat("a", 32),
 		"SendGrid API Key":                   "SG." + strings.Repeat("D", 22) + "." + strings.Repeat("E", 43),
@@ -62,12 +67,15 @@ func dlpAgentTrafficFixtures(t *testing.T) map[string]string {
 		"Hugging Face Token":                 "hf_" + strings.Repeat("H", 34),
 		"Databricks Token":                   "dapi" + strings.Repeat("a", 32),
 		"Replicate API Token":                "r8_" + strings.Repeat("b", 40),
-		"Together AI Key":                    "tok_" + strings.Repeat("c", 40),
+		"Together AI Key":                    "tgp_" + "v1_" + strings.Repeat("c", 43),
 		"Pinecone API Key":                   "pcsk_" + strings.Repeat("I", 36),
 		"Groq API Key":                       "gsk_" + strings.Repeat("J", 48),
 		"xAI API Key":                        "xai-" + strings.Repeat("K", 80),
 		"DigitalOcean Token":                 "dop_v1_" + strings.Repeat("d", 64),
+		"Doppler Token":                      "dp.st.dev." + strings.Repeat("aB3x", 10),
+		"1Password Secret Key":               "A3-" + strings.Repeat("B", 6) + "-" + strings.Repeat("C", 11) + strings.Repeat("-D7EF8", 3),
 		"HashiCorp Vault Token":              "hvs." + strings.Repeat("L", 24),
+		"Heroku OAuth Token":                 "HRKU-" + strings.Repeat("Ab3_", 15),
 		"Vercel Token":                       "vercel_" + strings.Repeat("M", 24),
 		"Supabase Service Key":               "sb_secret_" + strings.Repeat("N", 22) + "_" + strings.Repeat("O", 8),
 		"npm Token":                          "npm_" + strings.Repeat("P", 36),
@@ -75,10 +83,11 @@ func dlpAgentTrafficFixtures(t *testing.T) map[string]string {
 		"Linear API Key":                     "lin_api_" + strings.Repeat("R", 40),
 		"Notion API Key":                     "ntn_" + strings.Repeat("S", 40),
 		"Sentry Auth Token":                  "sntrys_" + strings.Repeat("T", 40),
+		"age Secret Key":                     "AGE-SECRET-KEY-1" + strings.Repeat("GFPYYSJZ", 6) + "GFPQ4EGAEX",
 		"Private Key Header":                 "-----BEGIN " + "PRIVATE KEY-----",
 		"JWT Token":                          "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0." + strings.Repeat("U", 32),
 		"Bitcoin WIF Private Key":            "5HueCGU8rMjx" + "EXxiPuD5BDku4MkFqe" + "Zyd4dZ1jvhTVqvbTLvyTJ",
-		"Extended Private Key":               "xprv" + strings.Repeat("A", 107),
+		"Extended Private Key":               syntheticBIP32ExtendedKey(0x0488ADE4, 0x00, 0x11),
 		"Ethereum Private Key":               "0x" + strings.Repeat("ab", 32),
 		"Social Security Number":             "123-" + "45-" + "6789",
 		"Google OAuth Client ID":             "123456-" + strings.Repeat("V", 32) + ".apps.googleusercontent.com",
@@ -141,11 +150,13 @@ func TestDLPAgentTrafficCorpusAcrossCarriers(t *testing.T) {
 			carrierName, carry := carrierName, carry
 			t.Run(patternName+"/"+carrierName, func(t *testing.T) {
 				result := s.ScanTextForDLP(ctx, carry(secret))
-				if result.Clean {
-					t.Fatalf("%s was not detected in %s traffic", patternName, carrierName)
+				// A client ID is public: detected and logged, never refused.
+				matches := result.Findings()
+				if result.Clean != (patternName == patternNameGoogleOAuthClientID) {
+					t.Fatalf("%s in %s traffic: clean=%v", patternName, carrierName, result.Clean)
 				}
-				if !hasTextDLPMatch(result.Matches, patternName, "") && !hasTextDLPMatch(result.Matches, patternName, "base64") &&
-					!hasTextDLPMatch(result.Matches, patternName, "url") {
+				if !hasTextDLPMatch(matches, patternName, "") && !hasTextDLPMatch(matches, patternName, "base64") &&
+					!hasTextDLPMatch(matches, patternName, "url") {
 					t.Fatalf("wanted %q in matches for %s, got %v", patternName, carrierName, result.Matches)
 				}
 			})

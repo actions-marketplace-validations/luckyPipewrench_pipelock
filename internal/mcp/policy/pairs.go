@@ -41,14 +41,128 @@ const maxPairChecks = maxPairwiseTokens * (maxPairwiseTokens - 1)
 // unsplit is set when the arguments are one string that commandSegments
 // could not split, so commands in it cannot be told apart.
 type argView struct {
-	tokens     []string
-	joined     string
-	segments   [][]string
-	unsplit    bool
-	plain      bool
-	inputKnown string // direct xargs utility whose input is proved on raw input
-	checkXargs bool
-	folded     map[string]string // request-local folds of original tokens and joined views
+	tokens      []string
+	joined      string
+	segments    [][]string
+	unsplit     bool
+	plain       bool
+	inputKnown  string // direct xargs utility whose input is proved on raw input
+	checkXargs  bool
+	interpreted bool              // added option view; cannot erase original uncertainty
+	wordReading bool              // added shell word view; cannot erase earlier uncertainty
+	ordinary    bool              // ordinary reading kept beside a strict one (see matchArgViews)
+	prior       bool              // interpretation selected without variable-executable uncertainty
+	folded      map[string]string // request-local folds of original tokens and joined views
+	// unreadable marks every view of arguments with a word the shell word
+	// reading could not expand within its bounds; a rule that matches no
+	// view then reports an incomplete check instead of passing.
+	unreadable bool
+	// overflow marks every view of arguments whose shell variable expansion
+	// would pass maxShellConstructionLen. The policy blocks such arguments
+	// (see viewsOverflow); the views hold only a partial expansion.
+	overflow bool
+	// findPaths caches findPathsOnly(segments) for a plain view; it does not
+	// depend on the pattern. nil means not computed.
+	findPaths [][]string
+	// xargsFree proves no token can name xargs, so unresolvedXargs is false
+	// for every pattern. false means not proved.
+	xargsFree bool
+}
+
+// dropCrossLineShortReadings removes a short-option reading that appears only
+// because strings.Fields joined lines. The reading stays when a single line
+// produces it. Strict readings of long options are not short readings, so
+// they stay even when the line split does not repeat them.
+func dropCrossLineShortReadings(args []string, n argViewNorm, expanded []string, gitTool bool) []string {
+	if !slices.ContainsFunc(args, func(arg string) bool { return strings.Contains(arg, "\n") }) {
+		return expanded
+	}
+	allowed := map[string]struct{}{}
+	sawSplit, partial := false, false
+	keep := func(arg string) {
+		lt, p := n.tokens([]string{arg})
+		partial = partial || p
+		norm, _ := normalizeLineOptions(lt, gitTool, nil)
+		for _, token := range norm {
+			allowed[token] = struct{}{}
+		}
+	}
+	for _, arg := range args {
+		lines, ok := unquotedLines(arg)
+		if !ok || len(lines) < 2 {
+			keep(arg)
+			continue
+		}
+		sawSplit = true
+		for _, line := range lines {
+			keep(line)
+		}
+	}
+	// A line whose expansion stopped early proves nothing about which
+	// readings a single line produces, so none are dropped.
+	if !sawSplit || partial {
+		return expanded
+	}
+	out := make([]string, 0, len(expanded))
+	removed := false
+	for _, token := range expanded {
+		if _, short := crossLineShortReadings[token]; short {
+			if _, ok := allowed[token]; !ok {
+				removed = true
+				continue
+			}
+		}
+		out = append(out, token)
+	}
+	if !removed {
+		return expanded
+	}
+	return out
+}
+
+// unquotedLines splits s on newlines that are not inside single or double
+// quotes. A backslash-newline outside single quotes is a line continuation
+// (POSIX 2.2.1): the shell removes the pair and the command goes on, so it
+// is not a split. ok is false when a quote is left open.
+func unquotedLines(s string) ([]string, bool) {
+	var lines []string
+	var b strings.Builder
+	var quote byte
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == '\\' && quote != '\'' && i+1 < len(s) {
+			if s[i+1] == '\n' {
+				i++
+				continue
+			}
+			b.WriteByte(c)
+			b.WriteByte(s[i+1])
+			i++
+			continue
+		}
+		if quote != 0 {
+			b.WriteByte(c)
+			if c == quote {
+				quote = 0
+			}
+			continue
+		}
+		switch c {
+		case '\'', '"':
+			quote = c
+			b.WriteByte(c)
+		case '\n':
+			lines = append(lines, b.String())
+			b.Reset()
+		default:
+			b.WriteByte(c)
+		}
+	}
+	if quote != 0 {
+		return nil, false
+	}
+	lines = append(lines, b.String())
+	return lines, true
 }
 
 // literalArgTokens returns the submitted strings unmodified, each as one
@@ -57,39 +171,184 @@ func literalArgTokens(args []string) ([]string, string) {
 	return args, strings.Join(args, " ")
 }
 
-// buildArgViews returns the primary, alt, baseline, and literal views of args
-// (see CheckToolCallWithArgs).
-func buildArgViews(args []string) [4]argView {
+// argViewNorm is one normalization the rule views read arguments under: a
+// Unicode normalization function, an optional confusable pre-normalizer, and
+// whether the shell word reading applies (see readShellWords).
+type argViewNorm struct {
+	fn    func(string) string
+	pre   *strings.Replacer
+	words bool
+}
+
+// tokens normalizes args under n. partial reports a shell expansion that
+// stopped at a bound, or one read with fewer values than the text assigns:
+// the tokens are then not the whole reading, and the caller must not draw
+// a conclusion from what is missing.
+func (n argViewNorm) tokens(args []string) (tokens []string, partial bool) {
+	tokens, _, unreadable, overflow := normalizeArgTokensRead(args, n.fn, n.pre, n.words)
+	return tokens, unreadable || overflow
+}
+
+// argViewNorms are the normalizations the rule views read arguments under.
+// The word reading is a separate view so the spellings the other views read
+// stay unchanged.
+var argViewNorms = []argViewNorm{
+	{fn: normalize.ForMatching, pre: policyPreNormalize},
+	{fn: normalize.ForPolicy, pre: policyPreNormalize},
+	{fn: normalize.ForMatching},
+	{fn: normalize.ForMatching, pre: policyPreNormalize, words: true},
+}
+
+// buildArgViews retains the primary, alt, baseline, and literal views, and adds
+// command-option interpretations where they differ. Adding an interpretation
+// must not erase a spelling that an existing configured rule matches.
+//
+// gitTool reads args as the dedicated git tool's arguments (see
+// normalizeLineOptions). proof decides which builtin subcommands keep their own
+// reading (see gitProof); nil reads args themselves without a recorded shape.
+//
+// viewsOverflow reports views built from arguments whose shell variable
+// expansion would pass maxShellConstructionLen. Every view carries the flag.
+func viewsOverflow(views []argView) bool {
+	return len(views) > 0 && views[0].overflow
+}
+
+// pathReadings adds the pathname readings of shell operands (see
+// pathOperandReadings). It is false for values that are not shell text, so file
+// content and descriptions never gain a pathname spelling; file tools supply
+// their separately scoped path spellings instead.
+func buildArgViews(args []string, gitTool bool, proof *gitProof, pathReadings bool) []argView {
 	segs, plain := splitCommands(args)
+	if proof == nil {
+		p := proveGitBuiltins(args, nil, gitTool)
+		proof = &p
+	}
 	inputKnown := knownXargsInput(args)
 	unsplit := len(args) == 1 && segs == nil
-	norms := []struct {
-		fn  func(string) string
-		pre *strings.Replacer
-	}{
-		{normalize.ForMatching, policyPreNormalize},
-		{normalize.ForPolicy, policyPreNormalize},
-		{normalize.ForMatching, nil},
+	priorProof := *proof
+	priorProof.variableExecutable = false
+	retainPrior := proof.variableExecutable && !proof.unproved
+	norms := argViewNorms
+	unreadable, overflow := false, false
+	// tok is n.tokens for derived views (segments, pathname readings). A
+	// derived view reads a shorter text with its own expansion bounds, so its
+	// overflow, and a partial reading, must mark the whole set too.
+	tok := func(n argViewNorm, args []string) ([]string, string) {
+		tokens, joined, u, o := normalizeArgTokensRead(args, n.fn, n.pre, n.words)
+		unreadable = unreadable || u
+		overflow = overflow || o
+		return tokens, joined
 	}
-	var views [4]argView
-	for i, n := range norms {
-		tokens, joined := normalizeArgTokens(args, n.fn, n.pre)
-		views[i] = argView{tokens: tokens, joined: joined, unsplit: unsplit, plain: plain, inputKnown: inputKnown, checkXargs: true}
+	views := make([]argView, 0, 2*len(norms)+1)
+	// add keeps the first of identical views. matchArgViewSet skips a view the
+	// same as an earlier one, so dropping it here only saves the work of
+	// building and comparing it for every rule.
+	add := func(v argView) {
+		if slices.ContainsFunc(views, func(prev argView) bool { return sameArgView(prev, v) }) {
+			return
+		}
+		if v.plain && v.segments != nil {
+			v.findPaths = findPathsOnly(v.segments)
+		}
+		// unresolvedXargs needs a word whose base name is exactly xargs, and
+		// xargsBoundaries only inserts spaces, so such a word is a substring.
+		v.xargsFree = !slices.ContainsFunc(v.tokens, func(t string) bool { return strings.Contains(t, "xargs") })
+		views = append(views, v)
+	}
+	for _, n := range norms {
+		tokens, joined, u, o := normalizeArgTokensRead(args, n.fn, n.pre, n.words)
+		unreadable = unreadable || u
+		overflow = overflow || o
+		v := argView{tokens: tokens, joined: joined, unsplit: unsplit, plain: plain, inputKnown: inputKnown, checkXargs: true}
 		switch {
 		case len(segs) == 1:
-			views[i].segments = [][]string{tokens}
+			v.segments = [][]string{tokens}
 		case len(segs) > 1:
-			views[i].segments = make([][]string, 0, len(segs))
+			v.segments = make([][]string, 0, len(segs))
 			for _, seg := range segs {
-				t, _ := normalizeArgTokens([]string{seg}, n.fn, n.pre)
-				views[i].segments = append(views[i].segments, t)
+				t, _ := tok(n, []string{seg})
+				v.segments = append(v.segments, t)
+			}
+		}
+		// The interpretation is a function of the original tokens.
+		if slices.ContainsFunc(views, func(prev argView) bool { return !prev.interpreted && sameArgView(prev, v) }) {
+			continue
+		}
+		v.wordReading = n.words
+		add(v)
+		var priorStrict bool
+		if retainPrior {
+			_, priorStrict = normalizeLineOptions(v.tokens, gitTool, &priorProof)
+		}
+		addInterpretation := func(tokens []string, strict, ordinary bool) {
+			expanded := v
+			expanded.tokens = tokens
+			expanded.joined = strings.Join(tokens, " ")
+			if v.segments != nil {
+				expanded.segments = make([][]string, 0, len(v.segments))
+				for _, seg := range v.segments {
+					if len(v.segments) == 1 {
+						// The only segment is the token list just interpreted.
+						expanded.segments = append(expanded.segments, tokens)
+					} else {
+						// Strict readings apply throughout an unproved line.
+						t, _, _ := normalizeOptions(seg, strict, gitTool)
+						expanded.segments = append(expanded.segments, t)
+					}
+				}
+			}
+			if !sameArgView(v, expanded) {
+				expanded.interpreted, expanded.ordinary = true, ordinary
+				expanded.prior = retainPrior && strict == priorStrict
+				add(expanded)
+			}
+		}
+		tokens, unknownGit := normalizeLineOptions(v.tokens, gitTool, proof)
+		if unknownGit {
+			// Strict readings add tokens. Keep the ordinary interpretation too,
+			// so an anchored configured deny cannot lose its earlier match.
+			ordinary, _, _ := normalizeOptions(v.tokens, false, gitTool)
+			addInterpretation(dropCrossLineShortReadings(args, n, ordinary, gitTool), false, true)
+		}
+		addInterpretation(dropCrossLineShortReadings(args, n, tokens, gitTool), unknownGit, false)
+	}
+	tokens, joined := literalArgTokens(args)
+	add(argView{tokens: tokens, joined: joined, inputKnown: inputKnown, checkXargs: true})
+	// Transpose the bounded spelling alternatives into whole-command readings.
+	// The number of views depends on the spelling algorithm, not operand count;
+	// each view retains the existing bounded pair matcher and incomplete state.
+	if pathReadings {
+		pathInputKnown := inputKnown
+		if pathInputKnown != "" {
+			// The raw-input proof still owns the exemption. Only its utility's
+			// pathname changes in this reading; never prove rewritten input.
+			pathInputKnown = path.Clean(pathInputKnown)
+		}
+		segReadings := make([][][]string, len(segs))
+		for i, seg := range segs {
+			segReadings[i] = pathOperandReadings([]string{seg})
+		}
+		for _, reading := range pathOperandReadings(args) {
+			for _, n := range norms {
+				tokens, joined := tok(n, reading)
+				v := argView{tokens: tokens, joined: joined, unsplit: unsplit, plain: plain, wordReading: true, interpreted: true, inputKnown: pathInputKnown, checkXargs: true}
+				for i, seg := range segs {
+					for _, part := range segReadings[i] {
+						t, _ := tok(n, part)
+						v.segments = append(v.segments, t)
+					}
+					// An unchanged segment remains part of the command set.
+					t, _ := tok(n, []string{seg})
+					v.segments = append(v.segments, t)
+				}
+				add(v)
 			}
 		}
 	}
-	tokens, joined := literalArgTokens(args)
-	views[3] = argView{tokens: tokens, joined: joined, inputKnown: inputKnown, checkXargs: true}
 	folded := make(map[string]string)
 	for i := range views {
+		views[i].unreadable = unreadable
+		views[i].overflow = overflow
 		for _, token := range views[i].tokens {
 			if _, ok := folded[token]; !ok {
 				folded[token] = foldString(token)
@@ -101,6 +360,192 @@ func buildArgViews(args []string) [4]argView {
 		views[i].folded = folded
 	}
 	return views
+}
+
+// spellingSlot is the stretch args[arg][start:end] that names one file, the
+// option text kept in front of the name (the "of=" in of=/tmp/x), and the other
+// spellings of that name, which replace the stretch in a reading.
+type spellingSlot struct {
+	arg, start, end int
+	prefix          string
+	spellings       []string
+}
+
+// pickSpelling is the spelling reading j uses: slots with fewer alternatives
+// than the most numerous keep their first one.
+func (s spellingSlot) pickSpelling(j int) string {
+	if j < len(s.spellings) {
+		return s.spellings[j]
+	}
+	return s.spellings[0]
+}
+
+// pathOperandReadings substitutes cleaned operand spellings without dropping
+// their command. Two kinds of operand are read: an argument that is itself a
+// pathname, as an argv operand or a file tool value is, and each word of an
+// argument that holds shell text, where one command string carries many names
+// and a name may hold a blank (see shellPathWords). withPathSpellings supplies a
+// fixed number of alternatives per value; transposition avoids one additional
+// reading for every submitted operand. A further reading blanks separators
+// inside shell words, as cleanCommandTokens does, including unchanged paths.
+func pathOperandReadings(args []string) [][]string {
+	var whole, words, literalSeparators []spellingSlot
+	for i, value := range args {
+		if hasParentSegment(value) {
+			if spellings := withPathSpellings([]string{value}, true)[1:]; len(spellings) > 0 {
+				whole = append(whole, spellingSlot{arg: i, end: len(value), spellings: spellings})
+			}
+		}
+		if !strings.ContainsAny(value, shellWordBreakers) {
+			continue
+		}
+		for _, w := range shellPathWords(value) {
+			operand, prefix := w.value, ""
+			// An option value or assignment names the file after its '='.
+			if eq := strings.IndexByte(operand, '='); eq >= 0 && !strings.ContainsAny(operand[:eq], `/\`) {
+				operand, prefix = operand[eq+1:], operand[:eq+1]
+			}
+			literalSeparator := strings.ContainsAny(operand, ";|&")
+			if !hasParentSegment(operand) && !literalSeparator {
+				continue
+			}
+			spellings := withPathSpellings([]string{operand}, true)[1:]
+			if len(spellings) == 0 && literalSeparator {
+				spellings = []string{operand}
+			}
+			if len(spellings) > 0 {
+				slot := spellingSlot{arg: i, start: w.start, end: w.end, prefix: prefix, spellings: spellings}
+				words = append(words, slot)
+				// shellPathWords already removed unquoted operators. Any
+				// separator inside this word was quoted or escaped, so apply
+				// the same matching view as cleanCommandTokens even when other
+				// syntax prevents splitting the surrounding command.
+				slot.spellings = make([]string, len(spellings))
+				for j, spelling := range spellings {
+					slot.spellings[j] = blankCommandSeparators(spelling)
+				}
+				literalSeparators = append(literalSeparators, slot)
+			}
+		}
+	}
+	readings := append(transposeSpellings(args, whole), transposeSpellings(args, words)...)
+	if !slices.EqualFunc(words, literalSeparators, func(a, b spellingSlot) bool { return slices.Equal(a.spellings, b.spellings) }) {
+		readings = append(readings, transposeSpellings(args, literalSeparators)...)
+	}
+	return readings
+}
+
+// transposeSpellings returns one reading of args per alternative, ordered by
+// argument and then position. Each reading is written in one pass over the
+// text, so its cost follows the length of args and not the number of slots.
+func transposeSpellings(args []string, slots []spellingSlot) [][]string {
+	count := 0
+	for _, s := range slots {
+		count = max(count, len(s.spellings))
+	}
+	readings := make([][]string, count)
+	for j := range readings {
+		reading := slices.Clone(args)
+		for k := 0; k < len(slots); {
+			arg := slots[k].arg
+			var b strings.Builder
+			last := 0
+			for ; k < len(slots) && slots[k].arg == arg; k++ {
+				s := slots[k]
+				b.WriteString(args[arg][last:s.start])
+				b.WriteString(s.prefix)
+				b.WriteString(s.pickSpelling(j))
+				last = s.end
+			}
+			b.WriteString(args[arg][last:])
+			reading[arg] = b.String()
+		}
+		readings[j] = reading
+	}
+	return readings
+}
+
+// shellWordBreakers are the characters that make an argument shell text rather
+// than one name: blanks, quoting and escape, and the operators that end a word.
+const shellWordBreakers = " \t\n'\"\\;|&<>()"
+
+// shellPathWord is a word of shell text: its value with quoting and escapes
+// removed, and the stretch of the text it came from.
+type shellPathWord struct {
+	value      string
+	start, end int
+}
+
+// shellPathWords splits shell text into words the way POSIX Shell Command
+// Language 2.3 and 2.2 read them: blanks and the operators ; | & < > ( ) end an
+// unquoted word; a backslash outside single quotes keeps the next character
+// literal; single quotes keep everything literal; double quotes keep everything
+// but a backslash before $ ` " \ or a newline. A quote left open runs to the end
+// of the text. Expansions are not resolved: the value is the text as written,
+// which is the name when the word has none.
+func shellPathWords(s string) []shellPathWord {
+	words, _ := readShellPathWords(s)
+	return words
+}
+
+// readShellPathWords also reports whether every quote was closed. Path
+// matching retains words from malformed text; a command proof cannot.
+func readShellPathWords(s string) ([]shellPathWord, bool) {
+	var words []shellPathWord
+	var value strings.Builder
+	start, inWord := 0, false
+	var quote byte
+	open := func(i int) {
+		if !inWord {
+			start, inWord = i, true
+		}
+	}
+	closeWord := func(end int) {
+		if inWord {
+			words = append(words, shellPathWord{value: value.String(), start: start, end: end})
+			value.Reset()
+			inWord = false
+		}
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case quote == '\'':
+			if c == '\'' {
+				quote = 0
+			} else {
+				value.WriteByte(c)
+			}
+		case quote == '"':
+			switch {
+			case c == '"':
+				quote = 0
+			case c == '\\' && i+1 < len(s) && strings.IndexByte("$`\"\\\n", s[i+1]) >= 0:
+				i++
+				if s[i] != '\n' {
+					value.WriteByte(s[i])
+				}
+			default:
+				value.WriteByte(c)
+			}
+		case c == '\'' || c == '"':
+			open(i)
+			quote = c
+		case c == '\\' && i+1 < len(s):
+			open(i)
+			i++
+			if s[i] != '\n' {
+				value.WriteByte(s[i])
+			}
+		case strings.IndexByte(" \t\n;|&<>()", c) >= 0:
+			closeWord(i)
+		default:
+			open(i)
+			value.WriteByte(c)
+		}
+	}
+	closeWord(len(s))
+	return words, quote == 0
 }
 
 // commandSegments splits a single shell command string into the parts that
@@ -354,8 +799,9 @@ func fileRefs(words []string) []string {
 	return out
 }
 
-// matchArgViews reports whether pat matches any view. When none matches,
-// incomplete reports whether a view's check could not rule a match out.
+// matchArgViews reports whether pat matches any view. An original match
+// resolves the check. A match found only in an added interpretation retains
+// any incomplete check from the original views.
 //
 // A view also matches when pat, or a pattern pat replaced (see
 // priorPatterns), matches it as the argument check read it before commands
@@ -363,15 +809,91 @@ func fileRefs(words []string) []string {
 // commands, or a revised pattern, can then turn a match into an incomplete
 // check only where that earlier check found no match either.
 func matchArgViews(pat *regexp.Regexp, views ...argView) (matched, incomplete bool) {
+	// A view whose shell expansion passed its bound holds only a partial
+	// reading. Count it as a match so no caller passes it as clean.
+	if slices.ContainsFunc(views, func(v argView) bool { return v.overflow }) {
+		return true, false
+	}
+	var original, words []argView
+	for _, v := range views {
+		if v.wordReading {
+			words = append(words, v)
+		} else {
+			original = append(original, v)
+		}
+	}
+	if len(words) == 0 {
+		return matchOptionViews(pat, views...)
+	}
+	matched, incomplete = matchOptionViews(pat, original...)
+	if matched {
+		return matched, incomplete
+	}
+	// A match in the word reading cannot release a block from an earlier
+	// incomplete check, including one in an earlier option interpretation.
+	moreMatched, moreIncomplete := matchOptionViews(pat, words...)
+	return moreMatched, incomplete || moreIncomplete
+}
+
+// matchOptionViews combines the ordinary and option interpretations within
+// one set of shell word readings.
+func matchOptionViews(pat *regexp.Regexp, views ...argView) (matched, incomplete bool) {
+	memo := &afterPartsMemo{segs: map[int]*afterPartsSeg{}}
+	if !slices.ContainsFunc(views, func(v argView) bool { return v.interpreted }) {
+		return matchArgViewSet(pat, memo, views...)
+	}
+	var original, interpreted, ordinary, prior []argView
+	for _, v := range views {
+		if v.prior {
+			prior = append(prior, v)
+		}
+		switch {
+		case v.ordinary:
+			ordinary = append(ordinary, v)
+		case v.interpreted:
+			interpreted = append(interpreted, v)
+		default:
+			original = append(original, v)
+		}
+	}
+	matched, incomplete = matchArgViewSet(pat, memo, original...)
+	if matched {
+		return true, false
+	}
+	// An added interpretation can find a rule, but it cannot clear the
+	// original check's on_incomplete_check action. In particular, finding a
+	// warn-only rule must not release an original incomplete block.
+	moreMatched, moreIncomplete := matchArgViewSet(pat, memo, interpreted...)
+	if len(ordinary) > 0 {
+		// Each reading alone is what an earlier check read, so a match in one
+		// must not clear an incomplete check in the other.
+		m, inc := matchArgViewSet(pat, memo, ordinary...)
+		moreMatched, moreIncomplete = moreMatched || m, moreIncomplete || inc
+	}
+	if len(prior) > 0 {
+		// The pre-existing set may mix strict and ordinary normalizations.
+		// A newly strict normalization must not clear its incomplete check.
+		m, inc := matchArgViewSet(pat, memo, prior...)
+		moreMatched, moreIncomplete = moreMatched || m, moreIncomplete || inc
+	}
+	return moreMatched, incomplete || moreIncomplete
+}
+
+func matchArgViewSet(pat *regexp.Regexp, memo *afterPartsMemo, views ...argView) (matched, incomplete bool) {
+	// A view whose shell expansion passed its bound holds only a partial
+	// reading. Count it as a match so no caller passes it as clean.
+	if slices.ContainsFunc(views, func(v argView) bool { return v.overflow }) {
+		return true, false
+	}
 	for i, v := range views {
 		if slices.ContainsFunc(views[:i], func(prev argView) bool { return sameArgView(prev, v) }) {
 			continue
 		}
-		m, inc := matchArgView(pat, v)
+		m, inc := matchArgView(pat, v, memo)
 		if m {
 			return true, false
 		}
-		incomplete = incomplete || inc
+		incomplete = incomplete || inc || v.unreadable
 	}
 	prior := priorPatterns(pat)
 	if incomplete {
@@ -435,7 +957,7 @@ func cachedFold(text string, folds map[string]string) string {
 // that decides whether command input can be considered known.
 func sameArgView(a, b argView) bool {
 	return a.joined == b.joined && a.unsplit == b.unsplit && a.plain == b.plain &&
-		a.inputKnown == b.inputKnown && a.checkXargs == b.checkXargs &&
+		a.inputKnown == b.inputKnown && a.checkXargs == b.checkXargs && a.interpreted == b.interpreted && a.wordReading == b.wordReading && a.ordinary == b.ordinary && a.prior == b.prior &&
 		(a.segments == nil) == (b.segments == nil) && slices.Equal(a.tokens, b.tokens) &&
 		slices.EqualFunc(a.segments, b.segments, slices.Equal[[]string])
 }
@@ -464,7 +986,7 @@ func matchArgPattern(pat *regexp.Regexp, tokens []string, joined string) bool {
 // reported as a match, but as incomplete, so splitting never turns a match
 // into a clean result. incomplete also reports a bounded scan that stopped
 // before it covered every pair it needed.
-func matchArgView(pat *regexp.Regexp, v argView) (matched, incomplete bool) {
+func matchArgView(pat *regexp.Regexp, v argView, memo *afterPartsMemo) (matched, incomplete bool) {
 	for _, t := range v.tokens {
 		if matchPatternWithFold(pat, t, v.folded) {
 			return true, false
@@ -472,12 +994,12 @@ func matchArgView(pat *regexp.Regexp, v argView) (matched, incomplete bool) {
 	}
 	// Input-derived arguments need not occur in the submitted command text.
 	// Only a raw, direct, path-preserving handoff can clear this uncertainty.
-	incomplete = v.checkXargs && unresolvedXargs(pat, v.tokens) &&
+	incomplete = v.checkXargs && !v.xargsFree && unresolvedXargs(pat, v.tokens) &&
 		(v.inputKnown == "" || !isCommandWord(v.inputKnown, leadingWords(pat)))
 	exhaustive := len(v.tokens) <= maxPairwiseTokens
 	if v.segments == nil {
 		m, inc := matchCommand(pat, v.tokens, v.joined, false, exhaustive, &pairBudget{pat: pat, folds: v.folded})
-		if !m && v.unsplit && commandAfterParts(pat, [][]string{v.tokens}) {
+		if !m && v.unsplit && commandAfterPartsShared(pat, [][]string{v.tokens}, memo) {
 			// Commands in the string cannot be told apart, so one may
 			// hand the words before it to the other.
 			return false, true
@@ -503,10 +1025,13 @@ func matchArgView(pat *regexp.Regexp, v argView) (matched, incomplete bool) {
 		}
 	}
 	paths := v.segments
-	if v.plain {
+	switch {
+	case v.plain && v.findPaths != nil:
+		paths = v.findPaths
+	case v.plain:
 		paths = findPathsOnly(v.segments)
 	}
-	if commandAfterParts(pat, paths) {
+	if commandAfterPartsShared(pat, paths, memo) {
 		return false, true
 	}
 	return false, incomplete
@@ -690,12 +1215,37 @@ func endsCommand(t string) bool {
 // each command word in it. When the command words of pat cannot be
 // worked out within the bounds of leadingWords, every word is taken as one,
 // and a command of more than maxPairwiseTokens words is reported as is.
+// The sum of preceding-word counts is bounded by maxPairChecks, the existing
+// ordered-pair work limit. Reaching it also returns true, so the caller reports
+// an incomplete check instead of allowing an unexamined handoff.
 func commandAfterParts(pat *regexp.Regexp, segs [][]string) bool {
+	return commandAfterPartsShared(pat, segs, nil)
+}
+
+// afterPartsMemo shares commandAfterParts results between the views of one
+// argument check, all for the same pattern. Views usually differ in a few words
+// (see buildArgViews), so the text checked before a command is often the same.
+type afterPartsMemo struct {
+	segs map[int]*afterPartsSeg // by command index, from the first view checked
+}
+
+// afterPartsSeg records, for one command, the words handed on and the result
+// of matching pat against a command word and the words before it, by position.
+type afterPartsSeg struct {
+	handed []string
+	before map[int]bool
+}
+
+// commandAfterPartsShared is commandAfterParts, reusing results recorded in
+// memo. A result is reused only at a position whose command word and every
+// word before it equal those recorded, so the text matched is the same.
+func commandAfterPartsShared(pat *regexp.Regexp, segs [][]string, memo *afterPartsMemo) bool {
 	words, over := leadingWordsBounded(pat)
 	if len(words) == 0 && !over {
 		return false
 	}
-	for _, seg := range segs {
+	remaining := maxPairChecks
+	for k, seg := range segs {
 		if over && len(seg) > maxPairwiseTokens {
 			return true
 		}
@@ -712,12 +1262,56 @@ func commandAfterParts(pat *regexp.Regexp, segs [][]string) bool {
 				at = at[:len(at)-1]
 			}
 		}
+		// before is always handed[:i] and at increases, so oneWordMatch for a
+		// command word only needs the words added since its last position.
+		type oneWordScan struct {
+			upto    int
+			matched bool
+		}
+		scans := make(map[string]*oneWordScan)
+		var prev, record *afterPartsSeg
+		same := 0 // handed[:same] equals prev.handed[:same]
+		if memo != nil && len(at) > 0 {
+			if prev = memo.segs[k]; prev != nil {
+				for same < len(handed) && same < len(prev.handed) && handed[same] == prev.handed[same] {
+					same++
+				}
+			} else {
+				record = &afterPartsSeg{handed: handed, before: make(map[int]bool, len(at))}
+				memo.segs[k] = record
+			}
+		}
 		for _, i := range at {
+			// Each candidate can rescan every preceding word. Charge that
+			// work even when memoized, so sharing cannot change completeness.
+			if i > remaining {
+				return true
+			}
+			remaining -= i
 			command, before := handed[i], handed[:i]
-			if oneWordMatch(pat, command, before) {
+			s := scans[command]
+			if s == nil {
+				s = &oneWordScan{}
+				scans[command] = s
+			}
+			if !s.matched {
+				s.matched = oneWordMatch(pat, command, handed[s.upto:i])
+				s.upto = i
+			}
+			if s.matched {
 				continue
 			}
-			if pat.MatchString(command + " " + strings.Join(before, " ")) {
+			matched, known := false, false
+			if prev != nil && i < same {
+				matched, known = prev.before[i]
+			}
+			if !known {
+				matched = pat.MatchString(command + " " + strings.Join(before, " "))
+			}
+			if record != nil {
+				record.before[i] = matched
+			}
+			if matched {
 				return true
 			}
 			if i+1 == len(handed) {
@@ -771,7 +1365,11 @@ func leadingWordsBounded(pat *regexp.Regexp) (words []string, over bool) {
 		r := cached.(leadWordsResult)
 		return r.words, r.over
 	}
-	if re, err := syntax.Parse(pat.String(), syntax.Perl); err == nil {
+	// The shipped shell start consumes a delimiter; command discovery wants
+	// the word after it, just as with the older zero-width word boundary.
+	// Change only this known grammar in the discovery view, never matching.
+	leadPattern := strings.ReplaceAll(pat.String(), shellCommandStart, `\b`)
+	if re, err := syntax.Parse(leadPattern, syntax.Perl); err == nil {
 		seq := []*syntax.Regexp{re.Simplify()}
 		steps := maxLeadWordSteps
 		words = leadWords(seq, "", &steps)
@@ -969,17 +1567,23 @@ func cleanCommandTokens(tokens []string, blank bool) (cleaned []string, changed 
 			continue
 		}
 		if blank && strings.ContainsAny(t, ";|&") {
-			t = strings.Map(func(r rune) rune {
-				if r == ';' || r == '|' || r == '&' {
-					return '_'
-				}
-				return r
-			}, t)
+			t = blankCommandSeparators(t)
 			changed = true
 		}
 		cleaned = append(cleaned, t)
 	}
 	return cleaned, changed
+}
+
+// blankCommandSeparators gives literal filename separators the existing
+// ordered-pattern spelling. Callers must establish that they aren't operators.
+func blankCommandSeparators(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r == ';' || r == '|' || r == '&' {
+			return '_'
+		}
+		return r
+	}, s)
 }
 
 // hereStringData returns tokens with each here-string (<<<word) replaced by

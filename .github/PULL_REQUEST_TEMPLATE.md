@@ -1,3 +1,5 @@
+<!-- Report suspected vulnerabilities privately at https://github.com/pipelab-org/pipelock/security/advisories/new. Keep secrets and private data out of examples and logs. -->
+
 ## Summary
 
 Brief description of what this PR does and why.
@@ -8,18 +10,17 @@ Brief description of what this PR does and why.
 
 ## Testing
 
-- [ ] `make test` passes
-- [ ] `make vet` passes
-- [ ] New tests added for new functionality
-- [ ] Tested manually (describe below)
+- [ ] Completed the [pre-commit checklist](https://github.com/pipelab-org/pipelock/blob/main/CONTRIBUTING.md#pre-commit-checklist)
+
+List the commands you ran, the results and anything you couldn't test.
 
 ## Security Considerations
 
-Does this PR affect the scanning pipeline, SSRF protection, DLP patterns, or audit logging?
-If yes, describe the security implications.
+Does this change what Pipelock can inspect, allow, block or record? Describe the affected transports, settings and limits. Include an allowed case and a blocked case for changes to enforcement.
 
 ## Review
 
-- [ ] AI review output (e.g. CodeRabbit) was treated as **advisory only** — not as evidence the change was security-reviewed.
-- [ ] Security-sensitive changes were **manually reviewed by a human**.
-- [ ] Each AI security finding was explicitly **accepted or rejected** (note disposition above).
+Follow the [review standard](https://github.com/pipelab-org/pipelock/blob/main/CONTRIBUTING.md#review-standard) for the latest revision. Outside contributions need human maintainer approval. For independent reviews, record the reviewer and the commit they reviewed.
+
+- [ ] For security-sensitive changes, a human reviewed and approved the latest revision.
+- [ ] Each security finding was explicitly **accepted or rejected** (note disposition above).

@@ -35,6 +35,10 @@ type QueryFilter struct {
 	// MaxDirectoryEntries is a hard ceiling on evidence directory entries read
 	// before filtering to one session. Zero uses the default ceiling.
 	MaxDirectoryEntries int
+	// SessionFiles names the session's files when the caller has already
+	// listed the directory. Empty means list it here. A caller that reads many
+	// sessions would otherwise list a large directory once for each.
+	SessionFiles []string
 	// MaxBytesRead is a hard ceiling on recorder bytes scanned before filtering.
 	// Zero uses the default per-file evidence ceiling.
 	MaxBytesRead int64
@@ -84,21 +88,9 @@ func QuerySessionResolved(location EvidenceLocation, sessionID string, filter *Q
 }
 
 func walkSessionResolved(location EvidenceLocation, sessionID string, filter *QueryFilter, consume func(Entry) error) (*QueryResult, error) {
-	dirEntries, dirTruncated, err := readEvidenceLocationDirectoryEntries(location, maxDirectoryEntries(filter))
+	files, dirTruncated, err := sessionFiles(location, sessionID, filter)
 	if err != nil {
-		return nil, fmt.Errorf("reading evidence directory: %w", err)
-	}
-
-	var files []string
-	for _, de := range dirEntries {
-		if de.IsDir() {
-			continue
-		}
-		name := de.Name()
-		fileSessionID, ok := evidenceFileSessionID(name)
-		if ok && fileSessionID == sessionID {
-			files = append(files, name)
-		}
+		return nil, err
 	}
 
 	// Total order. sort.Slice is unstable and an unparseable trailing
@@ -171,6 +163,34 @@ func walkSessionResolved(location EvidenceLocation, sessionID string, filter *Qu
 	return result, nil
 }
 
+// sessionFiles names the files of one session, and reports whether the listing
+// stopped at its ceiling.
+func sessionFiles(location EvidenceLocation, sessionID string, filter *QueryFilter) ([]string, bool, error) {
+	var names []string
+	truncated := false
+	if filter != nil && len(filter.SessionFiles) > 0 {
+		names = filter.SessionFiles
+	} else {
+		entries, limited, err := readEvidenceLocationDirectoryEntries(location, maxDirectoryEntries(filter))
+		if err != nil {
+			return nil, false, fmt.Errorf("reading evidence directory: %w", err)
+		}
+		truncated = limited
+		for _, entry := range entries {
+			if !entry.IsDir() {
+				names = append(names, entry.Name())
+			}
+		}
+	}
+	var files []string
+	for _, name := range names {
+		if id, ok := evidenceFileSessionID(name); ok && id == sessionID {
+			files = append(files, name)
+		}
+	}
+	return files, truncated, nil
+}
+
 // ListSessions returns the unique session IDs found in evidence files.
 func ListSessions(dir string) ([]string, error) {
 	return ListSessionsBounded(dir, MaxEvidenceReadDirectoryEntries)
@@ -181,8 +201,9 @@ type SessionListResult struct {
 	Truncated bool
 }
 
-// ListSessionsBounded returns unique session IDs while enforcing a hard ceiling
-// on directory entries read. Zero means unbounded.
+// ListSessionsBounded returns unique session IDs with a ceiling on selected
+// directory entries. All names are screened for receipt profiles. Zero means
+// an unbounded result.
 func ListSessionsBounded(dir string, maxEntries int) ([]string, error) {
 	result, err := ListSessionsBoundedResult(dir, maxEntries)
 	if err != nil {
@@ -303,8 +324,9 @@ const (
 
 // IsRecorderOwnedFile reports whether name is a file the recorder or the
 // receipt chain writes into an evidence directory: a JSONL shard, a raw-escrow
-// sidecar, a restart continuity link, a run's lifetime writer lock, or the
-// anchor-state marker.
+// sidecar, a restart continuity link, a run's lifetime writer lock, the
+// anchor-state marker, a receipt-profile stream ("*.receipt-vN.jsonl", every
+// version, as the v3 claim rule does), or a v3 cutover inventory.
 //
 // A command that writes its own output into or beside an evidence directory
 // must refuse every one of these, because an atomic replace destroys evidence
@@ -313,6 +335,12 @@ const (
 // finding every guard that listed the old names.
 func IsRecorderOwnedFile(name string) bool {
 	if _, _, ok := ParseEvidenceFilename(name); ok {
+		return true
+	}
+	if evidencename.ClaimsReceiptName(name) {
+		return true
+	}
+	if _, ok := evidencename.CutoverInventoryHash(name); ok {
 		return true
 	}
 	switch {

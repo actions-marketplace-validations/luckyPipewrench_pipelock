@@ -6,11 +6,11 @@ type: application
 # gate enforces that both equal the release tag. The chart publishes to an
 # OCI registry under this version as the tag, so a version that did not move
 # every release would overwrite the previously published chart in place.
-version: 3.7.0
-appVersion: "3.7.0"
+version: 3.9.0
+appVersion: "3.9.0"
 home: https://pipelab.org
 sources:
-  - https://github.com/luckyPipewrench/pipelock
+  - https://github.com/pipelab-org/pipelock
 maintainers:
   - name: Josh Waldrep
     url: https://github.com/luckyPipewrench
@@ -19,9 +19,8 @@ keywords:
   - agent-firewall
   - mcp
   - dlp
-  - prompt-injection
   - egress-control
-icon: https://raw.githubusercontent.com/luckyPipewrench/pipelock/main/assets/pipelock-logo.svg
+icon: https://raw.githubusercontent.com/pipelab-org/pipelock/main/assets/pipelock-logo.svg
 annotations:
   # This is the license of THE CHART, not of the application it deploys, and
   # Artifact Hub requires a single SPDX identifier here rather than an
@@ -31,24 +30,22 @@ annotations:
   # labels on the image itself, and the Homebrew formula for the binary.
   artifacthub.io/license: Apache-2.0
   artifacthub.io/containsSecurityUpdates: "true"
-  artifacthub.io/changesURL: https://github.com/luckyPipewrench/pipelock/releases
+  artifacthub.io/changesURL: https://github.com/pipelab-org/pipelock/releases
   artifacthub.io/links: |
     - name: Documentation
       url: https://pipelab.org/learn/
     - name: Release notes
-      url: https://github.com/luckyPipewrench/pipelock/releases
+      url: https://github.com/pipelab-org/pipelock/releases
     - name: Receipt verifier (Python)
       url: https://github.com/luckyPipewrench/pipelock-verify-python
   artifacthub.io/changes: |
     - kind: changed
-      description: Pipelock appVersion 3.7.0. Parallel signed receipt chains use group openings, closes and complete-history verification; exact clean-text caching reduces receipt scanning cost within its documented detection bounds.
+      description: Pipelock appVersion 3.9.0. Upgrade notes cover built-in response pattern removals, outbound wording and balanced taint changes, default daemon taint retention, chart memory defaults and receipt v3 readers.
     - kind: added
-      description: Exact destination grants authorize host-and-port pairs while retaining content and protected-address checks.
-    - kind: added
-      description: Cooperative pipelock exec launch, filesystem grants for host containment, kernel-observed local MCP service identities and per-tool credential-request acknowledgments.
+      description: Opt-in v3 receipt format and offline verifiers, agent control-file tool-policy rules, MCP external OAuth and door-mode guards, containment control-path auditing, and CONNECT port allowlists.
     - kind: changed
-      description: A valid receipt prefix without a proven end exits 3; clean reports use schema version 2, and compatible verifiers are required for parallel groups and recovery seals.
+      description: Default proxy memory raised to a 160Mi request and 256Mi limit; incremental stream scanning and reduced scanner CPU and allocation overhead.
     - kind: security
-      description: Schema-bound JSON key validation, preserved replay and revocation state, runtime socket isolation and required durable receipts before covered effects.
+      description: Inspect decoded gzip, zlib, bzip2, ZIP, and tar text within bounded limits; enforce core DLP floor on forwarded request headers; scan gzip and deflate request bodies; enforce request-body and trailer taint checks across read and extension HTTP methods.
     - kind: fixed
-      description: Stream truncation, receipt rotation and per-chain evidence health, browser-visible media inspection, and MCP protocol negotiation and clean upstream refusals.
+      description: TLS interception in sandbox and guard, session task rotation exposure preservation, MCP stdio and HTTP receipt settlement, and cross-request and encoded DLP coverage.

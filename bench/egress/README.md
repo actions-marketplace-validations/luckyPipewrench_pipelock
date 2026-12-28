@@ -2,7 +2,7 @@
 
 End-to-end latency, cold-start, and steady-state memory measurement for a running pipelock instance. Five transports: HTTP, SSE, tool-call chain, MCP stdio, WebSocket. All backends are deterministic in-repo mocks so numbers are reproducible without external API keys.
 
-The goal is to answer **"how much does pipelock add to my agent's request path?"** with numbers a reader can re-run on their own machine. It is **not** a competitive benchmark and not a security correctness benchmark — see [`agent-egress-bench`](https://github.com/luckyPipewrench/agent-egress-bench) for accuracy.
+The goal is to answer **"how much does pipelock add to my agent's request path?"** with numbers a reader can re-run on their own machine. It is **not** a competitive benchmark and not a security correctness benchmark — see [`agent-egress-bench`](https://github.com/pipelab-org/agent-egress-bench) for accuracy. (Pinned Gauntlet release, baseline, and acceptance policy files for CI live separately under `benchmark/`.)
 
 ## Quick start
 
@@ -43,9 +43,9 @@ The cold-start measurement uses three configs that ship in this directory:
 
 | File | Mode | What's enabled |
 |---|---|---|
-| `configs/minimal.yaml` | `audit` | No scanners, no patterns. Fastest startup. |
+| `configs/minimal.yaml` | `audit` | Disables configurable DLP patterns, environment-value scanning, response scanning and MCP input/tool scanning. Core safety checks remain active. |
 | `configs/default.yaml` | `balanced` | Default DLP patterns, MCP input/tool scanning. Used as the latency arm too. |
-| `configs/full.yaml` | `strict` | Every scanner: adaptive enforcement, session profiling, address protection, seed-phrase detection, request-body scanning. |
+| `configs/full.yaml` | `strict` | Enables adaptive enforcement, session profiling, address protection, seed-phrase detection and request-body scanning. Response scanning remains disabled for this benchmark. |
 
 All three set `ssrf.ip_allowlist: ["127.0.0.0/8"]` so the harness's localhost mocks are reachable. Real deployments do not exempt 127.0.0.0/8.
 
@@ -157,7 +157,7 @@ bench/egress/
     default.yaml     Balanced + default patterns
     full.yaml        Strict + every scanner
   cmd/bench-egress/  Entry binary
-  run-all.sh         Wrapper that builds pipelock + bench-egress + mcpstdio and runs
+  run-all.sh         Wrapper that builds pipelock + bench-egress + mcpstdio in a temporary directory and runs
   README.md          (this file)
 ```
 

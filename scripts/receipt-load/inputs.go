@@ -9,6 +9,7 @@ import (
 	"crypto/sha256"
 	"embed"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -16,11 +17,13 @@ import (
 	"math/big"
 	"os"
 	"path/filepath"
-	"regexp"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/luckyPipewrench/pipelock/internal/config"
 
 	"gopkg.in/yaml.v3"
 )
@@ -28,7 +31,7 @@ import (
 // harnessContractVersion is bumped by hand whenever the measurement contract
 // (what is measured, how it is timed, what integrity means) changes. The
 // source hash below changes on any edit; this number names the contract.
-const harnessContractVersion = "5"
+const harnessContractVersion = "8"
 
 //go:embed *.go
 var harnessSource embed.FS
@@ -210,22 +213,127 @@ type rulesReport struct {
 	Source string       `json:"source,omitempty"`
 	Dir    string       `json:"dir"`
 	Files  []fileDigest `json:"files"`
-	// ProxyLogLines are the proxy's own startup lines about rule bundles. The
-	// directory and the environment are pinned, but this is the proxy's word
-	// for what it actually loaded, so under mode "empty" any line here is a
-	// leak and fails integrity.
+	// ProxyLogLines record reported bundle activity, not a complete inventory
+	// of loads: a successful load can be silent. The pinned directory and
+	// environment isolate inputs; any reported activity in mode "empty"
+	// contradicts those inputs and fails integrity.
 	ProxyLogLines []string `json:"proxy_log_bundle_lines"`
 }
 
-var bundleLogPattern = regexp.MustCompile(`(?i)rule bundle|rule_bundle_|\bbundle "[^"]+"|bundle\(s\)`)
+// Startup and reload use different stderr prefixes. The message forms come
+// from reportStartupRuleBundleResult and reportReloadRuleBundleResult in
+// internal/cli/runtime/server_rule_bundles.go, server_reload.go and the loader
+// warnings in internal/rules (each names its bundle with %q). A load without
+// warnings prints nothing.
+const proxyStderrPrefix = "pipelock: "
+
+const proxyReloadPrefix = "WARNING: config reload: "
+
+var bundleMessagePrefixes = []string{
+	"SECURITY WARNING: rule bundle ",
+	"SECURITY WARNING: rules.allow_degraded=true",
+	"DEGRADED",
+	"warning: bundle ",
+	"rule bundle ",
+	"rules.allow_degraded=true",
+}
+
+// bundleAuditEvent is the structured audit event for a degraded bundle
+// (eventcatalog.EventRuleBundleDegraded).
+const bundleAuditEvent = "rule_bundle_degraded"
 
 const (
 	maxBundleLogLines    = 20
 	maxProxyLogLineBytes = 64 * 1024
+	// Every Pipelock warning about evidence it failed to record carries this
+	// token: proxy receipt_channel_broken, MCP receipt failures and deferred
+	// journal failures.
+	auditGapMarker      = "audit_gap=true"
+	maxAuditGapLines    = 5
+	maxAuditGapLineSize = 512
 )
 
-// bundleLogLines returns the lines of a proxy log that talk about rule
-// bundles, bounded so a noisy log cannot bloat the result.
+// auditGapLines counts diagnostic messages, not marker text in paths or other
+// request fields. A record that fails to decode doesn't stop the scan, and
+// every error comes back with the gaps found so far, so a malformed line can't
+// hide a gap the proxy did report. The message formats come from receiptChannelBrokenError in
+// internal/proxy/proxy.go and the warning writers in internal/mcp/taint.go and
+// internal/deferred/manager.go.
+func auditGapLines(logPath string) (int, []string, error) {
+	file, err := os.Open(filepath.Clean(logPath))
+	if err != nil {
+		return 0, nil, err
+	}
+	defer func() { _ = file.Close() }()
+	scanner := bufio.NewScanner(file)
+	scanner.Buffer(make([]byte, 4096), maxProxyLogLineBytes)
+	count, lines := 0, []string{}
+	var decodeErr error
+	for scanner.Scan() {
+		message, err := auditGapMessage(scanner.Bytes())
+		if err != nil {
+			if decodeErr == nil {
+				decodeErr = err
+			}
+			continue
+		}
+		if message == "" {
+			continue
+		}
+		count++
+		if len(lines) < maxAuditGapLines {
+			sample := message[:min(len(message), maxAuditGapLineSize)]
+			if !slices.Contains(lines, sample) {
+				lines = append(lines, sample)
+			}
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return count, lines, errors.Join(decodeErr, fmt.Errorf("scan proxy log: %w", err))
+	}
+	return count, lines, decodeErr
+}
+
+func auditGapMessage(line []byte) (string, error) {
+	line = bytes.TrimSpace(line)
+	var message string
+	if bytes.HasPrefix(line, []byte("{")) {
+		var entry struct {
+			Event string `json:"event"`
+			Error string `json:"error"`
+		}
+		if err := json.Unmarshal(line, &entry); err != nil {
+			return "", fmt.Errorf("decode proxy audit log: %w", err)
+		}
+		if entry.Event != "error" {
+			return "", nil
+		}
+		message = entry.Error
+	} else {
+		var ok bool
+		message, ok = strings.CutPrefix(string(line), "pipelock: warning ")
+		if !ok {
+			return "", nil
+		}
+	}
+	fields := strings.Fields(message)
+	if len(fields) < 2 || !strings.HasPrefix(fields[0], "event=") || fields[0] == "event=" || fields[1] != auditGapMarker {
+		return "", nil
+	}
+	if fields[0] == "event=receipt_channel_broken" {
+		// This producer uses bounded verdict/phase/layer/failure labels only.
+		// Keep the cause, but never copy the JSON request-context fields.
+		return message, nil
+	}
+	// MCP and deferred warnings append raw errors and identifiers. Their
+	// diagnostic prefix identifies the gap without copying that content.
+	return strings.Join(fields[:2], " "), nil
+}
+
+// bundleLogLines returns the proxy's own messages about rule bundles, bounded
+// so a noisy log cannot bloat the result. Like auditGapLines it matches
+// producer messages, not bundle wording in paths or request fields, and a
+// record that fails to decode is reported rather than skipped.
 func bundleLogLines(logPath string) ([]string, error) {
 	file, err := os.Open(filepath.Clean(logPath))
 	if err != nil {
@@ -235,17 +343,52 @@ func bundleLogLines(logPath string) ([]string, error) {
 	scanner := bufio.NewScanner(file)
 	scanner.Buffer(make([]byte, 4096), maxProxyLogLineBytes)
 	lines := []string{}
+	var decodeErr error
 	for scanner.Scan() {
-		line := scanner.Bytes()
-		// Every pattern alternative contains b or B. Skip regexp work for unrelated lines.
-		if len(lines) < maxBundleLogLines && bytes.ContainsAny(line, "bB") && bundleLogPattern.Match(line) {
-			lines = append(lines, strings.TrimSpace(string(line)))
+		if len(lines) >= maxBundleLogLines {
+			continue
+		}
+		match, err := isBundleMessage(scanner.Bytes())
+		if err != nil {
+			if decodeErr == nil {
+				decodeErr = err
+			}
+			continue
+		}
+		if match {
+			lines = append(lines, strings.TrimSpace(scanner.Text()))
 		}
 	}
 	if err := scanner.Err(); err != nil {
-		return nil, fmt.Errorf("scan proxy log: %w", err)
+		return lines, errors.Join(decodeErr, fmt.Errorf("scan proxy log: %w", err))
 	}
-	return lines, nil
+	return lines, decodeErr
+}
+
+func isBundleMessage(line []byte) (bool, error) {
+	line = bytes.TrimSpace(line)
+	if bytes.HasPrefix(line, []byte("{")) {
+		var entry struct {
+			Event string `json:"event"`
+		}
+		if err := json.Unmarshal(line, &entry); err != nil {
+			return false, fmt.Errorf("decode proxy audit log: %w", err)
+		}
+		return entry.Event == bundleAuditEvent, nil
+	}
+	message, ok := bytes.CutPrefix(line, []byte(proxyStderrPrefix))
+	if !ok {
+		message, ok = bytes.CutPrefix(line, []byte(proxyReloadPrefix))
+		if !ok {
+			return false, nil
+		}
+	}
+	for _, prefix := range bundleMessagePrefixes {
+		if bytes.HasPrefix(message, []byte(prefix)) {
+			return true, nil
+		}
+	}
+	return bytes.Contains(message, []byte(`bundle "`)), nil
 }
 
 const rulesEmpty = "empty"
@@ -363,9 +506,11 @@ func sha256File(path string) (string, error) {
 
 // configParams are the settings the harness forces on the generated config.
 type configParams struct {
-	mode   string
-	chains int
-	dirs   runDirs
+	mode          string
+	chains        int
+	receiptFormat string
+	dirs          runDirs
+	destinations  *destinationPlan
 }
 
 // configReport is the effective config the child ran with. SHA256 hashes the
@@ -402,6 +547,14 @@ func applyConfig(base []byte, p configParams) ([]byte, error) {
 		return nil, err
 	}
 	ssrf["ip_allowlist"] = []string{"127.0.0.1/32"}
+	if p.destinations != nil {
+		dns, dnsErr := configSection(cfg, "dns")
+		if dnsErr != nil {
+			dns = map[string]any{}
+			cfg["dns"] = dns
+		}
+		dns["host_overrides"] = p.destinations.overrides()
+	}
 	fr, err := configSection(cfg, "flight_recorder")
 	if err != nil {
 		return nil, err
@@ -409,6 +562,23 @@ func applyConfig(base []byte, p configParams) ([]byte, error) {
 	fr["enabled"] = p.mode != modeOff
 	fr["require_receipts"] = p.mode == modeRequired
 	fr["receipt_chains"] = p.chains
+	// Enterprise builds write a dashboard runtime snapshot, by default under
+	// the recorder directory, whenever that directory is set, including in off
+	// mode. It is not receipt evidence, so keep it running but outside the
+	// recorder directory the integrity check inventories.
+	snapshot, err := configSection(cfg, "dashboard_snapshot")
+	if err != nil {
+		snapshot = map[string]any{}
+		cfg["dashboard_snapshot"] = snapshot
+	}
+	if p.mode != modeOff && p.receiptFormat == config.ReceiptFormatV3 {
+		fr["receipt_format"] = config.ReceiptFormatV3
+		delete(fr, "anchor")
+		delete(fr, "evidence_health")
+		snapshot["enabled"] = false
+	} else {
+		snapshot["path"] = filepath.Join(p.dirs.root, "dashboard-runtime-snapshot.json")
+	}
 	rules, err := configSection(cfg, "rules")
 	if err != nil {
 		rules = map[string]any{}

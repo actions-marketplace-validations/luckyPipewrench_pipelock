@@ -54,7 +54,10 @@ type CheckOptions struct {
 	AllowMissing              bool
 	PlannedUser               string
 	PlannedEnvironment        []string
-	ExpectedFragmentPath      string
+	// PlannedConfigDir is the managed directory for an install preview.
+	// ConfigFile still identifies the source read before and after validation.
+	PlannedConfigDir     string
+	ExpectedFragmentPath string
 	// ExpectedExecStart binds installer validation to the loaded managed command.
 	// Unset for standalone checks, which may validate a different candidate.
 	ExpectedExecStart []string
@@ -62,9 +65,14 @@ type CheckOptions struct {
 	credentialUnset   []string
 }
 
-// ErrUnavailable identifies missing manager/identity privileges, not invalid config
-// or unsupported service definitions. Dry-run callers may defer this check.
+// ErrUnavailable identifies missing manager/identity privileges, or a managed
+// config directory an install preview can't use yet. It never means invalid
+// config or unsupported service definitions. Dry-run callers may defer this check.
 var ErrUnavailable = errors.New("service environment validation unavailable")
+
+// ErrStaleDefinitions means pipelock.service changed on disk since systemd last
+// read it. It says nothing about the config.
+var ErrStaleDefinitions = errors.New("systemd has not loaded the current unit files; run `sudo systemctl daemon-reload` and retry")
 
 var (
 	errObservationOverflow = errors.New("service observation exceeded its output bound")
@@ -115,6 +123,9 @@ func check(ctx context.Context, opts CheckOptions, b backend) error {
 	}
 	if opts.ConfigFile == "" || opts.ConfigFile == "-" || !filepath.IsAbs(opts.ConfigFile) || !filepath.IsAbs(opts.Binary) {
 		return errors.New("service configuration validation requires absolute binary and config paths")
+	}
+	if dir := opts.PlannedConfigDir; dir != "" && (!opts.AllowMissing || !filepath.IsAbs(dir) || filepath.Clean(dir) != dir) {
+		return errors.New("a planned config directory requires an install preview and a clean absolute path")
 	}
 	if ctx.Err() != nil {
 		return errors.New("service configuration validation canceled")
@@ -184,8 +195,24 @@ func observe(ctx context.Context, opts CheckOptions, b backend) (snapshot, error
 	if (!missing && (code != 0 || s.Properties["LoadState"] != "loaded")) || missing && !opts.AllowMissing {
 		return s, errors.New("pipelock.service is not loaded")
 	}
-	if s.Properties["NeedDaemonReload"] != "no" || s.Properties["Transient"] != "no" {
-		return s, errors.New("pipelock.service is transient or has stale definitions; reload definitions and retry")
+	if s.Properties["Transient"] != "no" {
+		return s, errors.New("pipelock.service is transient; install it as a persistent unit and retry")
+	}
+	// A missing unit has no definition to be stale. systemd still says "yes" for
+	// one once anything touches a unit directory, and on Ubuntu a reload's own
+	// generators do that moments later, so no reload makes the answer stay "no".
+	// Install validates again after it writes and loads the real unit.
+	switch s.Properties["NeedDaemonReload"] {
+	case "yes":
+		if !missing {
+			return s, ErrStaleDefinitions
+		}
+	case "no":
+	default:
+		return s, errors.New("invalid systemd NeedDaemonReload property")
+	}
+	if missing {
+		delete(s.Properties, "NeedDaemonReload")
 	}
 	manager, err := readProperty(ctx, b, "/org/freedesktop/systemd1", managerInterface, "Environment")
 	if err != nil {

@@ -26,6 +26,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/blockreason"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
+	"github.com/luckyPipewrench/pipelock/internal/testwait"
 )
 
 type proxyAuthorityVerifierFunc func(context.Context, authority.Request) authority.Result
@@ -251,7 +252,7 @@ func TestWebSocketAuthorityDenyMakesNoUpstreamHandshake(t *testing.T) {
 
 	proxyAddr, p, cleanup := setupWSProxyWithHandlerDone(t, nil, nil, func() { close(handlerDone) })
 	defer cleanup()
-	p.dialer.ControlContext = backend.observeDial
+	p.dialer.(*net.Dialer).ControlContext = backend.observeDial
 	receiptHelper := newReceiptProxyHelperWithMetrics(t, p.metrics)
 	p.receiptEmitterPtr.Store(receiptHelper.emitter)
 	var verifierCalls atomic.Int32
@@ -284,7 +285,7 @@ func TestWebSocketAuthorityDenyBeforeUpgradeWithRequiredReceipts(t *testing.T) {
 		cfg.FlightRecorder.RequireReceipts = true
 	}, nil, func() { close(handlerDone) })
 	defer cleanup()
-	p.dialer.ControlContext = backend.observeDial
+	p.dialer.(*net.Dialer).ControlContext = backend.observeDial
 	receiptHelper := newReceiptProxyHelperWithMetrics(t, p.metrics)
 	p.receiptEmitterPtr.Store(receiptHelper.emitter)
 	var verifierCalls atomic.Int32
@@ -332,7 +333,7 @@ func (b *authorityDialBarrier) assertNoDial(t *testing.T, handlerDone <-chan str
 	t.Helper()
 	select {
 	case <-handlerDone:
-	case <-time.After(5 * time.Second):
+	case <-time.After(testwait.Deadline(5 * time.Second)):
 		t.Fatal("WebSocket handler did not finish")
 	}
 	if got := b.attempts.Load(); got != 0 {

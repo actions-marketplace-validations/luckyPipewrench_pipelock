@@ -7,8 +7,9 @@ the full command tree and `pipelock <command> --help` for any command's flags.
 |---|---|
 | [`pipelock check`](check.md) | Validate config, test a URL, or check config using the local service's configuration environment. |
 | [`pipelock verify-receipt`](verify-receipt.md) | Verify signatures, chain integrity, and the declared evidence endpoint. |
+| [`pipelock sandbox`](sandbox.md) | Run one Linux command with filesystem and network restrictions. |
 | [`pipelock exec`](exec.md) | Check a running proxy and launch a cooperative client with proxy and CA settings. |
-| [`pipelock guard`](guard.md) | Run one Linux command with filesystem and HTTP/HTTPS egress enforcement, or inspect its declarations. |
+| [`pipelock guard`](guard.md) | Linux preview. Run one command with declared file access and HTTP/HTTPS restrictions, or inspect its declarations. |
 | [`pipelock baseline`](baseline.md) | Inspect, ratify, and relearn behavioral-baseline profiles through the admin API. |
 | [`pipelock demo`](demo.md) | Run self-contained attack scenarios that show what Pipelock catches. |
 | [`pipelock status`](operator.md) | Read-only operator setup and local inspection commands. |

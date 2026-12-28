@@ -18,6 +18,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/luckyPipewrench/pipelock/internal/testport"
+
 	"github.com/luckyPipewrench/pipelock/internal/cliutil"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 )
@@ -1174,6 +1176,16 @@ func TestCovNSInstallNetworkNamespaceApplySkipsRestartForRevokedForwarder(t *tes
 	if !fakeRunnerCalled(runner, "systemctl restart "+nsUnit) {
 		t.Fatalf("apply() did not restart the changed namespace holder: %v", runner.calls)
 	}
+	for _, name := range []string{revokedNS, unit + ".socket"} {
+		if !fakeRunnerCalled(runner, "systemctl disable --now "+name) || !fakeRunnerCalled(runner, "systemctl disable --runtime --now "+name) {
+			t.Fatalf("revoked doorway %s was not disabled in both enablement stores: %v", name, runner.calls)
+		}
+	}
+	for _, name := range []string{nsUnit, containedNamespaceForwarderUnit, filepath.Base(env.proxyForwarderSocketPath)} {
+		if fakeRunnerCalled(runner, "systemctl disable --runtime --now "+name) {
+			t.Fatalf("runtime disable touched kept unit %s: %v", name, runner.calls)
+		}
+	}
 }
 
 // TestCovNSInstallNetworkNamespaceUndoInactiveStateCleanupFailures forces
@@ -1531,17 +1543,11 @@ func TestCovNSDirectContainedProxyHealthRedirectStopsAtFirstHop(t *testing.T) {
 }
 
 func TestCovNSDirectContainedProxyHealthConnectionFailure(t *testing.T) {
-	// Bind, read back the ephemeral port, then close it immediately so the
-	// health check dials a definitely-closed loopback port.
-	listener, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
+	addr, err := net.ResolveTCPAddr("tcp", testport.AddrOn(t, "127.0.0.1"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	port := listener.Addr().(*net.TCPAddr).Port
-	if err := listener.Close(); err != nil {
-		t.Fatal(err)
-	}
-	err = directContainedProxyHealth(context.Background(), port)
+	err = directContainedProxyHealth(context.Background(), addr.Port)
 	if err == nil {
 		t.Fatal("directContainedProxyHealth() = nil, want a connection failure against a closed port")
 	}
@@ -1551,7 +1557,7 @@ func TestCovNSDirectContainedProxyHealthConnectionFailure(t *testing.T) {
 // nft_reload.go
 // ---------------------------------------------------------------------------
 
-func TestCovNSReloadNFTRulesDetectsLiveLegacyReceiver(t *testing.T) {
+func TestCovNSReloadNFTRulesRejectsUnownedLegacyMark(t *testing.T) {
 	rules := renderNFTRules(1000, 967, 966, 8888, defaultNFTTable, defaultNFTChain)
 	liveOut := `meta skuid 966 oifname "lo" ip daddr 127.0.0.1 socket cgroupv2 level 1 "pipelock_contained.slice" ct state new ct mark set 0x504c4b01 accept # handle 5`
 	var reported string
@@ -1579,18 +1585,14 @@ func TestCovNSReloadNFTRulesDetectsLiveLegacyReceiver(t *testing.T) {
 			}
 		},
 	})
-	if err != nil {
-		t.Fatalf("reloadNFTRules() error = %v", err)
+	if err == nil || !strings.Contains(err.Error(), "nft reconciliation conflict") {
+		t.Fatalf("unowned fragment error=%v", err)
 	}
-	if reported == "" {
-		t.Fatal("reloadNFTRules() did not report an outcome for the live-legacy-receiver reload")
+	if reported != "" {
+		t.Fatal("conflict reported success")
 	}
 }
 
-// TestCovNSLineHasLegacyOwnedLoopbackMarkRejectsTokenMismatch exercises the
-// "want" token loop's failure branch: every fixed-position check before it
-// passes, but one of the seven literal tokens in the middle of the line does
-// not match.
 func TestCovNSLineHasLegacyOwnedLoopbackMarkRejectsTokenMismatch(t *testing.T) {
 	valid := `meta skuid 966 oifname "lo" ip daddr 127.0.0.1 socket cgroupv2 level 1 "pipelock_contained.slice" ct state new ct mark set 0x504c4b01 accept`
 	if !lineHasLegacyOwnedLoopbackMark(valid, 966) {

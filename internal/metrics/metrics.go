@@ -31,6 +31,7 @@ type Metrics struct {
 	// Proxy / tunnel / SNI / reverse proxy (proxy.go).
 	requestsTotal           *prometheus.CounterVec
 	scannerHits             *prometheus.CounterVec
+	urlDecisions            map[urlDecisionKey][decisionOutcomeCount]prometheus.Counter
 	denialOfWalletEvents    *prometheus.CounterVec
 	requestLatency          prometheus.Histogram
 	tunnelsTotal            *prometheus.CounterVec
@@ -51,6 +52,8 @@ type Metrics struct {
 	wsRedirectHints    prometheus.Counter
 
 	// DLP / address protection / file sentry (dlp.go).
+	egress                      egressObservations
+	collection                  egressCollection
 	bodyDLPHits                 *prometheus.CounterVec
 	bodyEntropyHits             *prometheus.CounterVec
 	bodyInjectionHits           *prometheus.CounterVec
@@ -64,14 +67,15 @@ type Metrics struct {
 	FileSentryFindings          *prometheus.CounterVec
 
 	// Sessions / adaptive enforcement / chain detection (session.go).
-	sessionAnomalies         *prometheus.CounterVec
-	sessionEscalations       *prometheus.CounterVec
-	sessionsActive           prometheus.Gauge
-	sessionsEvicted          prometheus.Counter
-	adaptiveUpgrades         *prometheus.CounterVec
-	adaptiveSessionsCurrent  *adaptiveSessionGauge
-	sessionAutoDeescalations *prometheus.CounterVec
-	chainDetections          *prometheus.CounterVec
+	sessionAnomalies            *prometheus.CounterVec
+	sessionEscalations          *prometheus.CounterVec
+	sessionsActive              prometheus.Gauge
+	sessionsEvicted             prometheus.Counter
+	adaptiveUpgrades            *prometheus.CounterVec
+	adaptiveSessionsCurrent     *adaptiveSessionGauge
+	sessionAutoDeescalations    *prometheus.CounterVec
+	adaptiveResidualExpirations prometheus.Counter
+	chainDetections             *prometheus.CounterVec
 
 	// TLS interception (tls.go).
 	tlsInterceptTotal    *prometheus.CounterVec
@@ -89,6 +93,10 @@ type Metrics struct {
 
 	// Request policy operation safety rails (requestpolicy.go).
 	requestPolicyDecisions *prometheus.CounterVec
+
+	// Git push allowlist observations (gitpush.go). Enforce-mode refusals
+	// keep the shared blocked counter and do not increment this one.
+	gitPushDecisions *prometheus.CounterVec
 
 	// Cross-request exfiltration detection (cross_request.go).
 	CrossRequestEntropyExceeded          prometheus.Counter
@@ -129,6 +137,11 @@ type Metrics struct {
 	conductorAuditQueuePending         prometheus.Gauge
 	conductorAuditQueueInflight        prometheus.Gauge
 	conductorAuditQueueDead            prometheus.Gauge
+	conductorAuditQueueUnresolved      prometheus.Gauge
+	conductorAuditQueueErrors          prometheus.Counter
+	conductorAuditQueueLastSample      prometheus.Gauge
+	conductorAuditLastSuccess          prometheus.Gauge
+	conductorAuditWorkerRunning        prometheus.Gauge
 	conductorAuditDeliveries           *prometheus.CounterVec
 	conductorAuditSessionFirstObserved prometheus.Counter
 	conductorServerRequests            *prometheus.CounterVec
@@ -169,6 +182,7 @@ type Metrics struct {
 	evidenceFsyncErrors         *prometheus.CounterVec
 	evidenceAELRequirements     *prometheus.GaugeVec
 	evidenceSelfAuditOK         prometheus.Gauge
+	evidenceSelfAuditFailed     bool // guarded by mu, sticky until restart
 	evidenceSelfAuditFailures   *prometheus.CounterVec
 	evidenceAnchorStateSkipped  prometheus.Counter
 	evidenceAutoAnchorAttempts  prometheus.Counter
@@ -180,6 +194,8 @@ type Metrics struct {
 	evidenceAutoAnchorStats     EvidenceAutoAnchorStats
 	evidenceRequirementValues   map[string]bool
 	evidenceHealthFunc          func() (EvidenceHealthStats, bool)
+	egressEvidenceFunc          func() (EgressEvidenceStats, bool)
+	egressEvidenceScopeFuncs    map[string]func() (EgressEvidenceStats, bool)
 	evidenceCollector           *evidenceCollector
 
 	// Rule bundle loading state (rule_bundles.go).
@@ -239,6 +255,7 @@ func New() *Metrics {
 	m := &Metrics{
 		registry:                    reg,
 		startTime:                   time.Now(),
+		collection:                  egressCollection{start: time.Now()},
 		topBlockedDomains:           make(map[string]int64),
 		topScannerHits:              make(map[string]int64),
 		topAnomalyTypes:             make(map[string]int64),
@@ -253,6 +270,7 @@ func New() *Metrics {
 	}
 
 	m.registerProxyMetrics(reg)
+	m.registerDecisionMetrics(reg)
 	m.registerWSMetrics(reg)
 	m.registerDLPMetrics(reg)
 	m.registerIssuerIDMetrics(reg)
@@ -260,6 +278,7 @@ func New() *Metrics {
 	m.registerTLSMetrics(reg)
 	m.registerAirlockMetrics(reg)
 	m.registerRequestPolicyMetrics(reg)
+	m.registerGitPushMetrics(reg)
 	m.registerCrossRequestMetrics(reg)
 	m.registerScanAPIMetrics(reg)
 	m.registerKillSwitchMetrics(reg)

@@ -12,19 +12,22 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
 
 	"golang.org/x/net/netutil"
 
+	"github.com/luckyPipewrench/pipelock/internal/ael"
 	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/capture"
 	"github.com/luckyPipewrench/pipelock/internal/cliutil"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/edition"
 	"github.com/luckyPipewrench/pipelock/internal/filesentry"
-	"github.com/luckyPipewrench/pipelock/internal/hitl"
+	"github.com/luckyPipewrench/pipelock/internal/httpstream"
 	"github.com/luckyPipewrench/pipelock/internal/killswitch"
 	"github.com/luckyPipewrench/pipelock/internal/mcp"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/identity"
@@ -207,6 +210,22 @@ func (s *Server) startupSummaryLine(cfg *config.Config, fetchAddr string) string
 	)
 }
 
+// startupLookupLine gives the operator the full refusal lookup command. The
+// refusal header the agent sees names only the request ID, because a config
+// path is host detail. explain event reads the audit file named by this
+// config, so the line is printed only when the config records blocks to a file.
+func startupLookupLine(cfg *config.Config, configFile string) string {
+	// "-" reads the config from stdin; there is no file to name in a command.
+	if configFile == "-" || !cfg.Logging.RecordsBlockedToFile() {
+		return ""
+	}
+	path, err := filepath.Abs(configFile)
+	if err != nil {
+		return ""
+	}
+	return "  Lookup: pipelock explain event <request-id> --config " + cliutil.QuoteCommandArg(path, runtime.GOOS)
+}
+
 func (s *Server) startupListeners(cfg *config.Config, fetchAddr string) []string {
 	listeners := []string{"fetch=" + fetchAddr}
 	if cfg.MetricsListen != "" && cfg.MetricsListen != cfg.FetchProxy.Listen {
@@ -263,7 +282,7 @@ func startupEnabledCheckCount(cfg *config.Config) int {
 	if cfg.Internal != nil {
 		count++
 	}
-	if cfg.FetchProxy.Monitoring.MaxReqPerMinute > 0 {
+	if cfg.FetchProxy.Monitoring.MaxReqPerMinute.Limited() {
 		count++
 	}
 	if cfg.FetchProxy.Monitoring.MaxDataPerMinute > 0 {
@@ -339,8 +358,13 @@ func (s *Server) Start(ctx context.Context) (startErr error) {
 
 	// Cleanup order mirrors the original RunCmd deferred closures so
 	// shutdown sequencing (reloader → recorder → capture writer →
-	// approver → scanner → emitter → logger → sentry) is preserved.
+	// scanner → emitter → logger → sentry) is preserved.
 	defer s.cleanup()
+	proxyDrainIncomplete := false
+	defer func() { startErr = errors.Join(startErr, s.finishReceiptV3(proxyDrainIncomplete)) }()
+	if err := s.requiredReceiptGroupError(); err != nil {
+		return err
+	}
 
 	var reloadWG sync.WaitGroup
 	defer reloadWG.Wait()
@@ -358,18 +382,77 @@ func (s *Server) Start(ctx context.Context) (startErr error) {
 	// own shutdown, then Wait() for every goroutine to finish (HTTP shutdown
 	// goroutines complete only after in-flight handlers drain).
 	var lifecycleWG sync.WaitGroup
+	capacity := s.liveReceiptEmitter().NativeCapacity()
+	watchNativeCapacity(ctx, &lifecycleWG, capacity, cancel, s.opts.Stderr)
+	var mcpErr, reverseProxyErr, scanAPIErr chan error
+	var reverseListenerActive bool
+	var mainListenerActive bool
+	listenerShutdownTimeout := s.opts.listenerShutdownTimeout
+	if listenerShutdownTimeout <= 0 {
+		listenerShutdownTimeout = serverShutdownTimeout
+	}
 	defer func() {
 		cancel()
-		s.proxy.ShutdownAgentServers()
+		if err := s.proxy.ShutdownAgentServers(); err != nil {
+			proxyDrainIncomplete = true
+			startErr = errors.Join(startErr, err)
+		}
 		lifecycleWG.Wait()
-		// Drain-then-seal: the main proxy server (s.proxy.Start below) has
-		// already returned and every auxiliary receipt-emitting listener has now
-		// joined lifecycleWG, so no Emit can race the seal. Write the transcript
-		// root here, before the deferred s.cleanup() (registered earlier, so it
-		// runs after this) closes the recorder. Sealing the completeness anchor
-		// on clean exit is the whole point of F4; it is a no-op when receipts are
+		for _, listener := range []struct {
+			name   string
+			result chan error
+		}{
+			{"MCP listener", mcpErr}, {"reverse proxy listener", reverseProxyErr}, {"scan API listener", scanAPIErr},
+		} {
+			if listener.result != nil {
+				if err := <-listener.result; err != nil {
+					proxyDrainIncomplete = proxyDrainIncomplete || errors.Is(err, proxy.ErrShutdownIncomplete)
+					startErr = errors.Join(startErr, fmt.Errorf("%s: %w", listener.name, err))
+				}
+			}
+		}
+		// Wait for any signer rotation to publish and reject later reloads
+		// before choosing the emitter to seal. Keep the I/O outside reloadMu.
+		s.reloadMu.Lock()
+		s.shuttingDown.Store(true)
+		retiredEgress, finishEgressClose := s.egressEvidence.BeginClose()
+		retiredWSEgress, finishWSEgressClose := s.wsEgressEvidence.BeginClose()
+		retiredHTTPEgress, finishHTTPEgressClose := s.httpEgressEvidence.BeginClose()
+		s.reloadMu.Unlock()
+
+		if s.agentDrainIncomplete.Load() {
+			proxyDrainIncomplete = true
+			startErr = errors.Join(startErr, fmt.Errorf("agent listeners unbound before shutdown: %w", proxy.ErrShutdownIncomplete))
+		}
+		// Join auxiliary listener lifecycles before writing completeness anchors.
+		// Main and agent drain failures, including earlier license-driven agent
+		// unbinds, and auxiliary listener drain failures leave the run unsealed.
+		// Hijacked handlers join the same gate after their sockets close. Seal before the
+		// deferred cleanup closes the recorder; this is a no-op when receipts are
 		// off or none were emitted.
-		s.sealTranscriptRoot()
+		if !proxyDrainIncomplete {
+			if err := s.sealTranscriptRoot(); errors.Is(startErr, ael.ErrCapacity) && err != nil {
+				startErr = errors.Join(startErr, err)
+			}
+		}
+		if finishEgressClose {
+			egressDrainIncomplete := proxyDrainIncomplete || (s.cfg != nil && s.cfg.ReverseProxy.Enabled && !reverseListenerActive)
+			if err := s.egressEvidence.FinishClose(retiredEgress, egressDrainIncomplete); err != nil {
+				startErr = errors.Join(startErr, err)
+			}
+		}
+		if finishWSEgressClose {
+			wsDrainIncomplete := proxyDrainIncomplete || (s.cfg != nil && s.cfg.WebSocketProxy.Enabled && !mainListenerActive)
+			if err := s.wsEgressEvidence.FinishClose(retiredWSEgress, wsDrainIncomplete); err != nil {
+				startErr = errors.Join(startErr, err)
+			}
+		}
+		if finishHTTPEgressClose {
+			httpDrainIncomplete := proxyDrainIncomplete || !mainListenerActive
+			if err := s.httpEgressEvidence.FinishClose(retiredHTTPEgress, httpDrainIncomplete); err != nil {
+				startErr = errors.Join(startErr, err)
+			}
+		}
 	}()
 
 	// Capture duration timer: cancel context after the specified capture
@@ -464,13 +547,13 @@ func (s *Server) Start(ctx context.Context) (startErr error) {
 	if s.receiptShardSet != nil {
 		for _, shard := range s.receiptShardSet.Emitters() {
 			e := shard
-			startReceiptHeartbeat(ctx, &lifecycleWG, cfg.FlightRecorder.HeartbeatIntervalDuration(), func() *receipt.Emitter { return e }, s.opts.Stderr, cfg.FlightRecorder.RequireReceipts, setRequiredHeartbeatErr)
+			startReceiptHeartbeat(ctx, &lifecycleWG, cfg.FlightRecorder.HeartbeatIntervalDuration(), s.heartbeatSource(func() *receipt.Emitter { return e }), s.opts.Stderr, setRequiredHeartbeatErr)
 		}
 	} else if receiptEmitterReady(s.liveReceiptEmitter()) {
-		startReceiptHeartbeat(ctx, &lifecycleWG, cfg.FlightRecorder.HeartbeatIntervalDuration(), s.liveReceiptEmitter, s.opts.Stderr, cfg.FlightRecorder.RequireReceipts, setRequiredHeartbeatErr)
+		startReceiptHeartbeat(ctx, &lifecycleWG, cfg.FlightRecorder.HeartbeatIntervalDuration(), s.heartbeatSource(s.liveReceiptEmitter), s.opts.Stderr, setRequiredHeartbeatErr)
 	}
 	if s.recorder != nil {
-		startFlightRecorderRetention(ctx, &lifecycleWG, s.recorder, s.opts.Stderr, defaultFlightRecorderRetentionInterval, s.opts.expiry())
+		startFlightRecorderRetention(ctx, &lifecycleWG, s.recorder, s.opts.Stderr, defaultFlightRecorderRetentionInterval, s.opts.expireForTesting)
 	}
 	s.startEvidenceMonitors(ctx, &lifecycleWG, cfg)
 	s.startDashboardRuntimeSnapshot(ctx, &lifecycleWG, cfg)
@@ -500,8 +583,11 @@ func (s *Server) Start(ctx context.Context) (startErr error) {
 		}
 		return err
 	}
+	shared := s.listeners.track(fetchLn, "", cfg.FetchProxy.Listen)
+	fetchLn = shared
 	defer func() { _ = fetchLn.Close() }()
 	boundFetchAddr := fetchLn.Addr().String()
+	fetchLn = s.proxy.RegisterEgressProxyListener(fetchLn)
 	readyNotified := false
 	defer func() {
 		if readyNotified {
@@ -516,11 +602,11 @@ func (s *Server) Start(ctx context.Context) (startErr error) {
 	_, _ = fmt.Fprintf(s.opts.Stderr, "  Fetch:  http://%s/fetch?url=<url>\n", boundFetchAddr)
 	_, _ = fmt.Fprintf(s.opts.Stderr, "  Health: http://%s/health\n", boundFetchAddr)
 	if s.metricsDisabled {
-		_, _ = fmt.Fprintln(s.opts.Stderr, "  Stats:  disabled (containment managed-config drift)")
+		_, _ = fmt.Fprintln(s.opts.Stderr, "  Metrics: not exposed (containment managed-config drift); check metrics_listen")
 	} else if cfg.MetricsListen != "" {
 		_, _ = fmt.Fprintf(s.opts.Stderr, "  Stats:  http://%s/stats (separate port)\n", cfg.MetricsListen)
 	} else {
-		_, _ = fmt.Fprintf(s.opts.Stderr, "  Stats:  http://%s/stats\n", boundFetchAddr)
+		_, _ = fmt.Fprintln(s.opts.Stderr, "  Metrics: not exposed; set metrics_listen for a dedicated listener")
 	}
 	if cfg.ForwardProxy.Enabled {
 		_, _ = fmt.Fprintf(s.opts.Stderr, "  Proxy:  HTTP/HTTPS forward proxy enabled (CONNECT + absolute-URI)\n")
@@ -543,6 +629,9 @@ func (s *Server) Start(ctx context.Context) (startErr error) {
 	}
 	if s.opts.ConfigFile != "" {
 		_, _ = fmt.Fprintf(s.opts.Stderr, "  Config: %s (hot-reload enabled%s; rejected security downgrades require restart)\n", s.opts.ConfigFile, ReloadSignalHint())
+		if line := startupLookupLine(cfg, s.opts.ConfigFile); line != "" {
+			_, _ = fmt.Fprintln(s.opts.Stderr, line)
+		}
 	}
 	if s.hasMCPListen {
 		_, _ = fmt.Fprintf(s.opts.Stderr, "  MCP:    http://%s -> %s\n", s.opts.MCPListen, RedactEndpoint(s.opts.MCPUpstream))
@@ -573,9 +662,7 @@ func (s *Server) Start(ctx context.Context) (startErr error) {
 			_, _ = fmt.Fprintf(s.opts.Stderr, "  Capture: %s (until interrupted)\n", s.opts.CaptureOutput)
 		}
 	}
-	for addr, name := range s.proxy.Ports() {
-		_, _ = fmt.Fprintf(s.opts.Stderr, "  Agent:  %s -> http://%s\n", name, addr)
-	}
+	emitApprovalReachabilityNotices(s.opts.Stderr, "  Approvals: ", cfg, s.approvalReachabilityContext(cfg))
 
 	if len(s.opts.AgentArgs) > 0 {
 		_, _ = fmt.Fprintf(s.opts.Stderr, "  Agent:  %v\n", s.opts.AgentArgs)
@@ -758,6 +845,7 @@ func (s *Server) Start(ctx context.Context) (startErr error) {
 			return err
 		}
 
+		apiLn = s.proxy.RegisterEgressProxyListener(apiLn)
 		apiSrv := newHTTPServer(apiMux)
 		lifecycleWG.Add(1)
 		go func() { //nolint:gosec // G118: graceful shutdown after <-ctx.Done(); using ctx as parent would skip the grace period
@@ -824,7 +912,6 @@ func (s *Server) Start(ctx context.Context) (startErr error) {
 
 	// Scan API server on a dedicated port: same bind-synchronously +
 	// serve-in-goroutine pattern as the kill switch API.
-	var scanAPIErr chan error
 	if cfg.ScanAPI.Listen != "" {
 		scanAPIMux := http.NewServeMux()
 		scanHandler := scanapi.NewHandler(cfg, s.proxy.ScannerPtr().Load(), s.currentToolPolicyCfg(), s.metrics, cliutil.Version)
@@ -834,7 +921,18 @@ func (s *Server) Start(ctx context.Context) (startErr error) {
 			func() *scanner.Scanner { return s.proxy.ScannerPtr().Load() },
 			s.currentToolPolicyCfg,
 		)
-		scanAPIMux.Handle("/api/v1/scan", scanHandler)
+		scanAPIMux.HandleFunc("/api/v1/scan", func(w http.ResponseWriter, r *http.Request) {
+			select {
+			case <-capacity.Stopped():
+				w.Header().Set("Connection", "close")
+				http.Error(w, ael.ErrCapacity.Error(), http.StatusServiceUnavailable)
+				return
+			default:
+			}
+			requestCtx, stop := httpstream.WithCapacityStop(r.Context(), w, capacity, listenerShutdownTimeout)
+			defer stop()
+			scanHandler.ServeHTTP(w, r.WithContext(requestCtx))
+		})
 
 		scanAPILn, lnErr := (&net.ListenConfig{}).Listen(ctx, "tcp", cfg.ScanAPI.Listen)
 		if lnErr != nil {
@@ -844,6 +942,7 @@ func (s *Server) Start(ctx context.Context) (startErr error) {
 			}
 			return err
 		}
+		scanAPILn = s.proxy.RegisterEgressProxyListener(scanAPILn)
 		if cfg.ScanAPI.ConnectionLimit > 0 {
 			scanAPILn = netutil.LimitListener(scanAPILn, cfg.ScanAPI.ConnectionLimit)
 		}
@@ -857,33 +956,28 @@ func (s *Server) Start(ctx context.Context) (startErr error) {
 			writeTimeout = d
 		}
 
-		scanAPISrv := newHTTPServer(scanAPIMux)
+		scanAPIGate := &httpstream.Gate{}
+		scanAPISrv := newHTTPServer(scanAPIGate.Wrap(scanAPIMux))
 		scanAPISrv.ReadTimeout = readTimeout
 		scanAPISrv.ReadHeaderTimeout = readTimeout
 		scanAPISrv.WriteTimeout = writeTimeout
-		lifecycleWG.Add(1)
-		go func() { //nolint:gosec // G118: graceful shutdown after <-ctx.Done(); using ctx as parent would skip the grace period
-			defer lifecycleWG.Done()
-			<-ctx.Done()
-			shutdownCtx, shutCancel := context.WithTimeout(context.Background(), serverShutdownTimeout)
-			defer shutCancel()
-			_ = scanAPISrv.Shutdown(shutdownCtx)
-		}()
-
 		scanAPIErr = make(chan error, 1)
 		lifecycleWG.Add(1)
 		go func() {
 			defer lifecycleWG.Done()
-			srvErr := scanAPISrv.Serve(scanAPILn)
-			if errors.Is(srvErr, http.ErrServerClosed) {
+			srvErr := httpstream.ServeUntilShutdown(ctx, func() error { return scanAPISrv.Serve(scanAPILn) }, func() error { //nolint:gosec // G118: fresh context preserves shutdown grace after cancellation
+				shutdownCtx, shutCancel := httpstream.DrainContext(listenerShutdownTimeout, capacity.Stopped())
+				defer shutCancel()
+				return httpstream.DrainServer(shutdownCtx, httpstream.GatedServer{Server: scanAPISrv, Gate: scanAPIGate})
+			})
+			if errors.Is(srvErr, http.ErrServerClosed) && !errors.Is(srvErr, proxy.ErrShutdownIncomplete) {
 				srvErr = nil
 			}
 			scanAPIErr <- srvErr
 		}()
-		_, _ = fmt.Fprintf(s.opts.Stderr, "pipelock: scan API listening on %s\n", cfg.ScanAPI.Listen)
+		_, _ = fmt.Fprintf(s.opts.Stderr, "pipelock: scan API listening on %s\n", scanAPILn.Addr().String())
 	}
 
-	var mcpErr chan error
 	if s.hasMCPListen {
 		// MCP scanning sections auto-enable inside ResolveRuntime above
 		// when the operator did not configure them; the effective cfg
@@ -980,15 +1074,6 @@ func (s *Server) Start(ctx context.Context) (startErr error) {
 			return &c.MediaPolicy
 		}
 
-		var mcpApprover *hitl.Approver
-		if needsHITLApprover(cfg) {
-			mcpApprover = newRuntimeApprover(cfg)
-			// Closed inside the MCP listener goroutine below, after
-			// RunHTTPListenerProxy returns, so the approver outlives every
-			// request the listener hands it. A function-scoped defer would
-			// close it while the listener goroutine is still serving.
-		}
-
 		// Bind MCP listener synchronously so port conflicts are caught
 		// before the fetch proxy starts. Without this, a bind failure
 		// would be silently swallowed until shutdown.
@@ -1001,11 +1086,9 @@ func (s *Server) Start(ctx context.Context) (startErr error) {
 			return err
 		}
 
-		// Share the proxy's session manager with the MCP listener so
-		// both use the same store and the sessions gauge is not
-		// double-counted. p.SessionStore() reads from the atomic
-		// pointer, so it returns the live store even after hot-reloads.
-		mcpStore := s.proxy.SessionStore() // nil when session profiling is disabled
+		mcpLn = s.proxy.RegisterEgressProxyListener(mcpLn)
+		// The listener follows the proxy's live session store and shares its capacity.
+		mcpStore := s.proxy.SessionStore()
 		mcpDoWWiring := s.currentMCPDoWRuntime().Wiring()
 
 		// Pass a function that reads the adaptive config from the live
@@ -1070,14 +1153,14 @@ func (s *Server) Start(ctx context.Context) (startErr error) {
 		lifecycleWG.Add(1)
 		go func() {
 			defer lifecycleWG.Done()
-			if mcpApprover != nil {
-				defer mcpApprover.Close()
-			}
 			var mcpCaptureObs capture.CaptureObserver
 			if s.captureWriter != nil {
 				mcpCaptureObs = s.captureWriter
 			}
 			listenerOpts := mcp.MCPProxyOpts{
+				TaskOperatorAPIFn: func() bool {
+					return s.adminSessionAPIReady(s.proxy.CurrentConfig())
+				},
 				ListenerBearerToken:          s.mcpListenerBearerToken,
 				ListenerAllowedOrigins:       s.opts.MCPAllowedOrigins,
 				ListenerAllowUnauthenticated: s.opts.MCPAllowUnauthenticated,
@@ -1088,9 +1171,12 @@ func (s *Server) Start(ctx context.Context) (startErr error) {
 					}
 					return c.MCPSessionBinding.ListenerRequireStateToken
 				},
-				ScannerFn:                mcpScannerFn,
+				ScannerFn: mcpScannerFn,
+				AuditModeFn: func() bool {
+					current := s.proxy.CurrentConfig()
+					return current != nil && !current.EnforceEnabled()
+				},
 				ReloadMu:                 s.proxy.ReloadLock(),
-				Approver:                 mcpApprover,
 				InputCfgFn:               mcpInputCfgFn,
 				RequestBodyFn:            mcpRequestBodyFn,
 				ToolCfgFn:                mcpToolCfgFn,
@@ -1138,18 +1224,21 @@ func (s *Server) Start(ctx context.Context) (startErr error) {
 				ContractLoaderPtr:        s.proxy.ContractLoaderPtr(),
 				ContractAgent:            edition.ProfileDefault,
 				DialContext:              verifiedDialContext(mcp.NewMetadataSafeDialContext(mcpScannerFn), mcpResolution, s.opts.Stderr),
-			}
+			}.WithV3ReceiptWriter(s.receiptWriter)
 			applyMCPDoWOpts(&listenerOpts, mcpDoWWiring, true)
 			if s.opts.MCPAuthTokenFile != "" {
 				listenerOpts.ListenerBearerTokenFn = func() (string, error) {
 					return readMCPListenerTokenFile(s.opts.MCPAuthTokenFile)
 				}
 			}
-			mcpErr <- mcp.RunHTTPListenerProxy(ctx, mcpLn, s.opts.MCPUpstream, s.opts.Stderr, listenerOpts)
+			listenerOpts.ListenerShutdownTimeout = listenerShutdownTimeout
+			warnMCPRequestAuditMode(s.opts.Stderr, s.proxy.CurrentConfig())
+			mcpErr <- runAndReleaseListener(mcpLn, func() error {
+				return mcp.RunHTTPListenerProxy(ctx, mcpLn, s.opts.MCPUpstream, s.opts.Stderr, listenerOpts)
+			})
 		}()
 	}
 
-	var reverseProxyErr chan error
 	if cfg.ReverseProxy.Enabled {
 		rpUpstream, rpErr := url.Parse(cfg.ReverseProxy.Upstream)
 		if rpErr != nil {
@@ -1169,6 +1258,12 @@ func (s *Server) Start(ctx context.Context) (startErr error) {
 		rpHandler.SetEnvelopeVerifier(s.proxy.EnvelopeVerifierPtr())
 		rpHandler.SetReceiptEmitter(s.proxy.ReceiptEmitterPtr())
 		rpHandler.SetV2ReceiptEmitter(s.proxy.V2EmitterPtr())
+		if s.receiptWriter == nil {
+			rpHandler.SetEgressEvidenceRun(s.egressEvidence.RunPtr())
+			if s.egressEvidence != nil {
+				rpHandler.SetEgressEvidenceRotate(s.egressEvidence.RotateOnCapacity)
+			}
+		}
 		rpHandler.SetContractLoader(s.proxy.ContractLoaderPtr())
 		s.proxy.BindReverseProxyIdentity(rpHandler)
 		rpHandler.SetReloadLock(s.proxy.ReloadLock())
@@ -1193,39 +1288,46 @@ func (s *Server) Start(ctx context.Context) (startErr error) {
 			}
 			return err
 		}
+		reverseListenerActive = true
+		if s.egressEvidence != nil {
+			s.egressEvidence.ActivateCurrent()
+			s.egressEvidence.Start(ctx, &lifecycleWG)
+		}
 
-		rpSrv := newReverseProxyServer(rpHandler)
+		rpLn = s.proxy.RegisterEgressProxyListener(rpLn)
+		rpGate := &httpstream.Gate{}
+		rpSrv := newReverseProxyServer(rpGate.Wrap(rpHandler))
 		rpLn = newLimitListener(rpLn, reverseProxyMaxConns)
-		lifecycleWG.Add(1)
-		go func() { //nolint:gosec // G118: graceful shutdown after <-ctx.Done(); using ctx as parent would skip the grace period
-			defer lifecycleWG.Done()
-			<-ctx.Done()
-			shutdownCtx, shutCancel := context.WithTimeout(context.Background(), serverShutdownTimeout)
-			defer shutCancel()
-			_ = rpSrv.Shutdown(shutdownCtx)
-		}()
 
 		reverseProxyErr = make(chan error, 1)
 		lifecycleWG.Add(1)
 		go func() {
 			defer lifecycleWG.Done()
-			srvErr := rpSrv.Serve(rpLn)
-			if errors.Is(srvErr, http.ErrServerClosed) {
+			srvErr := httpstream.ServeUntilShutdown(ctx, func() error { return rpSrv.Serve(rpLn) }, func() error { //nolint:gosec // G118: fresh context preserves the shutdown grace period after cancellation
+				shutdownCtx, shutCancel := httpstream.DrainContext(listenerShutdownTimeout, capacity.Stopped())
+				defer shutCancel()
+				return httpstream.DrainServer(shutdownCtx, httpstream.GatedServer{Server: rpSrv, Gate: rpGate})
+			})
+			if errors.Is(srvErr, http.ErrServerClosed) && !errors.Is(srvErr, proxy.ErrShutdownIncomplete) {
 				srvErr = nil
 			}
 			reverseProxyErr <- srvErr
 		}()
 		_, _ = fmt.Fprintf(s.opts.Stderr, "pipelock: reverse proxy listening on %s -> %s\n",
-			cfg.ReverseProxy.Listen, RedactEndpoint(cfg.ReverseProxy.Upstream))
+			rpLn.Addr().String(), RedactEndpoint(cfg.ReverseProxy.Upstream))
 	}
 
-	// Per-agent listener servers. Each listener injects the agent profile
-	// via context so identity is port-based, not header-based
-	// (spoof-proof). Ports() returns addr->profile mapping from the
-	// edition (empty in OSS mode).
+	// Per-agent listeners select the operator's profile. Multiple callers
+	// can reach the same socket. Ports() is empty in Community builds.
 	agentPorts := s.proxy.Ports()
 	agentListenerCount := len(agentPorts)
 	var agentListenerErrs chan error
+	type boundAgentListener struct {
+		name string
+		ln   net.Listener
+		srv  *http.Server
+	}
+	var boundAgentListeners []boundAgentListener
 	if agentListenerCount > 0 {
 		handler := s.proxy.Handler()
 		agentListenerErrs = make(chan error, agentListenerCount)
@@ -1238,31 +1340,57 @@ func (s *Server) Start(ctx context.Context) (startErr error) {
 			agentWriteTimeout = 0
 		}
 
+		boundAgentListeners = make([]boundAgentListener, 0, agentListenerCount)
 		for addr, name := range agentPorts {
 			ln, lnErr := (&net.ListenConfig{}).Listen(ctx, "tcp", addr)
 			if lnErr != nil {
+				for _, prev := range boundAgentListeners {
+					_ = prev.ln.Close()
+				}
 				err := wrapBindErrorNoDoctorHint(fmt.Sprintf("agents[%s].listen", name), addr, lnErr)
 				if s.sentry != nil {
 					s.sentry.CaptureError(err)
 				}
 				return err
 			}
+			observed := s.listeners.track(ln, name, addr)
+			ln = s.proxy.RegisterEgressProxyListener(observed)
 			srv := newHTTPServer(AgentHandler(name, handler))
+			srv.BaseContext = func(net.Listener) context.Context { return observed.activity.WithContext(context.Background()) }
 			srv.WriteTimeout = agentWriteTimeout
 			// Register with proxy so its shutdown goroutine gracefully
 			// stops agent servers alongside the main server.
 			s.proxy.RegisterAgentServer(srv)
-			lifecycleWG.Add(1)
-			go func(srv *http.Server, listener net.Listener) {
-				defer lifecycleWG.Done()
-				srvErr := srv.Serve(listener)
-				if errors.Is(srvErr, http.ErrServerClosed) {
-					srvErr = nil
-				}
-				agentListenerErrs <- srvErr
-			}(srv, ln)
-			_, _ = fmt.Fprintf(s.opts.Stderr, "pipelock: agent %q listening on %s\n", name, addr)
+			boundAgentListeners = append(boundAgentListeners, boundAgentListener{name: name, ln: ln, srv: srv})
 		}
+	}
+	s.reloadMu.Lock()
+	s.warnUnavailableRoutesLocked(s.runtimeStatus())
+	s.reloadMu.Unlock()
+	// Activate WebSocket egress evidence before any WebSocket-capable listener
+	// (agent or main) begins serving, so early handshakes cannot precede the
+	// run's opening timestamp.
+	if s.wsEgressEvidence != nil {
+		s.wsEgressEvidence.ActivateCurrent()
+		s.wsEgressEvidence.Start(ctx, &lifecycleWG)
+	}
+	// Fetch, forward, CONNECT, and intercept share the same listeners, so the
+	// HTTP run opens at the same point.
+	if s.httpEgressEvidence != nil {
+		s.httpEgressEvidence.ActivateCurrent()
+		s.httpEgressEvidence.Start(ctx, &lifecycleWG)
+	}
+	for _, agentLn := range boundAgentListeners {
+		lifecycleWG.Add(1)
+		go func(srv *http.Server, listener net.Listener) {
+			defer lifecycleWG.Done()
+			srvErr := srv.Serve(listener)
+			if errors.Is(srvErr, http.ErrServerClosed) {
+				srvErr = nil
+			}
+			agentListenerErrs <- srvErr
+		}(agentLn.srv, agentLn.ln)
+		_, _ = fmt.Fprintf(s.opts.Stderr, "pipelock: agent %q bound to %s\n", agentLn.name, agentLn.ln.Addr())
 	}
 
 	// License expiry applies to all paid resolutions, including CIDR profiles
@@ -1309,18 +1437,22 @@ func (s *Server) Start(ctx context.Context) (startErr error) {
 	// All configured listeners are bound and auxiliary serving goroutines are
 	// running; the main proxy begins serving immediately below. Type=notify-reload
 	// uses this point for startup readiness.
+	mainListenerActive = true
 	sdNotifyOrLog(s.opts.Stderr, "READY=1")
 	readyNotified = true
 	s.markStartupNotified()
 	s.reloadMu.Lock()
 	s.notifyReloadStatusLocked()
 	s.reloadMu.Unlock()
-	if err := s.proxy.StartWithListener(ctx, fetchLn); err != nil {
+	if err := s.proxy.StartWithListener(shared.activity.WithContext(ctx), fetchLn); err != nil {
+		// Shutdown may exhaust its grace period with handlers still active.
+		// Leave that run unsealed, even if a later shutdown retry drains it.
+		proxyDrainIncomplete = errors.Is(err, proxy.ErrShutdownIncomplete)
 		if groupErr := s.requiredReceiptGroupError(); groupErr != nil {
 			return groupErr
 		}
-		if s.receiptRotationRequested.Load() {
-			return errReceiptGroupKeyRotation
+		if restartErr := s.receiptRestartError(capacity); restartErr != nil {
+			return restartErr
 		}
 		if heartbeatErr := getRequiredHeartbeatErr(); heartbeatErr != nil {
 			return heartbeatErr
@@ -1337,18 +1469,6 @@ func (s *Server) Start(ctx context.Context) (startErr error) {
 		}
 	}
 
-	if mcpErr != nil {
-		if mErr := <-mcpErr; mErr != nil {
-			_, _ = fmt.Fprintf(s.opts.Stderr, "pipelock: MCP listener error: %v\n", mErr)
-		}
-	}
-
-	if scanAPIErr != nil {
-		if sErr := <-scanAPIErr; sErr != nil {
-			_, _ = fmt.Fprintf(s.opts.Stderr, "pipelock: scan API listener error: %v\n", sErr)
-		}
-	}
-
 	if metricsErr != nil {
 		if mErr := <-metricsErr; mErr != nil {
 			_, _ = fmt.Fprintf(s.opts.Stderr, "pipelock: metrics listener error: %v\n", mErr)
@@ -1358,12 +1478,6 @@ func (s *Server) Start(ctx context.Context) (startErr error) {
 	if ksAPIErr != nil {
 		if aErr := <-ksAPIErr; aErr != nil {
 			_, _ = fmt.Fprintf(s.opts.Stderr, "pipelock: kill switch API listener error: %v\n", aErr)
-		}
-	}
-
-	if reverseProxyErr != nil {
-		if rpErr := <-reverseProxyErr; rpErr != nil {
-			_, _ = fmt.Fprintf(s.opts.Stderr, "pipelock: reverse proxy listener error: %v\n", rpErr)
 		}
 	}
 
@@ -1377,8 +1491,8 @@ func (s *Server) Start(ctx context.Context) (startErr error) {
 	if heartbeatErr := getRequiredHeartbeatErr(); heartbeatErr != nil {
 		return heartbeatErr
 	}
-	if s.receiptRotationRequested.Load() {
-		return errReceiptGroupKeyRotation
+	if restartErr := s.receiptRestartError(capacity); restartErr != nil {
+		return restartErr
 	}
 
 	s.logger.LogShutdown("signal received")
@@ -1528,7 +1642,7 @@ func (s *Server) consumeReloads(ctx context.Context, events <-chan config.Reload
 // recorder and emitter exist so that adding an anchor point on hot reload
 // takes effect without rebuilding recorder state.
 func (s *Server) evidenceMonitors(cfg *config.Config) (*evidenceHealthMonitor, *autoAnchorMonitor) {
-	if s.recorder == nil || s.metrics == nil {
+	if s.recorder == nil || s.metrics == nil || s.receiptWriter != nil {
 		return nil, nil
 	}
 	var health *evidenceHealthMonitor
@@ -1554,4 +1668,29 @@ func (s *Server) startEvidenceMonitors(ctx context.Context, wg *sync.WaitGroup, 
 	if anchor != nil {
 		anchor.start(ctx, wg)
 	}
+}
+
+// shutdownAgentServers unbinds agent listeners outside the shutdown path:
+// license expiry, CRL fail-closed and license-revoking reloads. A drain that
+// does not finish is remembered so Start leaves the run unsealed, the same as
+// an agent drain failure during shutdown itself.
+func (s *Server) shutdownAgentServers(reason string) {
+	s.listeners.beginDrain(reason)
+	if err := s.proxy.ShutdownAgentServers(); err != nil {
+		s.agentDrainIncomplete.Store(true)
+		if s.opts.Stderr != nil {
+			_, _ = fmt.Fprintf(s.opts.Stderr, "pipelock: agent listener drain incomplete; receipts for this run will not be sealed as complete: %v\n", err)
+		}
+	}
+}
+
+// runAndReleaseListener runs a listener server and then closes the listener.
+// A server can return before Serve, for example when an upstream preflight is
+// refused, which would otherwise leave the port bound and any egress
+// self-loop registration in place. A second close after a served shutdown is
+// harmless.
+func runAndReleaseListener(ln net.Listener, run func() error) error {
+	err := run()
+	_ = ln.Close()
+	return err
 }

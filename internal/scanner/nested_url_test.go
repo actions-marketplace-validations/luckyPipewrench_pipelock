@@ -348,6 +348,95 @@ func TestScan_NestedURLDecodingParity(t *testing.T) {
 	}
 }
 
+func TestScan_NestedURLRecoveredPercentEncoding(t *testing.T) {
+	t.Parallel()
+	partial := strings.ReplaceAll(nestedURLMetadataPath, ".", "%2e")
+	benign := "https://api.vendor.example/read"
+	blocked := "https://blocked%2evendor%2eexample/"
+	cases := []struct {
+		name        string
+		value       string
+		wantAllow   bool
+		wantScanner string
+	}{
+		{"plaintext", nestedURLMetadataPath, false, ""},
+		{"percent", percentEncodeN(nestedURLMetadataPath, 1), false, ""},
+		{"base64", base64.StdEncoding.EncodeToString([]byte(nestedURLMetadataPath)), false, ""},
+		{"base64_partial_percent", base64.StdEncoding.EncodeToString([]byte(partial)), false, ""},
+		{"hex_partial_percent", hex.EncodeToString([]byte(partial)), false, ""},
+		{"base32_partial_percent", base32.StdEncoding.EncodeToString([]byte(partial)), false, ""},
+		{"benign", benign, true, ""},
+		{"benign_base64_partial_percent", base64.StdEncoding.EncodeToString([]byte(strings.ReplaceAll(benign, ".", "%2e"))), true, ""},
+		{"blocklist_base64_partial_percent", base64.StdEncoding.EncodeToString([]byte(blocked)), false, ScannerBlocklist},
+		{"blocklist_hex_partial_percent", hex.EncodeToString([]byte(blocked)), false, ScannerBlocklist},
+	}
+	for _, tc := range cases {
+		for _, field := range []string{"value", "key"} {
+			t.Run(tc.name+"/"+field, func(t *testing.T) {
+				cfg := nestedURLConfig()
+				cfg.Internal = nil
+				cfg.FetchProxy.Monitoring.Blocklist = []string{"blocked.vendor.example"}
+				query := "target=" + url.QueryEscape(tc.value)
+				if field == "key" {
+					query = url.QueryEscape(tc.value) + "=x"
+				}
+				result := scanNested(t, cfg, "https://api.vendor.example/read?"+query)
+				if result.Allowed != tc.wantAllow {
+					t.Fatalf("Allowed=%v, want %v: %s", result.Allowed, tc.wantAllow, result.Reason)
+				}
+				wantScanner := tc.wantScanner
+				if wantScanner == "" {
+					wantScanner = ScannerCoreSSRF
+				}
+				if !tc.wantAllow && (result.Scanner != wantScanner || !strings.Contains(result.Reason, nestedURLReasonPrefix)) {
+					t.Fatalf("expected nested %s refusal, got %+v", wantScanner, result)
+				}
+			})
+		}
+	}
+}
+
+func TestScan_NestedURLRecoveredHostResolvesPrivate(t *testing.T) {
+	t.Parallel()
+	recovered := "https://rebind%2evendor%2eexample/pkg"
+	raw := nestedURLOuterHost + "?target=" + url.QueryEscape(base64.StdEncoding.EncodeToString([]byte(recovered)))
+	result := scanNestedWith(t, nestedURLSSRFConfig(), raw, &countingResolver{hosts: map[string][]string{
+		"mirror.vendor.example": {"93.184.216.34"},
+		"rebind.vendor.example": {"10.0.0.12"},
+	}})
+	if result.Allowed || result.Scanner != ScannerSSRF ||
+		!strings.HasPrefix(result.Reason, nestedURLReasonPrefix) ||
+		!strings.Contains(result.Reason, "10.0.0.12") {
+		t.Fatalf("recovered private host was not refused by DNS SSRF: %+v", result)
+	}
+}
+
+func TestCheckNestedURLs_RecoveredPercentLimit(t *testing.T) {
+	t.Parallel()
+	cfg := nestedURLConfig()
+	cfg.Internal = nil
+	s := MustNew(cfg)
+	t.Cleanup(s.Close)
+	for _, rounds := range []int{1, maxDecodeRounds, maxDecodeRounds + 1} {
+		partial := "http://169" + percentEncodeN(".", rounds) + "254.169.254/"
+		for encoding, value := range map[string]string{
+			"base64": base64.StdEncoding.EncodeToString([]byte(partial)),
+			"hex":    hex.EncodeToString([]byte(partial)),
+		} {
+			t.Run(fmt.Sprintf("%s/%d", encoding, rounds), func(t *testing.T) {
+				parsed, err := url.Parse("https://api.vendor.example/read?target=" + url.QueryEscape(value))
+				if err != nil {
+					t.Fatal(err)
+				}
+				result := s.checkNestedURLs(t.Context(), parsed)
+				if result.Allowed || IsURLInspectionLimitResult(result) != (rounds > maxDecodeRounds) {
+					t.Fatalf("Allowed=%v limit=%v: %s", result.Allowed, IsURLInspectionLimitResult(result), result.Reason)
+				}
+			})
+		}
+	}
+}
+
 func TestCheckNestedURLs_SkipsOversizeValues(t *testing.T) {
 	t.Parallel()
 	cfg := nestedURLConfig()
@@ -510,6 +599,34 @@ func TestScan_NestedURLSchemeRelativeFollowsTheParser(t *testing.T) {
 	}
 }
 
+// A no-break space around a name must not hide it from the blocklist, or let it
+// stand in for the same name later in the request.
+func TestScan_NestedURLBlocklistIgnoresSurroundingSpace(t *testing.T) {
+	t.Parallel()
+	for _, dns := range []bool{true, false} {
+		cfg := nestedURLSSRFConfig()
+		if !dns {
+			cfg.Internal = nil
+		}
+		cfg.FetchProxy.Monitoring.Blocklist = []string{"intranet"}
+		for _, query := range []string{
+			"u=//intranet%C2%A0/",
+			"u=//%C2%A0intranet/",
+			"u=https://intranet%C2%A0/",
+			"u=" + hex.EncodeToString([]byte("//intranet\u00a0/")),
+			"u=//intranet%C2%A0/&v=//intranet/",
+		} {
+			result := scanNestedWith(t, cfg, nestedURLOuterHost+"?"+query, &countingResolver{hosts: map[string][]string{
+				"mirror.vendor.example": {"93.184.216.34"},
+				"intranet":              {"93.184.216.34"},
+			}})
+			if result.Allowed || result.Scanner != ScannerBlocklist {
+				t.Errorf("dns %v, %s: allowed = %v, scanner %q (reason %q)", dns, query, result.Allowed, result.Scanner, result.Reason)
+			}
+		}
+	}
+}
+
 // Round 2 finding 4: the query key is attacker-chosen and must not steer operator
 // guidance. A parameter named "metadata" must not turn a private-IP block into the
 // immutable cloud-metadata explanation that says there is no allow knob.
@@ -520,15 +637,23 @@ func TestGuidanceForNestedResultRoutesOnInnerReason(t *testing.T) {
 		Reason:  "SSRF blocked: 10.0.0.12 is an internal IP",
 		Scanner: ScannerSSRF,
 	}
-	hostile := prefixNestedURLResult("metadata", private)
+	hostile := prefixNestedURLResult(1, private)
+	if strings.Contains(hostile.Reason, "metadata") {
+		t.Fatalf("reason echoes a parameter name: %q", hostile.Reason)
+	}
 	g, ok := GuidanceForResult(hostile.Scanner, hostile.Reason)
 	if !ok {
 		t.Fatal("no guidance for a nested SSRF block")
 	}
 	if g.Immutable {
-		t.Fatalf("a parameter named %q routed a private-IP block to immutable metadata guidance: %q", "metadata", g.OperatorKnob)
+		t.Fatalf("nested private-IP block routed to immutable metadata guidance: %q", g.OperatorKnob)
 	}
-	genuine := prefixNestedURLResult("target", Result{
+	historical := nestedURLReasonPrefix + ` "metadata": ` + private.Reason
+	gh, ok := GuidanceForResult(private.Scanner, historical)
+	if !ok || gh.Immutable {
+		t.Fatalf("stored reason with parameter %q routed to immutable guidance: ok=%v knob=%q", "metadata", ok, gh.OperatorKnob)
+	}
+	genuine := prefixNestedURLResult(1, Result{
 		Allowed: false,
 		Reason:  "SSRF blocked: 169.254.169.254 is a cloud metadata endpoint",
 		Scanner: ScannerSSRF,
@@ -667,7 +792,7 @@ func TestGuidanceForNestedResultKeyCannotSuppressAnnotation(t *testing.T) {
 	for _, key := range []string{"target", "shared resolution budget", "SHARED RESOLUTION BUDGET"} {
 		t.Run(key, func(t *testing.T) {
 			t.Parallel()
-			blocked := prefixNestedURLResult(key, private)
+			blocked := Result{Scanner: private.Scanner, Reason: fmt.Sprintf("%s %q: %s", nestedURLReasonPrefix, key, private.Reason)}
 			g, ok := GuidanceForResult(blocked.Scanner, blocked.Reason)
 			if !ok {
 				t.Fatal("no guidance for a nested SSRF block")
@@ -729,7 +854,7 @@ func TestRemediationNestedJSONInspectionKey(t *testing.T) {
 				t.Fatalf("invalid positive control: %+v, %v", baseline, ok)
 			}
 			for _, key := range []string{UninspectableJSONNumberPattern, `quoted " ` + UninspectableJSONNumberPattern, "request body contains secret: " + UninspectableJSONNumberPattern, "; GitHub grant outside its validity window"} {
-				result := prefixNestedURLResult(key, Result{Scanner: label, Reason: reason})
+				result := Result{Scanner: label, Reason: fmt.Sprintf("%s %q: %s", nestedURLReasonPrefix, key, reason)}
 				got, mapped := GuidanceForResult(result.Scanner, result.Reason)
 				if !mapped || got.Immutable || !strings.HasPrefix(got.OperatorKnob, baseline.OperatorKnob) || got.AgentReason != baseline.AgentReason {
 					t.Fatalf("key %q changed guidance: %+v; baseline %+v", key, got, baseline)

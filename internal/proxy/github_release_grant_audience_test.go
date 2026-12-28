@@ -195,7 +195,7 @@ func TestFetchEndpoint_GitHubReleaseGrantRedirect(t *testing.T) {
 			defer origin.Close()
 
 			cfg := config.Defaults()
-			cfg.FetchProxy.TimeoutSeconds = 5
+			cfg.FetchProxy.TimeoutSeconds = 30 // race builds on loaded CI runners exceed 5 s
 			cfg.Internal = nil
 			cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8", "::1/128"}
 			cfg.APIAllowlist = nil
@@ -245,7 +245,7 @@ func TestGitHubReleaseGrantJWT_RefusedBeforeDial(t *testing.T) {
 
 	t.Run("fetch", func(t *testing.T) {
 		cfg := config.Defaults()
-		cfg.FetchProxy.TimeoutSeconds = 5
+		cfg.FetchProxy.TimeoutSeconds = 30 // race builds on loaded CI runners exceed 5 s
 		cfg.Internal = nil
 		sc := releaseGrantScanner(t, cfg, time.Unix(1100, 0))
 		p, err := New(cfg, audit.NewNop(), sc, metrics.New())
@@ -579,7 +579,7 @@ func TestFetchEndpoint_GitHubReleaseGrantRedirect_WithSAS(t *testing.T) {
 			defer origin.Close()
 
 			cfg := config.Defaults()
-			cfg.FetchProxy.TimeoutSeconds = 5
+			cfg.FetchProxy.TimeoutSeconds = 30 // race builds on loaded CI runners exceed 5 s
 			cfg.Internal = nil
 			cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8", "::1/128"}
 			cfg.APIAllowlist = nil
@@ -626,6 +626,12 @@ func TestFetchEndpoint_GitHubReleaseGrantRedirect_WithSAS(t *testing.T) {
 
 func releaseGrantScanner(t *testing.T, cfg *config.Config, now time.Time) *scanner.Scanner {
 	t.Helper()
+	// Grant tests must not depend on the runner's environment: env leak
+	// detection matches 16-character windows of environment values, and a
+	// CI value such as the pull request branch name can share one with a
+	// fixture URL path, which fails the query-less check for a reason the
+	// test is not about.
+	cfg.DLP.ScanEnv = false
 	sc, err := scanner.NewWithOptions(cfg, scanner.Options{Now: func() time.Time { return now }})
 	if err != nil {
 		t.Fatal(err)

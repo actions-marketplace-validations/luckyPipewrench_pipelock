@@ -19,7 +19,9 @@ import (
 )
 
 func newContainmentMetricsTestServer(t *testing.T, metricsListen, webhookURL string) (*Server, *syncBuffer) {
-	return newContainmentMetricsTestServerWithFetch(t, metricsListen, webhookURL, "")
+	s, output := newContainmentMetricsTestServerWithFetch(t, metricsListen, webhookURL, "")
+	t.Cleanup(s.cleanup)
+	return s, output
 }
 
 func newContainmentMetricsTestServerWithFetch(t *testing.T, metricsListen, webhookURL, fetchListen string) (*Server, *syncBuffer) {
@@ -50,8 +52,104 @@ func newContainmentMetricsTestServerWithFetch(t *testing.T, metricsListen, webho
 	if err != nil {
 		t.Fatalf("NewServer: %v", err)
 	}
-	t.Cleanup(func() { s.cleanup() })
 	return s, buf
+}
+
+// startContainmentMetricsTestServer joins Start before earlier test cleanups
+// restore the environment or remove its config. Start owns server resource cleanup.
+func startContainmentMetricsTestServer(t *testing.T, s *Server) <-chan error {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	returned := make(chan struct{})
+	t.Cleanup(func() {
+		// Cancel the parent too: Shutdown is a no-op if Start hasn't run yet.
+		cancel()
+		select {
+		case <-returned:
+		case <-time.After(testwait.Deadline(10 * time.Second)):
+			t.Error("contained proxy Start did not return before cleanup")
+		}
+	})
+	go func() {
+		defer close(returned)
+		done <- s.Start(ctx)
+	}()
+	return done
+}
+
+func TestServer_ContainmentMetricsCleanupWaitsForStart(t *testing.T) {
+	for _, waitForStartup := range []bool{false, true} {
+		t.Run(fmt.Sprintf("wait_for_startup_%t", waitForStartup), func(t *testing.T) {
+			t.Setenv(config.ContainmentManagedEnvKey, config.ContainmentManagedEnvValue)
+			// Nothing dials the fetch listener, so Start picks the port.
+			s, _ := newContainmentMetricsTestServerWithFetch(t, "", "", serverTestEphemeralListen)
+			var done <-chan error
+			// Registered first, this must run after the cancel-and-join cleanup.
+			t.Cleanup(func() {
+				select {
+				case err := <-done:
+					t.Logf("goroutine result: %v", err)
+				default:
+					t.Error("test cleanup ran before Start returned")
+				}
+			})
+			done = startContainmentMetricsTestServer(t, s)
+			if waitForStartup {
+				select {
+				case <-s.startupNotified():
+				case err := <-done:
+					t.Fatalf("Start returned before startup: %v", err)
+				case <-time.After(testwait.Deadline(3 * time.Second)):
+					t.Fatal("timed out waiting for contained proxy startup")
+				}
+			}
+			// Return without Shutdown, as an assertion failure would.
+		})
+	}
+}
+
+// containmentProxyReady waits for s to bind its listeners before polling the
+// proxy health URL, and returns Start's error when the server exits first.
+func containmentProxyReady(s *Server, client *http.Client, addr string, done <-chan error, timeout time.Duration) error {
+	ctx, cancel := context.WithTimeout(context.Background(), testwait.Deadline(timeout))
+	defer cancel()
+	select {
+	case <-s.startupNotified():
+	case err := <-done:
+		return fmt.Errorf("Start returned before serving the proxy: %w", err)
+	case <-ctx.Done():
+		return fmt.Errorf("timed out waiting for contained proxy on %s: %w", addr, ctx.Err())
+	}
+	ticker := time.NewTicker(5 * time.Millisecond)
+	defer ticker.Stop()
+	healthURL := "http://" + addr + "/health"
+	for {
+		select {
+		case err := <-done:
+			return fmt.Errorf("Start returned before serving the proxy: %w", err)
+		default:
+		}
+		req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, healthURL, nil)
+		if reqErr != nil {
+			return fmt.Errorf("health request: %w", reqErr)
+		}
+		resp, doErr := client.Do(req)
+		if doErr == nil {
+			code := resp.StatusCode
+			_ = resp.Body.Close()
+			if code == http.StatusOK {
+				return nil
+			}
+		}
+		select {
+		case err := <-done:
+			return fmt.Errorf("Start returned before serving the proxy: %w", err)
+		case <-ctx.Done():
+			return fmt.Errorf("timed out waiting for contained proxy on %s: %w", addr, ctx.Err())
+		case <-ticker.C:
+		}
+	}
 }
 
 func TestServer_StartContainmentUnsafeMetricsSkipsBlockedListener(t *testing.T) {
@@ -63,44 +161,32 @@ func TestServer_StartContainmentUnsafeMetricsSkipsBlockedListener(t *testing.T) 
 	defer func() { _ = metricsBlocker.Close() }()
 	metricsPort := metricsBlocker.Addr().(*net.TCPAddr).Port
 	metricsListen := net.JoinHostPort("0.0.0.0", strconv.Itoa(metricsPort))
-	fetchListen := testport.ListenAddrs(t, 1)[0]
-	s, _ := newContainmentMetricsTestServerWithFetch(t, metricsListen, "", fetchListen)
+	testport.WithAddrs(t, 1, func(addrs []string) error {
+		fetchListen := addrs[0]
+		s, _ := newContainmentMetricsTestServerWithFetch(t, metricsListen, "", fetchListen)
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	done := make(chan error, 1)
-	go func() { done <- s.Start(ctx) }()
+		done := startContainmentMetricsTestServer(t, s)
 
-	client := &http.Client{Transport: &http.Transport{Proxy: nil}, Timeout: 200 * time.Millisecond}
-	request, err := http.NewRequestWithContext(context.Background(), http.MethodGet, "http://"+fetchListen+"/health", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	testwait.For(t, 2*time.Second, func() bool {
+		client := &http.Client{Transport: &http.Transport{Proxy: nil}, Timeout: 200 * time.Millisecond}
+		t.Cleanup(client.CloseIdleConnections)
+		if err := containmentProxyReady(s, client, fetchListen, done, 2*time.Second); err != nil {
+			return err
+		}
+
+		client.CloseIdleConnections()
+		if err := s.Shutdown(context.Background()); err != nil {
+			return fmt.Errorf("Shutdown: %w", err)
+		}
 		select {
 		case startErr := <-done:
-			t.Fatalf("Start returned before serving the proxy: %v", startErr)
-		default:
+			if startErr != nil {
+				return fmt.Errorf("Start: %w", startErr)
+			}
+		case <-time.After(testwait.Deadline(6 * time.Second)):
+			return fmt.Errorf("timed out waiting for contained proxy shutdown")
 		}
-		resp, requestErr := client.Do(request)
-		if requestErr != nil {
-			return false
-		}
-		_ = resp.Body.Close()
-		return resp.StatusCode == http.StatusOK
-	}, "contained proxy to start while unsafe metrics port is blocked")
-
-	if err := s.Shutdown(context.Background()); err != nil {
-		t.Fatalf("Shutdown: %v", err)
-	}
-	select {
-	case startErr := <-done:
-		if startErr != nil {
-			t.Fatalf("Start: %v", startErr)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for contained proxy shutdown")
-	}
+		return nil
+	})
 }
 
 func TestNewServer_ContainmentUnsafeMetricsDisablesListenerAndReportsCritical(t *testing.T) {
@@ -121,7 +207,7 @@ func TestNewServer_ContainmentUnsafeMetricsDisablesListenerAndReportsCritical(t 
 		t.Fatalf("critical containment drift was not reported:\n%s", stderr.String())
 	}
 
-	deadline := time.NewTimer(3 * time.Second)
+	deadline := time.NewTimer(testwait.Deadline(3 * time.Second))
 	defer deadline.Stop()
 	for {
 		select {

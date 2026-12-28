@@ -155,7 +155,7 @@ test("receipt command accepts a valid EvidenceReceipt v2 spanned proxy decision"
   const pathname = writeCanonicalV2Receipt(validSpannedV2, "valid-spanned");
   try {
     const report = await runReceipt(pathname, v2GoldenPublicKey);
-    assert.equal(report.valid, true, report.error);
+    assert.equal(report.valid, true, report.error ?? "");
     assert.equal(report.action_id, "01F8MECHZX3TBDSZ7XRADM79ZS");
     assert.equal(report.verdict, "block");
     assert.equal(report.transport, "forward");
@@ -170,7 +170,7 @@ test("receipt command accepts a valid EvidenceReceipt v2 plain proxy decision", 
   const pathname = writeCanonicalV2Receipt(validPlainV2, "valid-plain");
   try {
     const report = await runReceipt(pathname, v2GoldenPublicKey);
-    assert.equal(report.valid, true, report.error);
+    assert.equal(report.valid, true, report.error ?? "");
     assert.equal(report.policy_hash, v2GoldenPolicyHash);
   } finally {
     removeTempJSON(pathname);
@@ -341,4 +341,10 @@ test("receipt command reports an input it cannot open instead of rejecting", asy
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("receipt command accepts Unicode tag decoded view", async () => {
+  const report = await runReceipt("../fixtures/unicode-tags-receipt.json", v2GoldenPublicKey);
+  assert.equal(report.valid, true, report.error ?? "receipt rejected");
+  assert.equal(report.source_span_count, 29);
 });

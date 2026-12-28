@@ -30,6 +30,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/luckyPipewrench/pipelock/internal/cliutil"
+	"github.com/luckyPipewrench/pipelock/internal/testwait"
 )
 
 // Test helpers ---------------------------------------------------------------
@@ -880,7 +881,7 @@ func TestProbeNFTContainment(t *testing.T) {
 			`,
 			code:       0,
 			wantStatus: statusFail,
-			wantDetail: "unexpected verdict",
+			wantDetail: "CONTAINMENT HOLE",
 		},
 		{
 			name: "unscoped external accept before drop is fail open",
@@ -1012,7 +1013,7 @@ func TestProbeNFTContainment(t *testing.T) {
 	`,
 			code:       0,
 			wantStatus: statusFail,
-			wantDetail: "loopback allow",
+			wantDetail: "CONTAINMENT HOLE",
 		},
 		{
 			name: "stale agent uid",
@@ -1369,7 +1370,7 @@ table inet pipelock_containment {
 				e.nftPersistUnitPath = unitPath
 				e.readFile = os.ReadFile
 				e.runCmd = func(_ context.Context, _ string, _ ...string) (string, int, error) {
-					return goodNFTContainmentOutput, 0, nil
+					return nftListingForTest(renderNFTRules(1000, 988, 987, 8888, testTable, testChain)), 0, nil
 				}
 			})
 			gotStatus, gotDetail := probeNFTContainment(context.Background(), env)
@@ -1493,7 +1494,7 @@ func TestProbeNFTContainment_UsesInstalledOperatorUIDFromRulesFile(t *testing.T)
 		e.nftRulesPath = rulesPath
 		e.readFile = os.ReadFile
 		e.runCmd = func(_ context.Context, _ string, _ ...string) (string, int, error) {
-			return goodNFTContainmentOutput, 0, nil
+			return nftListingForTest(renderNFTRules(1000, 988, 987, 8888, testTable, testChain)), 0, nil
 		}
 	})
 
@@ -1630,7 +1631,7 @@ func TestProbeNFTContainment_RejectsContainmentUIDCollisions(t *testing.T) {
 		if gotStatus != statusFail {
 			t.Fatalf("status: got %q, want fail (detail=%q)", gotStatus, gotDetail)
 		}
-		if !strings.Contains(gotDetail, "operator uid 987 matches current pipelock-agent uid") {
+		if !strings.Contains(gotDetail, "keep the agent distinct from operator and proxy") {
 			t.Fatalf("detail: got %q, want operator-agent collision failure", gotDetail)
 		}
 	})
@@ -3518,14 +3519,14 @@ func TestRunVerify_ConcurrentModesKeepRunningImagePolicyIsolated(t *testing.T) {
 	enforcement := run(verifyOpts{enforcementOnly: true})
 	select {
 	case <-enforcementAtBarrier:
-	case <-time.After(time.Second):
+	case <-time.After(testwait.Deadline(time.Second)):
 		t.Fatal("enforcement-only verification did not reach the barrier")
 	}
 
 	normal := run(verifyOpts{})
 	select {
 	case <-runtimeImageChecks:
-	case <-time.After(time.Second):
+	case <-time.After(testwait.Deadline(time.Second)):
 		unblockEnforcement()
 		normalResult := <-normal
 		enforcementResult := <-enforcement
@@ -3779,7 +3780,7 @@ func TestRunVerify_NFTStructuralAndCounterCompositionFailsClosed(t *testing.T) {
 		ip daddr 192.0.2.1 meta skuid 987 counter packets %d bytes 840 log prefix "pipelock-contain class=not_routing_through_pipelock " drop
 	}
 }`,
-			wantExit: cliutil.ExitConfig,
+			wantExit: cliutil.ExitGeneral,
 		},
 		{
 			name: "canary intercepted before attributed counter",
@@ -3903,11 +3904,13 @@ func TestMutatingSubcommandsRequireRoot(t *testing.T) {
 			if code := cliutil.ExitCodeOf(err); code != cliutil.ExitConfig {
 				t.Errorf("%s exit code: got %d, want %d (ExitConfig)", tc.subcmd, code, cliutil.ExitConfig)
 			}
-			// The gate refuses for a different reason per platform: Windows
-			// has no containment implementation at all, so it fails on the
-			// platform check before privilege is ever considered.
-			want := "must be run as root"
-			if runtime.GOOS == "windows" {
+			// The gate refuses for a different reason per platform. Elsewhere
+			// than Linux it names the platform, because root can't help there.
+			want := "requires Linux"
+			switch runtime.GOOS {
+			case "linux":
+				want = "must be run as root"
+			case "windows":
 				want = "not supported on Windows"
 			}
 			if !strings.Contains(err.Error(), want) {
@@ -4156,7 +4159,7 @@ func defaultRunForAllPass(name string, args []string) (string, int, error) {
 		}
 		return fmt.Sprintf("ActiveState=active\nSubState=running\nUser=pipelock-proxy\nType=simple\nMainPID=%d\nExecStart={ path=/usr/local/bin/pipelock ; argv[]=/usr/local/bin/pipelock run ; ignore_errors=no ; }\n", testServicePID), 0, nil
 	case testNFT:
-		return goodNFTContainmentOutput, 0, nil
+		return nftListingForTest(renderNFTRules(1000, 988, 987, 8888, testTable, testChain)), 0, nil
 	case testSudoCmd:
 		// The identity-switch probe must succeed before the signing-key read
 		// probe can distinguish an unreadable key from sudo's own exit 1.

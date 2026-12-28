@@ -23,12 +23,17 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/contract/proxydecision"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
+	"github.com/luckyPipewrench/pipelock/internal/receiptcontent"
 	"github.com/luckyPipewrench/pipelock/internal/recorder"
+	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
 
 const (
 	refusalSentinel     = "REFUSALSENTINELTEXT"
 	refusalTargetPrefix = "https://api.vendor.example/"
+	// refusalBulkTargetPrefix starts a bare identifier: unlike a URL target it
+	// keeps its length in the signed receipt, so it can exceed the line limit.
+	refusalBulkTargetPrefix = "opaque-target-"
 )
 
 type markerGroup struct {
@@ -158,7 +163,7 @@ func intentOpts(target string) receipt.EmitOpts {
 // trailing zeros), so neither edge is used.
 func largestFittingTarget(t *testing.T) string {
 	t.Helper()
-	target := func(n int) string { return refusalTargetPrefix + strings.Repeat("a", n) }
+	target := func(n int) string { return refusalBulkTargetPrefix + strings.Repeat("a", n) }
 	marker := func(n int) receipt.EmitOpts {
 		return receiptEmissionFailureMarkerOpts(intentOpts(target(n)), "proxydecision receipt emission failed", config.ActionBlock)
 	}
@@ -267,11 +272,34 @@ func TestReceiptFailureClass(t *testing.T) {
 		{"emitter unavailable", errReceiptEmitterUnavailable, "emitter_unavailable"},
 		{"chain sealed", fmt.Errorf("emit: %w", receipt.ErrChainSealed), "chain_sealed"},
 		{"v2 emit", fmt.Errorf("%w: x", errV2ReceiptEmit), "v2_emit"},
+		{"append lock timeout", fmt.Errorf("acquire: %w", recorder.ErrAppendLockTimeout), "append_lock_timeout"},
+		{"content rejected", fmt.Errorf("scan: %w", &receiptcontent.RejectionError{Kind: refusalSentinel, Reason: refusalSentinel}), "content_rejected"},
+		{"content changed", fmt.Errorf("bind: %w", recorder.ErrContentChanged), "content_changed"},
+		{"scan incomplete", fmt.Errorf("scan: %w", scanner.ErrTextDLPIncomplete), "scan_incomplete"},
+		{"content joined with durability", errors.Join(receiptcontent.ErrRejected, durable), "durability"},
+		{"lock timeout joined with post-advance", errors.Join(recorder.ErrAppendLockTimeout, postAdvance), "post_advance"},
+		{"v2 lock timeout", fmt.Errorf("%w: %w", errV2ReceiptEmit, recorder.ErrAppendLockTimeout), "append_lock_timeout"},
+		{"v2 content rejection", fmt.Errorf("%w: %w", errV2ReceiptEmit, receiptcontent.ErrRejected), "content_rejected"},
+		{"v2 unclassified", fmt.Errorf("%w: x", errV2ReceiptEmit), "v2_emit"},
+		{"untyped timeout text", errors.New(recorder.ErrAppendLockTimeout.Error()), receiptLabelOther},
 		{"unknown", errors.New(refusalSentinel), receiptLabelOther},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := receiptFailureClass(tc.err); got != tc.want {
 				t.Fatalf("receiptFailureClass = %q, want %q", got, tc.want)
+			}
+			// Both producers must report the class without copying any part of
+			// the wrapped error or request into the diagnostic.
+			opts := receipt.EmitOpts{Verdict: config.ActionAllow, DecisionPhase: receipt.DecisionPhaseIntent, Target: refusalSentinel, Agent: refusalSentinel}
+			wrapped := tc.err
+			if wrapped != nil {
+				wrapped = fmt.Errorf("%s: %w", refusalSentinel, wrapped)
+			}
+			for _, diagnostic := range []error{receiptEmissionError(opts, wrapped), receiptChannelBrokenError(opts, wrapped)} {
+				message := diagnostic.Error()
+				if strings.Contains(message, refusalSentinel) || !strings.HasSuffix(message, "failure="+tc.want) {
+					t.Fatalf("unsafe or misclassified diagnostic: %q", message)
+				}
 			}
 		})
 	}
@@ -343,7 +371,7 @@ func TestReceiptRefusalLogOmitsRequestText(t *testing.T) {
 		Transport: refusalSentinel + "-transport", Method: refusalSentinel + "-method",
 		Layer: refusalSentinel + "-layer", Pattern: refusalSentinel + "-pattern",
 		// Over the recorder's line limit, so the receipt is refused before it is written.
-		Target:     refusalTargetPrefix + refusalSentinel + strings.Repeat("a", recorder.MaxEntryLineBytes),
+		Target:     refusalBulkTargetPrefix + refusalSentinel + strings.Repeat("a", recorder.MaxEntryLineBytes),
 		PolicyHash: strings.Repeat("a", 64),
 	}
 	refused := p.emitRequiredReceiptWithEmitter(opts, e)

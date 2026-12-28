@@ -4,25 +4,33 @@
 package scanner
 
 import (
+	"crypto/sha256"
+	"encoding/binary"
+	"reflect"
 	"regexp"
 	"strings"
 	"unicode"
 
 	"github.com/luckyPipewrench/pipelock/internal/addressprotect"
+	"github.com/luckyPipewrench/pipelock/internal/carddlp"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/jsonnumber"
+	"github.com/luckyPipewrench/pipelock/internal/normalize"
 )
 
 // DLPValidators maps validator names from config.DLPPattern.Validator to
 // post-match validation functions. Each function receives the regex-matched
-// text and returns true only if the match is a genuine financial identifier.
-// This eliminates ~90-99% of regex false positives depending on the checksum.
+// text and checks its structure and checksum. Passing does not establish that
+// an identifier is assigned, active, or owned by the person presenting it.
 // Exported for use by gitprotect (scan-diff) to maintain parity with runtime DLP.
 var DLPValidators = map[string]func(string) bool{
 	config.ValidatorLuhn:  validateLuhn,
 	config.ValidatorMod97: validateMod97,
 	config.ValidatorABA:   validateABA,
 	config.ValidatorWIF:   validateWIF,
+	config.ValidatorXprv:  validateXprv,
+	config.ValidatorDEA:   validateDEA,
+	config.ValidatorNPI:   validateNPI,
 }
 
 // awsCredentialPrefixRe finds an access-key-shaped run with one of the two
@@ -187,8 +195,7 @@ func AcceptsMatch(match string, validate func(string) bool, cardPrefixRetry bool
 	if !cardPrefixRetry {
 		return validate(match)
 	}
-	_, ok := jsonnumber.AcceptedCardEnd(match, func(end int) bool { return validate(match[:end]) })
-	return ok
+	return carddlp.Visit(match, false, func(c carddlp.Candidate) bool { return !c.PublicExample && validate(match[c.Start:c.End]) })
 }
 
 // validateLuhn preserves the scanner validator contract while the shared
@@ -307,6 +314,9 @@ func validateABA(s string) bool {
 // base58 character class - invalid checksums have a 1-in-2^32 chance
 // of passing.
 func validateWIF(s string) bool {
+	if ok, canonical := validateCanonicalWIF(s); canonical {
+		return ok
+	}
 	payload, version, err := addressprotect.Base58CheckDecode(s)
 	if err != nil {
 		return false
@@ -320,6 +330,184 @@ func validateWIF(s string) bool {
 	// Uncompressed: 32-byte private key.
 	// Compressed: 32-byte key + 0x01 compression flag = 33 bytes.
 	return len(payload) == 32 || (len(payload) == 33 && payload[32] == 0x01)
+}
+
+// xprvLen is the fixed Base58Check length for BIP-32/49/84 and SLIP-132
+// 78-byte extended private keys (4-byte version + 74-byte body + 4-byte checksum).
+const xprvLen = 111
+
+func isXprvPrefix(s string) bool {
+	if len(s) < 4 {
+		return false
+	}
+	if (s[1] != 'p' && s[1] != 'P') || (s[2] != 'r' && s[2] != 'R') || (s[3] != 'v' && s[3] != 'V') {
+		return false
+	}
+	switch s[0] {
+	case 'x', 'X', 'y', 'Y', 'z', 'Z', 't', 'T':
+		return true
+	default:
+		return false
+	}
+}
+
+// validateCanonicalXprvPrefix decodes a canonical 111-character extended
+// private key (firstByte + "prv" + body107) without heap allocations, checking
+// the 4-byte BIP-32/49/84 or mainnet SLIP-132 version prefix and 0x00 private
+// key marker byte before computing the SHA-256d checksum.
+func validateCanonicalXprvPrefix(firstByte byte, body107 string) bool {
+	if len(body107) != xprvLen-4 {
+		return false
+	}
+	// 58^111 < 2^651 < 2^672, so 21 32-bit limbs (84 bytes) hold any 111-digit Base58 value.
+	const low32Mask uint64 = 0xffffffff
+	var limbs [21]uint32
+	prefix := [4]byte{firstByte, 'p', 'r', 'v'}
+	for i := range 4 {
+		digit := base58Digit[prefix[i]]
+		if digit < 0 {
+			return false
+		}
+		carry := uint64(digit)
+		for j := len(limbs) - 1; j >= 0; j-- {
+			x := uint64(limbs[j])*58 + carry
+			limbs[j] = uint32(x & low32Mask)
+			carry = x >> 32
+		}
+	}
+	for i := range len(body107) {
+		digit := base58Digit[body107[i]]
+		if digit < 0 {
+			return false
+		}
+		carry := uint64(digit)
+		for j := len(limbs) - 1; j >= 0; j-- {
+			x := uint64(limbs[j])*58 + carry
+			limbs[j] = uint32(x & low32Mask)
+			carry = x >> 32
+		}
+	}
+	var buf [84]byte
+	for j, limb := range limbs {
+		binary.BigEndian.PutUint32(buf[4*j:], limb)
+	}
+	// Valid 82-byte Base58Check encodings for the supported version prefixes
+	// have no leading zero bytes, so the payload + checksum occupy buf[2:84].
+	if buf[0] != 0 || buf[1] != 0 {
+		return false
+	}
+	body, checksum := buf[2:80], buf[80:84]
+	version := binary.BigEndian.Uint32(body[0:4])
+	switch version {
+	case 0x0488ADE4, // BIP-32 mainnet xprv
+		0x049D7878, // BIP-49 mainnet yprv
+		0x04B2430C, // BIP-84 mainnet zprv
+		0x04358394, // BIP-32 testnet tprv
+		0x0295B005, // SLIP-132 mainnet Yprv
+		0x02AA7A99: // SLIP-132 mainnet Zprv
+	default:
+		return false
+	}
+	// BIP-32 serialization places 0x00 before the 32-byte private key scalar
+	// (body[45]). Public keys use 0x02 or 0x03. Reject before hashing.
+	if body[45] != 0x00 {
+		return false
+	}
+	h1 := sha256.Sum256(body)
+	h2 := sha256.Sum256(h1[:])
+	return h2[0] == checksum[0] && h2[1] == checksum[1] && h2[2] == checksum[2] && h2[3] == checksum[3]
+}
+
+// validateXprv validates BIP-32/49/84 and mainnet SLIP-132 Base58Check extended
+// private keys (xprv, yprv, zprv, tprv, Yprv, Zprv). The 4-character prefix
+// accepts case variations (restored before Base58Check verification) while the
+// 107-character Base58 body stays case-sensitive. Each valid key decodes to a
+// 78-byte body plus 4-byte SHA-256d checksum, carries a recognized 4-byte
+// private-key version prefix, and sets body[45] == 0x00 before the 32-byte
+// private key scalar. Invalid checksums have a 1-in-2^32 chance of passing.
+func validateXprv(s string) bool {
+	if len(s) != xprvLen || !isXprvPrefix(s) {
+		return false
+	}
+	body107 := s[4:]
+	switch s[0] {
+	case 'x', 'X':
+		return validateCanonicalXprvPrefix('x', body107)
+	case 't', 'T':
+		return validateCanonicalXprvPrefix('t', body107)
+	case 'y', 'Y':
+		return validateCanonicalXprvPrefix('y', body107) || validateCanonicalXprvPrefix('Y', body107)
+	case 'z', 'Z':
+		return validateCanonicalXprvPrefix('z', body107) || validateCanonicalXprvPrefix('Z', body107)
+	default:
+		return false
+	}
+}
+
+// Mainnet WIF widths: https://en.bitcoin.it/wiki/Wallet_import_format
+const (
+	wifUncompressedLen = 51
+	wifCompressedLen   = 52
+	base58Alphabet     = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+)
+
+var base58Digit = func() (digits [256]int8) {
+	for i := range digits {
+		digits[i] = -1
+	}
+	for i := 0; i < len(base58Alphabet); i++ {
+		digits[base58Alphabet[i]] = int8(i)
+	}
+	return digits
+}()
+
+func isBase58Byte(c byte) bool { return base58Digit[c] >= 0 }
+
+// validateCanonicalWIF decodes the canonical candidate shape without
+// allocating, so overlapping WIF enumeration stays cheap on long base58 runs.
+// canonical is false for any other input, which takes the general decoder.
+// The decision matches Base58CheckDecode: version 0x80, a 32-byte payload or
+// a 33-byte payload ending in 0x01, then the SHA-256d checksum.
+func validateCanonicalWIF(s string) (ok, canonical bool) {
+	switch {
+	case len(s) == wifUncompressedLen && s[0] == '5':
+	case len(s) == wifCompressedLen && (s[0] == 'K' || s[0] == 'L'):
+	default:
+		return false, false
+	}
+	// 58^52 < 2^320, so ten 32-bit limbs hold any 52-digit value.
+	var limbs [10]uint32
+	for i := 0; i < len(s); i++ {
+		digit := base58Digit[s[i]]
+		if digit < 0 {
+			return false, true
+		}
+		carry := uint64(digit)
+		for j := len(limbs) - 1; j >= 0; j-- {
+			x := uint64(limbs[j])*58 + carry
+			limbs[j] = uint32(x) // #nosec G115 -- keeps the low 32 bits; the high bits carry
+			carry = x >> 32
+		}
+	}
+	var buf [40]byte
+	for j, limb := range limbs {
+		binary.BigEndian.PutUint32(buf[4*j:], limb)
+	}
+	first := 0
+	for first < len(buf) && buf[first] == 0 {
+		first++
+	}
+	decoded := buf[first:]
+	switch {
+	case len(decoded) == 37 && decoded[0] == 0x80:
+	case len(decoded) == 38 && decoded[0] == 0x80 && decoded[33] == 0x01:
+	default:
+		return false, true
+	}
+	body, checksum := decoded[:len(decoded)-4], decoded[len(decoded)-4:]
+	h1 := sha256.Sum256(body)
+	h2 := sha256.Sum256(h1[:])
+	return h2[0] == checksum[0] && h2[1] == checksum[1] && h2[2] == checksum[2] && h2[3] == checksum[3], true
 }
 
 func isASCIILetter(c byte) bool { return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') }
@@ -349,4 +537,63 @@ var ibanCountryLengths = map[string]int{
 	"SK": 24, "SM": 27, "SN": 28, "SO": 23, "ST": 25,
 	"SV": 28, "TL": 23, "TN": 24, "TR": 26, "UA": 29,
 	"VA": 22, "VG": 24, "XK": 20, "YE": 30,
+}
+
+// RetriesWIFOverlaps binds overlapping search to the fixed-width mainnet WIF
+// grammar. Arbitrary operator regexes retain their whole-match semantics.
+func RetriesWIFOverlaps(p config.DLPPattern) bool {
+	return p.Validator == config.ValidatorWIF && p.Regex == config.BitcoinWIFRegex
+}
+
+// RetriesXprvOverlaps binds exact-width overlapping search to the canonical
+// BIP-32/49/84/SLIP-132 extended private key grammar, including an explicit (?i) prefix.
+func RetriesXprvOverlaps(p config.DLPPattern) bool {
+	return p.Validator == config.ValidatorXprv && strings.TrimPrefix(p.Regex, "(?i)") == config.ExtendedPrivateKeyRegex
+}
+
+var xprvValidatorPtr = reflect.ValueOf(validateXprv).Pointer()
+
+func isCanonicalXprvPattern(re *regexp.Regexp, validate func(string) bool) bool {
+	if re == nil || validate == nil {
+		return false
+	}
+	if reflect.ValueOf(validate).Pointer() != xprvValidatorPtr {
+		return false
+	}
+	expr := re.String()
+	return expr == config.ExtendedPrivateKeyRegex || expr == "(?i)"+config.ExtendedPrivateKeyRegex
+}
+
+// ValidatedPatternMatches shares checksum candidate enumeration with local
+// diff and project scanners. Failed WIF hits cannot consume a valid neighbor.
+func ValidatedPatternMatches(text string, re *regexp.Regexp, validate func(string) bool, cardPrefixRetry, wifOverlapRetry bool) bool {
+	return ContextualPatternMatches(text, re, validate, cardPrefixRetry, wifOverlapRetry, nil)
+}
+
+// ContextualPatternMatches shares candidate continuation and keyword windows
+// with offline consumers that supply their own logical text units.
+func ContextualPatternMatches(text string, re *regexp.Regexp, validate func(string) bool, cardPrefixRetry, wifOverlapRetry bool, keywords *config.DLPKeywordMatcher) bool {
+	if re == nil {
+		return false
+	}
+	if cardPrefixRetry {
+		return carddlp.VisitText(text, func(c carddlp.Candidate) bool {
+			return !c.PublicExample && (validate == nil || validate(c.Digits)) &&
+				(keywords == nil || keywords.Matches(text, c.Start, c.End))
+		})
+	}
+	p := compiledPattern{
+		re:               re,
+		validate:         validate,
+		cardPrefixRetry:  cardPrefixRetry,
+		wifOverlapRetry:  wifOverlapRetry,
+		xprvOverlapRetry: isCanonicalXprvPattern(re, validate),
+		keywords:         keywords,
+	}
+	if keywords != nil {
+		normalized := normalize.ForDLP(text)
+		_, _, matched := p.matchSpanWithDecodes(normalized, text, nil)
+		return matched
+	}
+	return p.matches(text)
 }

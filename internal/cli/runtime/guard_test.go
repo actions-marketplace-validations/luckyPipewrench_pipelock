@@ -14,9 +14,12 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/luckyPipewrench/pipelock/internal/ael"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/destination"
@@ -26,6 +29,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/sandbox"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 	"github.com/luckyPipewrench/pipelock/internal/signing"
+	"github.com/luckyPipewrench/pipelock/internal/testwait"
 )
 
 func TestLaunchGuardBuildsEnforcedStandaloneLaunch(t *testing.T) {
@@ -68,7 +72,7 @@ func TestLaunchGuardBuildsEnforcedStandaloneLaunch(t *testing.T) {
 		t.Fatal("launch omitted child enforcement callback")
 	}
 	proof := guardfs.NewExecutionProof(
-		guardfs.EnforcementRecord{State: guardfs.EnforcementEnforced, Mechanism: "landlock", Coverage: guardfs.CoverageFull},
+		guardfs.EnforcementRecord{State: guardfs.EnforcementEnforced, Mechanism: "landlock", Coverage: guardfs.CoverageFull, Withheld: []string{guardfs.ReferWithheldReason}},
 		guardfs.ExecControlOptions{PolicyHash: got.GuardPolicyHash, Workspace: workspace, TempDir: workspace, Binary: "/usr/bin/true"},
 		[]string{"/usr/bin/true"},
 	)
@@ -172,7 +176,7 @@ func TestLaunchGuardRejectsMalformedChildProof(t *testing.T) {
 	cancel()
 	select {
 	case <-done:
-	case <-time.After(2 * time.Second):
+	case <-time.After(testwait.Deadline(2 * time.Second)):
 		t.Fatal("proxy handler did not return after cancellation")
 	}
 }
@@ -721,8 +725,15 @@ func TestGuardEvidenceRecordsPreExecApplicationWithoutClaimingCommandStart(t *te
 	}
 	evidence.onRequiredFailure = func(error) {}
 	wantHash := strings.Repeat("a", 64)
-	wantExecutionHash := strings.Repeat("b", 64)
-	if err := evidence.activate(guardfs.ExecutionProof{ConfigPolicyHash: wantHash, EffectivePolicyHash: wantExecutionHash, Binary: "/usr/bin/true"}); err != nil {
+	proof := guardfs.NewExecutionProof(
+		guardfs.EnforcementRecord{State: guardfs.EnforcementEnforced, Mechanism: "landlock", Coverage: guardfs.CoverageFull, Withheld: []string{guardfs.ReferWithheldReason}},
+		guardfs.ExecControlOptions{PolicyHash: wantHash, Binary: "/usr/bin/true"}, []string{"/usr/bin/true"},
+	)
+	if err := proof.Verify(wantHash); err != nil {
+		t.Fatal(err)
+	}
+	wantExecutionHash := proof.EffectivePolicyHash
+	if err := evidence.activate(proof); err != nil {
 		t.Fatalf("activate Guard evidence: %v", err)
 	}
 	evidence.close()
@@ -858,4 +869,81 @@ func TestGuardEvidenceActivationHandlesUnhealthyEmitter(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestGuardPreflightWarnsWithoutReferErratum(t *testing.T) {
+	original := guardReferErratumMissing
+	t.Cleanup(func() { guardReferErratumMissing = original })
+	workspace := t.TempDir()
+	guardReferErratumMissing = func() bool { return false }
+	baseline, err := GuardPreflight(config.Defaults(), "", workspace, []string{"/usr/bin/true"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("baseline preflight status=%s", baseline.Status)
+	for _, missing := range []bool{true, false} {
+		guardReferErratumMissing = func() bool { return missing }
+		result, err := GuardPreflight(config.Defaults(), "", workspace, []string{"/usr/bin/true"})
+		if err != nil {
+			t.Fatalf("GuardPreflight: %v", err)
+		}
+		reported := slices.Contains(result.Warnings, guardfs.ReferWithheldReason)
+		if reported != missing || slices.Contains(result.Errors, guardfs.ReferWithheldReason) {
+			t.Fatalf("missing=%v: warnings=%v errors=%v", missing, result.Warnings, result.Errors)
+		}
+		if result.Status != baseline.Status || !slices.Equal(result.Errors, baseline.Errors) {
+			t.Fatalf("erratum warning changed readiness: baseline=%+v result=%+v", baseline, result)
+		}
+	}
+}
+
+func TestGuardHeartbeatCapacityStopsChildAndSealsEvidence(t *testing.T) {
+	pub, key, err := signing.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	workspace, tempDir := t.TempDir(), t.TempDir()
+	cfg := config.Defaults()
+	cfg.FlightRecorder.Enabled = true
+	cfg.FlightRecorder.RequireReceipts = true
+	cfg.FlightRecorder.Completeness.HeartbeatInterval = "25ms"
+	cfg.FlightRecorder.Dir = filepath.Join(t.TempDir(), "evidence")
+	cfg.FlightRecorder.SigningKeyPath = filepath.Join(t.TempDir(), "receipt.key")
+	if err := signing.SavePrivateKey(key, cfg.FlightRecorder.SigningKeyPath); err != nil {
+		t.Fatal(err)
+	}
+
+	const binary = "/usr/bin/true"
+	cmd := []string{binary}
+	var log bytes.Buffer
+	var childCanceled bool
+	parent, cancel := context.WithTimeout(t.Context(), testwait.Deadline(5*time.Second))
+	defer cancel()
+	err = launchGuard(GuardLaunchOptions{
+		Context: parent, Config: cfg, Workspace: workspace, Command: cmd,
+		Stderr: &log,
+		// Leave room for startup evidence and the reserved close. Heartbeats fill the rest.
+		nativeAELCapacityLimit: 1950,
+	}, func(launch sandbox.StandaloneLaunchConfig) error {
+		proof := guardfs.NewExecutionProof(
+			guardfs.EnforcementRecord{State: guardfs.EnforcementEnforced, Mechanism: "landlock", Coverage: guardfs.CoverageFull},
+			guardfs.ExecControlOptions{PolicyHash: launch.GuardPolicyHash, Workspace: workspace, TempDir: tempDir, Binary: binary},
+			cmd,
+		)
+		data, err := json.Marshal(proof)
+		if err != nil {
+			return err
+		}
+		if err := launch.GuardAppliedPreExec(tempDir, data); err != nil {
+			return err
+		}
+		<-launch.Ctx.Done()
+		childCanceled = parent.Err() == nil
+		return launch.Ctx.Err()
+	})
+	if !childCanceled || !errors.Is(err, ael.ErrCapacity) {
+		t.Fatalf("child canceled by capacity=%t, result=%v, log=%s", childCanceled, err, &log)
+	}
+	assertDrainEvidence(t, cfg.FlightRecorder.Dir, false, false)
+	assertNativeRuntimeClose(t, cfg.FlightRecorder.Dir, fmt.Sprintf("%x", pub))
 }

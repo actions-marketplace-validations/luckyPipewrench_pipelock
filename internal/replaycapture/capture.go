@@ -21,6 +21,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gobwas/ws"
@@ -150,7 +151,7 @@ func (e *Engine) Capture(s Scenario) (_ *CapturedScenario, err error) {
 		Dir:                evidenceDir,
 		CheckpointInterval: 1000,
 		Redact:             true, // redact-before-sign: emitter runs this pre-sign
-	}, sc.ScanTextForDLP, privKey)
+	}, sc.ScanTextForReceiptDLP, privKey)
 	if err != nil {
 		return nil, fmt.Errorf("scenario %s: recorder: %w", s.ID, err)
 	}
@@ -176,8 +177,13 @@ func (e *Engine) Capture(s Scenario) (_ *CapturedScenario, err error) {
 	// and the public-gallery allowlist sees a labeled hash. Proxy action
 	// receipts carry the raw (unlabeled) canonical form of the same digest.
 	policyHash := configHash(cfg)
+	runSession, err := recorder.AcquireRunSession(rec, recorder.DefaultSessionBase)
+	if err != nil {
+		return nil, fmt.Errorf("scenario %s: recorder session: %w", s.ID, err)
+	}
 	emitter := receipt.NewEmitter(receipt.EmitterConfig{
 		Recorder:       rec,
+		Session:        runSession,
 		PrivKey:        privKey,
 		ConfigHash:     policyHash,
 		Principal:      labPrincipal,
@@ -196,6 +202,7 @@ func (e *Engine) Capture(s Scenario) (_ *CapturedScenario, err error) {
 	}
 	p, err := proxy.New(cfg, audit.NewNop(), sc, metrics.New(),
 		proxy.WithRecorder(rec),
+		proxy.WithSession(runSession),
 		proxy.WithReceiptEmitter(emitter),
 	)
 	if err != nil {
@@ -211,6 +218,9 @@ func (e *Engine) Capture(s Scenario) (_ *CapturedScenario, err error) {
 	}
 	if err := driveScenario(ctx, s, p.Handler(), sc, emitter, policyHash); err != nil {
 		return nil, fmt.Errorf("scenario %s: drive: %w", s.ID, err)
+	}
+	if err := emitter.EmitSessionClose("graceful_shutdown"); err != nil {
+		return nil, fmt.Errorf("scenario %s: session_close receipt: %w", s.ID, err)
 	}
 
 	recClosed = true
@@ -387,11 +397,25 @@ func drivePoisonedMCPTool(sc *scanner.Scanner, emitter *receipt.Emitter, policyH
 	return nil
 }
 
-func driveFragmentedWebSocket(ctx context.Context, h http.Handler) error {
+func driveFragmentedWebSocket(ctx context.Context, h http.Handler) (resultErr error) {
 	backend := newWebSocketEchoBackend()
 	defer backend.Close()
-	proxyServer := httptest.NewServer(h)
-	defer proxyServer.Close()
+	var handlers sync.WaitGroup
+	proxyServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		handlers.Add(1)
+		defer handlers.Done()
+		h.ServeHTTP(w, r)
+	}))
+	defer func() {
+		proxyServer.Close()
+		drained := make(chan struct{})
+		go func() { handlers.Wait(); close(drained) }()
+		select {
+		case <-drained:
+		case <-ctx.Done():
+			resultErr = errors.Join(resultErr, fmt.Errorf("wait for websocket handler drain: %w", ctx.Err()))
+		}
+	}()
 
 	target, err := labBackendURL(backend.URL, labWSHost, "/echo")
 	if err != nil {

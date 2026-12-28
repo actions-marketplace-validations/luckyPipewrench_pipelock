@@ -11,9 +11,11 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -29,6 +31,42 @@ import (
 )
 
 var sinkTestNow = time.Date(2026, 5, 24, 12, 0, 0, 0, time.UTC)
+
+// Exercise the follower's response decoder against both replies from the
+// actual sink so a wire format change cannot silently strand batches.
+func TestHandler_ConfirmsQueuedBatchAndDuplicate(t *testing.T) {
+	handler, _, priv := testHandler(t)
+	server := httptest.NewTLSServer(handler)
+	defer server.Close()
+	ring, err := auditbatcher.NewKeyring()
+	if err != nil {
+		t.Fatal(err)
+	}
+	q, err := auditbatcher.Open(auditbatcher.Config{Dir: t.TempDir(), Keyring: ring})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = q.Close() }()
+	tr, err := auditbatcher.NewTransport(auditbatcher.TransportConfig{
+		Queue: q, BaseURL: server.URL, Client: server.Client(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := []byte(`{"events":[{"message":"test event"}]}`)
+	env := signedEnvelope(t, "confirmed", 1, 1, payload, priv)
+	for _, name := range []string{"first receipt", "duplicate"} {
+		if _, err := q.Enqueue(auditbatcher.Batch{Envelope: env, Payload: payload}); err != nil {
+			t.Fatal(err)
+		}
+		if err := tr.DeliverOnce(t.Context()); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if s, err := q.Stats(); err != nil || s != (auditbatcher.Stats{}) {
+			t.Fatalf("%s: queue %+v, error %v", name, s, err)
+		}
+	}
+}
 
 func TestHandler_AcceptsSignedBatchAndListsMetadata(t *testing.T) {
 	handler, _, priv := testHandler(t)
@@ -59,6 +97,37 @@ func TestHandler_AcceptsSignedBatchAndListsMetadata(t *testing.T) {
 	}
 	if !strings.Contains(list.Body.String(), `"batch_id":"batch-1"`) {
 		t.Fatalf("query response missing batch metadata: %s", list.Body.String())
+	}
+}
+
+func TestHandler_EncodedCheckpointBudget(t *testing.T) {
+	handler, _, priv := testHandler(t)
+	size := base64.StdEncoding.DecodedLen(conductor.AuditEncodedPayloadBudget)
+	payload := bytes.Repeat([]byte(" "), size)
+	copy(payload, `{"message":"ordinary event"}`)
+	env := signedEnvelope(t, "full-span", 1, 1, payload, priv)
+	env.AppliedState = &conductor.FollowerAppliedState{
+		LastApplyErrorMessage: strings.Repeat("<", conductor.MaxApplyErrorMessageRunes),
+		ObservedAt:            sinkTestNow,
+	}
+	for i := range conductor.MaxDropReasons {
+		reason := fmt.Sprintf("r%0*d", conductor.MaxDropReasonBytes-1, i)
+		env.Dropped.Count++
+		env.Dropped.Reasons = append(env.Dropped.Reasons, conductor.DroppedReason{Reason: reason, Count: 1})
+	}
+	env, err := auditbatcher.SignEnvelope(env, "audit-signer", priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp := postBatch(t, handler, env, payload); resp.Code != http.StatusAccepted {
+		t.Fatalf("encoded checkpoint upload status = %d", resp.Code)
+	}
+
+	// An indivisible 1 MiB payload fits Conductor but exceeds this HTTP limit.
+	large := bytes.Repeat([]byte("x"), conductor.MaxAuditPayloadBytes)
+	env = signedEnvelope(t, "large-span", 2, 2, large, priv)
+	if resp := postBatch(t, handler, env, large); resp.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversize request status = %d", resp.Code)
 	}
 }
 
@@ -464,4 +533,68 @@ func staticResolver(pub ed25519.PublicKey) conductor.SignatureKeyResolver {
 func hashHex(value string) string {
 	sum := sha256.Sum256([]byte(value))
 	return hex.EncodeToString(sum[:])
+}
+
+func TestHandler_RejectsNoncanonicalSignedEnvelope(t *testing.T) {
+	payload := []byte(`{"events":[{"message":"clean audit event"}]}`)
+	for _, tc := range []struct {
+		name, from, to string
+		want           int
+	}{
+		{"canonical", "", "", http.StatusAccepted},
+		{"lone_alias", `"batch_id":`, `"Batch_id":`, http.StatusBadRequest},
+		{"exact_duplicate", `"batch_id":`, `"batch_id":"batch-other","batch_id":`, http.StatusBadRequest},
+		{"folded_collision", `"batch_id":`, `"batch_id":"batch-other","BATCH_ID":`, http.StatusBadRequest},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			handler, store, priv := testHandler(t)
+			body, err := json.Marshal(uploadRequest{Envelope: signedEnvelope(t, "batch-1", 1, 1, payload, priv), Payload: payload})
+			if err != nil {
+				t.Fatal(err)
+			}
+			raw := string(body)
+			if tc.from != "" {
+				if !strings.Contains(raw, tc.from) {
+					t.Fatalf("fixture lacks %s", tc.from)
+				}
+				raw = strings.Replace(raw, tc.from, tc.to, 1)
+			}
+			req := httptest.NewRequestWithContext(context.Background(), http.MethodPost, AuditBatchesPath, strings.NewReader(raw))
+			req.Header.Set("Content-Type", "application/json")
+			resp := httptest.NewRecorder()
+			handler.ServeHTTP(resp, req)
+			if resp.Code != tc.want {
+				t.Fatalf("status = %d body=%s want=%d", resp.Code, resp.Body.String(), tc.want)
+			}
+			_, stored, err := store.Get(context.Background(), "org-test", "fleet-prod", "instance-a", "batch-1")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if stored != (tc.want == http.StatusAccepted) {
+				t.Fatalf("stored = %v after status %d", stored, resp.Code)
+			}
+		})
+	}
+}
+
+type incompleteDLPScanner struct{}
+
+func (incompleteDLPScanner) ScanTextForDLP(context.Context, string) scanner.TextDLPResult {
+	return scanner.TextDLPResult{Incomplete: true}
+}
+
+func TestHandlerIncompleteDLPScanIsInternalError(t *testing.T) {
+	handler, _, priv := testHandler(t)
+	handler.dlpScanner = incompleteDLPScanner{}
+	payload := []byte(`{"events":[{"message":"ordinary"}]}`)
+	env := signedEnvelope(t, "incomplete-scan", 1, 1, payload, priv)
+	resp := postBatch(t, handler, env, payload)
+	if resp.Code != http.StatusInternalServerError || !strings.Contains(resp.Body.String(), scanner.ErrTextDLPIncomplete.Error()) || strings.Contains(resp.Body.String(), ErrDLPRejected.Error()) {
+		t.Fatalf("incomplete scan: status=%d body=%s", resp.Code, resp.Body.String())
+	}
+	// A failed scan must not persist the upload or prevent a later complete scan.
+	handler.dlpScanner = containsDLPScanner("never-match-fixture")
+	if resp := postBatch(t, handler, env, payload); resp.Code != http.StatusAccepted || strings.Contains(resp.Body.String(), `"status":"duplicate"`) {
+		t.Fatalf("retry: status=%d body=%s", resp.Code, resp.Body.String())
+	}
 }

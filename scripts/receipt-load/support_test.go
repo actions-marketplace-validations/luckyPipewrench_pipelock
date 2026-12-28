@@ -16,12 +16,15 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/luckyPipewrench/pipelock/internal/testport"
 )
 
 const fakePrefix = "fake-pipelock-"
@@ -47,6 +50,11 @@ func TestMain(m *testing.M) {
 			fmt.Fprintln(os.Stderr, "lock:", err)
 			os.Exit(2)
 		}
+	}
+	// Proxy restarts reuse their address. Keep both the sink and proxy out
+	// of the range the kernel assigns to outgoing connections.
+	listenTCP = func(ctx context.Context) (net.Listener, error) {
+		return testport.ListenContext(ctx, "127.0.0.1")
 	}
 	code := m.Run()
 	release()
@@ -136,13 +144,20 @@ func fakeMain(behavior string, args []string) int {
 		fmt.Println("GROUP_VALID")
 		return 0
 	case "run":
-		if behavior == "restartfail" {
+		if behavior == "restartfail" || behavior == "auditgap-restartfail" {
 			marker := flagValue(args, "--config") + ".started"
 			file, err := os.OpenFile(filepath.Clean(marker), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 			if err != nil {
 				return 9
 			}
 			_ = file.Close()
+		}
+		if behavior == "noready" {
+			signals := make(chan os.Signal, 1)
+			signal.Notify(signals, syscall.SIGTERM)
+			defer signal.Stop(signals)
+			<-signals
+			return 0
 		}
 		if behavior == "exitfast" {
 			return 9
@@ -155,6 +170,13 @@ func fakeMain(behavior string, args []string) int {
 // fakeRun is a minimal forward proxy: it blocks the synthetic credential and
 // relays everything else, so the harness sees realistic responses.
 func fakeRun(behavior, listen string) int {
+	if behavior == "bundle-malformed" {
+		fmt.Fprintln(os.Stderr, "pipelock: DEGRADED — 1 rule bundle(s) unavailable: community")
+		fmt.Println(`{"level":"error","event":`)
+	}
+	if behavior == "auditgap" || behavior == "auditgap-restartfail" {
+		fmt.Println(`{"level":"error","component":"pipelock","event":"error","error":"event=receipt_channel_broken audit_gap=true verdict=allow phase=outcome layer=outcome failure=other"}`)
+	}
 	transport := &http.Transport{Proxy: nil}
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.Contains(r.URL.RawQuery, "token=") {
@@ -210,6 +232,47 @@ var (
 	errRealBuild error
 )
 
+var realProxySlots = make(chan struct{}, max(1, min(runtime.GOMAXPROCS(0), 4)))
+
+func limitRealProxy(t *testing.T) {
+	t.Helper()
+	realProxySlots <- struct{}{}
+	t.Cleanup(func() { <-realProxySlots })
+}
+
+func TestConcurrentFreePortsAreUnique(t *testing.T) {
+	const count = 128
+	ports := make(chan int, count)
+	errs := make(chan error, count)
+	var wg sync.WaitGroup
+	for range count {
+		wg.Go(func() {
+			port, err := freePort(context.Background())
+			if err != nil {
+				errs <- err
+				return
+			}
+			ports <- port
+		})
+	}
+	wg.Wait()
+	close(ports)
+	close(errs)
+	for err := range errs {
+		t.Error(err)
+	}
+	seen := make(map[int]bool)
+	for port := range ports {
+		if port < 10240 || port >= 32768 {
+			t.Fatalf("freePort returned %d outside [10240, 32768)", port)
+		}
+		if seen[port] {
+			t.Errorf("duplicate port %d", port)
+		}
+		seen[port] = true
+	}
+}
+
 // realPipelock builds the production binary once per test run. Tests that need
 // it are skipped under -short.
 func realPipelock(t *testing.T) string {
@@ -225,6 +288,9 @@ func realPipelock(t *testing.T) string {
 		}
 		realPath = filepath.Join(dir, "pipelock")
 		cmd := exec.CommandContext(context.Background(), "go", "build")
+		if realBuildTags != "" {
+			cmd.Args = append(cmd.Args, "-tags", realBuildTags)
+		}
 		cmd.Args = append(cmd.Args, "-o", realPath, "./cmd/pipelock")
 		cmd.Dir = filepath.Join("..", "..")
 		if out, err := cmd.CombinedOutput(); err != nil {
@@ -235,6 +301,19 @@ func realPipelock(t *testing.T) string {
 		t.Fatal(errRealBuild)
 	}
 	return realPath
+}
+
+// TestRealChildMatchesTestEdition proves the real child is built with this test
+// binary's edition. The conductor subcommand ships only in enterprise builds.
+func TestRealChildMatchesTestEdition(t *testing.T) {
+	out, err := localCommand(context.Background(), realPipelock(t), t.TempDir(), []string{"HOME=" + t.TempDir()}, "--help").CombinedOutput()
+	if err != nil {
+		t.Fatalf("pipelock --help: %v: %s", err, out)
+	}
+	wantEnterprise := realBuildTags == "enterprise"
+	if hasConductor := strings.Contains(string(out), "conductor"); hasConductor != wantEnterprise {
+		t.Fatalf("real child conductor subcommand present=%v, want %v for build tags %q", hasConductor, wantEnterprise, realBuildTags)
+	}
 }
 
 // synthetic recorder -------------------------------------------------------

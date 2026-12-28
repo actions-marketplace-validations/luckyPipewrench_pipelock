@@ -21,15 +21,22 @@ const (
 	AnthropicKeyBodyRegex        = `sk-ant-[a-zA-Z0-9\-_]{20,}`
 	OpenAIKeyBodyRegex           = `sk-proj-[a-zA-Z0-9\-_]{20,}`
 	OpenAIServiceKeyBodyRegex    = `sk-svcacct-[a-zA-Z0-9\-_]{20,}`
+	OpenAIAdminKeyBodyRegex      = `sk-admin-[a-zA-Z0-9\-_]{20,}`
+	// BitcoinWIFRegex follows the mainnet Base58Check lengths documented at
+	// https://en.bitcoin.it/wiki/Wallet_import_format (51 or 52 characters).
+	BitcoinWIFRegex = `(?:5[1-9A-HJ-NP-Za-km-z]{50}|[KL][1-9A-HJ-NP-Za-km-z]{51})`
+	// ExtendedPrivateKeyRegex matches BIP-32/49/84 and SLIP-132 Base58Check
+	// extended private key shapes (xprv/yprv/zprv/tprv/Yprv/Zprv, 111 chars).
+	ExtendedPrivateKeyRegex = `[xyzt]prv[1-9A-HJ-NP-Za-km-z]{107,108}`
 )
 
 // Compiled credential-audience carriers. A zero mask means every scanned
-// surface may earn the allow, which is the Slack-shaped rule. A non-zero mask
+// surface may earn the allow for programmatic custom patterns. A non-zero mask
 // allows only the named headers. Authorization is split by scheme so each
 // provider accepts only the schemes its clients document. Google's Bearer-only
 // rule predates the mask and stays on CredentialAudienceAuthorizationOnly.
 const (
-	CredentialAudienceCarrierAuthorizationBearer uint16 = 1 << iota
+	CredentialAudienceCarrierAuthorizationBearer uint32 = 1 << iota
 	CredentialAudienceCarrierAuthorizationToken
 	CredentialAudienceCarrierAuthorizationBasic
 	CredentialAudienceCarrierPrivateToken
@@ -54,7 +61,9 @@ const (
 	// SAS parameter set. It never widens the JWT's host list, and the JWT
 	// rule never accepts a SAS on its own: the SAS signature is unverifiable
 	// by this proxy, so it is trusted purely because the co-located grant
-	// already proved GitHub issued this exact redirect.
+	// already proved GitHub issued this exact redirect. Attestation bundles
+	// and Actions results carry no JWT; they instead require their exact
+	// compiled storage accounts and paths.
 	CredentialAudienceCarrierReleaseGrantSAS
 	// CredentialAudienceCarrierRegistryBasic is the package-registry rule:
 	// Authorization Basic, https only, at a CredentialAudienceRegistryHosts
@@ -67,6 +76,19 @@ const (
 	// only, at a CredentialAudienceRegistryHosts host, and only when the
 	// bearer value is a registry JWT whose audience is that host.
 	CredentialAudienceCarrierRegistryBearer
+	CredentialAudienceCarrierXAPIKey
+	CredentialAudienceCarrierAPIKey
+	CredentialAudienceCarrierGoogleAPIKey
+	CredentialAudienceCarrierAuthorizationBot
+	CredentialAudienceCarrierAPIKeyQuery
+	// CredentialAudienceCarrierDiscordGateway accepts only d.token in a
+	// validated client Identify (op 2) or Resume (op 6) JSON frame over WSS.
+	// https://docs.discord.com/developers/events/gateway-events
+	CredentialAudienceCarrierDiscordGateway
+	// CredentialAudienceCarrierSignInBearer accepts a provider sign-in JWT
+	// only as the whole HTTPS Authorization bearer at its compiled API route;
+	// see scanner.signInBearerRoutes for the provider contracts.
+	CredentialAudienceCarrierSignInBearer
 )
 
 // githubTokenAudienceMask is the GitHub carriers: Authorization with the
@@ -113,10 +135,21 @@ var githubDownloadGrantAudienceHosts = []string{"release-assets.githubuserconten
 const GitHubDownloadGrantIssuer = "github.com"
 
 // gitlabTokenAudienceMask is the documented GitLab access-token carriers:
-// PRIVATE-TOKEN and Authorization Bearer for the API on any path, and
+// PRIVATE-TOKEN and Authorization Bearer on the public /api/v4 API, and
 // Authorization Basic (oauth2:<token>) through the git rule, which limits it
 // to git transport paths on the same host. Job tokens use JOB-TOKEN only.
 const gitlabTokenAudienceMask = CredentialAudienceCarrierPrivateToken | CredentialAudienceCarrierAuthorizationBearer | CredentialAudienceCarrierGitBasic
+
+// bedrockShortTermKeyRegex is the short-term Bedrock key shape AWS publishes.
+// The fixed preamble is split so the registry does not hold one long
+// credential-shaped literal. The variable class includes a literal backslash,
+// matching the published pattern.
+const bedrockShortTermKeyRegex = `(?-i:bedrock-api-key-` +
+	`YmVkcm9j` + `ay5hbWF6` + `b25hd3Mu` + `Y29tLz9B` +
+	`Y3Rpb249` + `Q2FsbFdp` + `dGhCZWFy` + `ZXJUb2tl` +
+	`biZYLUFt` + `ei1BbGdv` + `cml0aG09` + `QVdTNC1I` +
+	`TUFDLVNI` + `QTI1NiZY` + `LUFtei1D` + `cmVkZW50` +
+	`aWFsP` + `)[A-Za-z0-9\\]+={0,2}`
 
 // defaultDLPPatternSet is the canonical shipped DLP pattern registry.
 // Defaults, generated presets, and drift tests read from this list instead of
@@ -129,29 +162,36 @@ var defaultDLPPatternSet = []DLPPattern{
 	// separators match the credential body without this boundary because their
 	// adjacency is manufactured rather than present in the source text.
 	// Do not add a length floor: these provider formats are opaque.
-	// Source: https://platform.claude.com/docs/en/api/overview
-	{Name: "Anthropic API Key", Regex: ProviderKeyLeftBoundaryRegex + AnthropicKeyBodyRegex, Severity: SeverityCritical, CredentialAudienceHosts: []string{"*.anthropic.com"}},
+	// Source: https://platform.claude.com/docs/en/api/overview (X-Api-Key)
+	// https://docs.claude.com/en/api/openai-sdk (OpenAI SDK, Bearer, /v1)
+	// Claude Code 2.1.310: docs/security/claude-code-credentials.md (exact routes/carriers).
+	{Name: "Anthropic API Key", Regex: ProviderKeyLeftBoundaryRegex + AnthropicKeyBodyRegex, Severity: SeverityCritical, CredentialAudienceHosts: []string{"api.anthropic.com", "platform.claude.com", "mcp-proxy.anthropic.com"}, CredentialAudienceCarrierMask: CredentialAudienceCarrierXAPIKey | CredentialAudienceCarrierAuthorizationBearer},
 	// Source: https://developers.openai.com/api/reference/overview
-	{Name: "OpenAI API Key", Regex: ProviderKeyLeftBoundaryRegex + OpenAIKeyBodyRegex, Severity: SeverityCritical, CredentialAudienceHosts: []string{"*.openai.com"}},
+	{Name: "OpenAI API Key", Regex: ProviderKeyLeftBoundaryRegex + OpenAIKeyBodyRegex, Severity: SeverityCritical, CredentialAudienceHosts: []string{"api.openai.com"}, CredentialAudienceCarrierMask: CredentialAudienceCarrierAuthorizationBearer},
 	// Source: https://developers.openai.com/api/reference/overview
-	{Name: "OpenAI Service Key", Regex: ProviderKeyLeftBoundaryRegex + OpenAIServiceKeyBodyRegex, Severity: SeverityCritical, CredentialAudienceHosts: []string{"*.openai.com"}},
+	{Name: "OpenAI Service Key", Regex: ProviderKeyLeftBoundaryRegex + OpenAIServiceKeyBodyRegex, Severity: SeverityCritical, CredentialAudienceHosts: []string{"api.openai.com"}, CredentialAudienceCarrierMask: CredentialAudienceCarrierAuthorizationBearer},
+	// Admin keys call the organization endpoints under the same /v1 root.
+	// OpenAI publishes the sk-admin- prefix but no body alphabet, so the body
+	// follows the sibling key classes.
+	// Source: https://github.com/openai/openai-openapi (AdminApiKey).
+	{Name: "OpenAI Admin Key", Regex: ProviderKeyLeftBoundaryRegex + OpenAIAdminKeyBodyRegex, Severity: SeverityCritical, CredentialAudienceHosts: []string{"api.openai.com"}, CredentialAudienceCarrierMask: CredentialAudienceCarrierAuthorizationBearer},
 	// Fireworks API keys use an "fw_" prefix with a 22-character
 	// alphanumeric suffix. Keep the trailing word boundary so longer
 	// opaque base64-ish IDs do not match a 22-character prefix.
 	// Source: unverified, current binding carried from defaults.
 	// Publisher documentation: https://docs.fireworks.ai/api-reference/authentication
-	{Name: "Fireworks API Key", Regex: `fw_[A-Za-z0-9]{22}\b`, Severity: SeverityCritical, CredentialAudienceHosts: []string{"*.fireworks.ai"}},
+	{Name: "Fireworks API Key", Regex: `fw_[A-Za-z0-9]{22}\b`, Severity: SeverityCritical, CredentialAudienceHosts: []string{"api.fireworks.ai"}, CredentialAudienceCarrierMask: CredentialAudienceCarrierAuthorizationBearer},
 	// OpenRouter keys are "sk-or-v1-" + a hex token. Keep the suffix
 	// hex-only: allowing hyphens, underscores, or arbitrary letters lets
 	// the pattern match ordinary prose/slugs after the prefix.
 	// Source: https://openrouter.ai/docs/api_reference/overview
-	{Name: "LLM Router API Key", Regex: `sk-or-v1-[A-Fa-f0-9]{20,}\b`, Severity: SeverityCritical, CredentialAudienceHosts: []string{"*.openrouter.ai"}},
+	{Name: "LLM Router API Key", Regex: `sk-or-v1-[A-Fa-f0-9]{20,}\b`, Severity: SeverityCritical, CredentialAudienceHosts: []string{"openrouter.ai"}, CredentialAudienceCarrierMask: CredentialAudienceCarrierAuthorizationBearer},
 	// Source: https://docs.perplexity.ai/docs/getting-started/quickstart
-	{Name: "Answer Engine API Key", Regex: `pplx-[A-Za-z0-9]{20,}\b`, Severity: SeverityCritical, CredentialAudienceHosts: []string{"*.perplexity.ai"}},
+	{Name: "Answer Engine API Key", Regex: `pplx-[A-Za-z0-9]{20,}\b`, Severity: SeverityCritical, CredentialAudienceHosts: []string{"api.perplexity.ai"}, CredentialAudienceCarrierMask: CredentialAudienceCarrierAuthorizationBearer},
 	// Source: https://docs.tavily.com/documentation/quickstart
-	{Name: "Web Research API Key", Regex: `tvly-[A-Za-z0-9]{20,}\b`, Severity: SeverityCritical, CredentialAudienceHosts: []string{"*.tavily.com"}},
+	{Name: "Web Research API Key", Regex: `tvly-[A-Za-z0-9]{20,}\b`, Severity: SeverityCritical, CredentialAudienceHosts: []string{"api.tavily.com"}, CredentialAudienceCarrierMask: CredentialAudienceCarrierAuthorizationBearer},
 	// Source: https://cloud.google.com/docs/authentication/api-keys
-	{Name: "Google API Key", Regex: `AIza[0-9A-Za-z\-_]{35}\b`, Severity: SeverityHigh, CredentialAudienceHosts: []string{"*.googleapis.com"}},
+	{Name: "Google API Key", Regex: `AIza[0-9A-Za-z\-_]{35}\b`, Severity: SeverityHigh, CredentialAudienceHosts: []string{"generativelanguage.googleapis.com", "language.googleapis.com", "translation.googleapis.com", "maps.googleapis.com"}, CredentialAudienceCarrierMask: CredentialAudienceCarrierGoogleAPIKey | CredentialAudienceCarrierAPIKeyQuery},
 	{Name: "Google OAuth Client Secret", Regex: `GOCSPX-[A-Za-z0-9_\-]{28,}`, Severity: SeverityCritical},
 	// Stripe keys use underscores (sk_test_) or hyphens (sk-test-) depending on version.
 	{Name: "Stripe Key", Regex: `[sr]k[-_](live|test)[-_][a-zA-Z0-9]{20,}`, Severity: SeverityCritical},
@@ -165,10 +205,12 @@ var defaultDLPPatternSet = []DLPPattern{
 	// the other short prefixes do not start matching dotted prose.
 	// Source: https://github.blog/changelog/2026-05-15-github-app-installation-tokens-per-request-override-header/
 	// GitHub REST authentication sends the token in Authorization as Bearer or
-	// token. Release-asset upload uses the same header on uploads.github.com.
+	// token. Release-asset and attachment uploads use the same header on
+	// uploads.github.com.
 	// github.com itself is git, not the API host, and is not an audience.
 	// Sources: https://docs.github.com/en/rest/authentication/authenticating-to-the-rest-api
 	// https://docs.github.com/en/rest/releases/assets
+	// https://github.com/cli/cli/blob/v2.106.0/internal/attachments/client.go
 	// RubyGems publishes Authorization Bearer (":github: Bearer TOKEN").
 	// The install form also puts the token in the URL userinfo; that stays
 	// blocked because a credential in the URL is a different carrier.
@@ -226,7 +268,18 @@ var defaultDLPPatternSet = []DLPPattern{
 	// Anchored to common config key names to reduce FPs on arbitrary base64.
 	// Separator class handles YAML (: ), env (=), JSON (":"), and quoted formats.
 	{Name: "AWS Secret Key", Regex: `(?:aws_secret_access_key|AWS_SECRET_ACCESS_KEY|secret.?access.?key|SecretAccessKey)\s*["'=:\s]{1,5}\s*[A-Za-z0-9/+=]{40}`, Severity: SeverityCritical},
-	{Name: "Google OAuth Token", Regex: `ya29\.[a-zA-Z0-9_-]{20,}`, Severity: SeverityCritical, CredentialAudienceHosts: []string{"*.googleapis.com"}, CredentialAudienceAuthorizationOnly: true},
+	// Amazon Bedrock long-term keys start with ABSK plus the base64 of
+	// BedrockAPIKey-. Short-term keys start with bedrock-api-key- plus a
+	// fixed base64 preamble. Both prefixes are case-sensitive. Endpoints
+	// are regional, so neither pattern has a compiled audience.
+	// Source: https://aws.amazon.com/blogs/security/securing-amazon-bedrock-api-keys-best-practices-for-implementation-and-management/
+	{Name: "Amazon Bedrock Long-Term API Key", Regex: `(?-i:ABSKQmVkcm9ja0FQSUtleS)[A-Za-z0-9+/]+={0,2}`, Severity: SeverityCritical},
+	{Name: "Amazon Bedrock Short-Term API Key", Regex: bedrockShortTermKeyRegex, Severity: SeverityCritical},
+	// Exact API authorities only: googleapis.com also serves user content.
+	// OAuth bearer carriage stays restricted to Authorization and API routes.
+	// Source: https://developers.google.com/identity/protocols/oauth2/web-server#callinganapi
+	// Source: https://docs.cloud.google.com/docs/security/compliance/deploy-antigravity-us-public-sector#disable_optional_apis
+	{Name: "Google OAuth Token", Regex: `ya29\.[a-zA-Z0-9_-]{20,}`, Severity: SeverityCritical, CredentialAudienceHosts: []string{"gmail.googleapis.com", "www.googleapis.com", "storage.googleapis.com", "cloudcode-pa.googleapis.com", "daily-cloudcode-pa.googleapis.com", "aicode.googleapis.com", "play.googleapis.com"}, CredentialAudienceAuthorizationOnly: true},
 	// GCP service-account JSON private_key_id. The "service_account"
 	// type marker is already an always-on CORE pattern (see
 	// scanner/core.go), so it is deliberately NOT duplicated here;
@@ -252,7 +305,7 @@ var defaultDLPPatternSet = []DLPPattern{
 	// attestations API bundle_url is a different SAS with no JWT, on the
 	// exact storage accounts named in credential_audience.go
 	// (attestationBundleSASAllowed). GitHub Actions job logs and artifacts
-	// redirect to the productionresultssa0-19 accounts GitHub lists in its meta
+	// redirect to the exact results accounts GitHub lists in its meta
 	// API (actionsResultsSASAllowed). The pattern host list stays the release
 	// host; the bundle and results accounts are not a second config audience.
 	// Source: https://learn.microsoft.com/en-us/rest/api/storageservices/create-account-sas
@@ -263,18 +316,29 @@ var defaultDLPPatternSet = []DLPPattern{
 	// Slack's hosted MCP server accepts user tokens at https://mcp.slack.com/mcp.
 	// Those user tokens share the Slack Token pattern with bot and legacy token
 	// forms, so the compiled audience remains pattern-scoped: every xox* token is
-	// allowed only to these two exact Slack-owned authorities. A Socket Mode
-	// client opens its gateway on
-	// the pre-authenticated wss:// URL returned by apps.connections.open, which
+	// allowed only at the documented routes on these Slack-owned authorities.
+	// Private-file downloads have an additional HTTPS GET and Bearer requirement.
+	// A Socket Mode client opens its gateway on the pre-authenticated wss://
+	// URL returned by apps.connections.open, which
 	// carries its own ticket, so no token is re-presented to that subdomain and
 	// it is deliberately not an audience host.
 	// Sources: https://docs.slack.dev/apis/web-api/
 	// https://docs.slack.dev/ai/slack-mcp-server/
-	{Name: "Slack Token", Regex: `xox[bpras]-[0-9a-zA-Z-]{15,}`, Severity: SeverityCritical, CredentialAudienceHosts: []string{"slack.com", "mcp.slack.com"}},
+	// https://docs.slack.dev/messaging/working-with-files/
+	{Name: "Slack Token", Regex: `xox[bpras]-[0-9a-zA-Z-]{15,}`, Severity: SeverityCritical, CredentialAudienceHosts: []string{"slack.com", "mcp.slack.com", "files.slack.com"}, CredentialAudienceCarrierMask: CredentialAudienceCarrierAuthorizationBearer},
 	// The app-level token authenticates apps.connections.open, also on
 	// https://slack.com/api/..., so it shares the exact-host audience.
 	// Source: https://docs.slack.dev/reference/methods/apps.connections.open/
-	{Name: "Slack App Token", Regex: `xapp-[0-9]+-[A-Za-z0-9_]+-[0-9]+-[a-f0-9]+`, Severity: SeverityCritical, CredentialAudienceHosts: []string{"slack.com"}},
+	// https://docs.slack.dev/authentication/tokens/
+	{Name: "Slack App Token", Regex: `xapp-[0-9]+-[A-Za-z0-9_]+-[0-9]+-[a-f0-9]+`, Severity: SeverityCritical, CredentialAudienceHosts: []string{"slack.com"}, CredentialAudienceCarrierMask: CredentialAudienceCarrierAuthorizationBearer},
+	// Token rotation issues a single-use refresh token beside each access
+	// token. It travels in a form body to oauth.v2.access, which no compiled
+	// carrier covers, so it has no audience.
+	// Source: https://docs.slack.dev/authentication/using-token-rotation/
+	{Name: "Slack Refresh Token", Regex: `xoxe-[0-9a-zA-Z-]{15,}`, Severity: SeverityCritical},
+	// Workflow tokens are short-lived bot tokens for the same Web API.
+	// Source: https://docs.slack.dev/authentication/tokens/
+	{Name: "Slack Workflow Token", Regex: `xwfp-[0-9a-zA-Z-]{15,}`, Severity: SeverityCritical, CredentialAudienceHosts: []string{"slack.com"}, CredentialAudienceCarrierMask: CredentialAudienceCarrierAuthorizationBearer},
 	// The first segment is base64 of a snowflake user ID, which is
 	// structurally an UPPERCASE M or N; the bot-token form is three
 	// dot-separated base64url parts, the mfa form is "mfa." + 84 chars.
@@ -284,7 +348,7 @@ var defaultDLPPatternSet = []DLPPattern{
 	// natural-language prose collapses into the 3-part dotted shape (a real
 	// false positive). (?-i:...) pins the structural anchor to uppercase.
 	// Source: https://docs.discord.com/developers/reference
-	{Name: "Discord Bot Token", Regex: `(?:(?-i:[MN])[A-Za-z0-9]{23,}\.[A-Za-z0-9\-_]{6}\.[A-Za-z0-9\-_]{27,}|(?-i:mfa\.)[A-Za-z0-9\-_]{84,})`, Severity: SeverityCritical, CredentialAudienceHosts: []string{"discord.com", "gateway.discord.gg"}},
+	{Name: "Discord Bot Token", Regex: `(?:(?-i:[MN])[A-Za-z0-9]{23,}\.[A-Za-z0-9\-_]{6}\.[A-Za-z0-9\-_]{27,}|(?-i:mfa\.)[A-Za-z0-9\-_]{84,})`, Severity: SeverityCritical, CredentialAudienceHosts: []string{"discord.com", "gateway.discord.gg"}, CredentialAudienceCarrierMask: CredentialAudienceCarrierAuthorizationBot | CredentialAudienceCarrierDiscordGateway},
 
 	// Communication service keys
 	// Twilio API Key SIDs are an "SK" prefix + exactly 32 hex chars
@@ -320,37 +384,77 @@ var defaultDLPPatternSet = []DLPPattern{
 	// bounded alphanumeric suffix. Keep the boundary so longer
 	// opaque IDs do not match a valid token prefix.
 	// Source: https://huggingface.co/docs/hub/security-tokens
-	{Name: "Hugging Face Token", Regex: `hf_[A-Za-z0-9]{34,37}\b`, Severity: SeverityCritical, CredentialAudienceHosts: []string{"*.huggingface.co"}},
+	{Name: "Hugging Face Token", Regex: `hf_[A-Za-z0-9]{34,37}\b`, Severity: SeverityCritical, CredentialAudienceHosts: []string{"huggingface.co", "router.huggingface.co"}, CredentialAudienceCarrierMask: CredentialAudienceCarrierAuthorizationBearer},
 	// Databricks personal access tokens use a 32-character hex suffix.
+	// Workspace-specific hosts require operator policy; no wildcard audience.
 	// Keep this narrow: the previous lowercase-alphanumeric suffix
 	// produced false positives on base64 image payloads.
 	// Source: https://docs.databricks.com/aws/en/dev-tools/auth/pat
-	{Name: "Databricks Token", Regex: `dapi[0-9a-f]{32,}\b`, Severity: SeverityCritical, CredentialAudienceHosts: []string{"*.databricks.com"}},
+	{Name: "Databricks Token", Regex: `dapi[0-9a-f]{32,}\b`, Severity: SeverityCritical},
 	// Replicate API tokens use an "r8_" prefix with a 40-character
 	// hex suffix. The previous broad alphanumeric suffix was the same
 	// short-prefix FP shape as Fireworks and Databricks.
 	// Source: unverified, current binding carried from defaults.
 	// Publisher documentation: https://replicate.com/docs/topics/authentication
-	{Name: "Replicate API Token", Regex: `r8_[a-f0-9]{40}\b`, Severity: SeverityCritical, CredentialAudienceHosts: []string{"*.replicate.com"}},
-	// Source: unverified, current binding carried from defaults.
-	// Publisher documentation: https://docs.together.ai/docs/authentication
-	{Name: "Together AI Key", Regex: `tok_[a-z0-9]{40,}\b`, Severity: SeverityCritical, CredentialAudienceHosts: []string{"*.together.ai"}},
+	{Name: "Replicate API Token", Regex: `r8_[a-f0-9]{40}\b`, Severity: SeverityCritical, CredentialAudienceHosts: []string{"api.replicate.com"}, CredentialAudienceCarrierMask: CredentialAudienceCarrierAuthorizationBearer},
+	// Together AI keys carry a "tgp_v1_" prefix and a base64url suffix; the
+	// publisher CLI redacts them by the "tgp_" prefix:
+	// https://github.com/togethercomputer/together-py/blob/main/src/together/lib/cli/_track_cli.py
+	// Published keys carry a 43-character suffix (32 bytes, unpadded). The
+	// earlier "tok_" shape had no publisher source and, matched
+	// case-insensitively, fired on Google OAuth access tokens whose base64url
+	// body happened to contain "Tok_" followed by 40 alphanumerics.
+	// https://docs.together.ai/docs/quickstart documents api.together.ai.
+	// The publisher SDK uses api.together.xyz/v1:
+	// https://github.com/togethercomputer/together-python/blob/807b79024fdcc4c3d37f49cc65b8d885322ae6b4/src/together/constants.py
+	{Name: "Together AI Key", Regex: `tgp_v1_[A-Za-z0-9_-]{40,}`, Severity: SeverityCritical, CredentialAudienceHosts: []string{"api.together.ai", "api.together.xyz"}, CredentialAudienceCarrierMask: CredentialAudienceCarrierAuthorizationBearer},
 	// Pinecone API keys: "pcsk_" prefix followed by alphanumeric.
 	// Source: https://docs.pinecone.io/guides/get-started/authentication
-	{Name: "Pinecone API Key", Regex: `pcsk_[a-zA-Z0-9]{36,}\b`, Severity: SeverityCritical, CredentialAudienceHosts: []string{"*.pinecone.io"}},
+	{Name: "Pinecone API Key", Regex: `pcsk_[a-zA-Z0-9]{36,}\b`, Severity: SeverityCritical, CredentialAudienceHosts: []string{"api.pinecone.io"}, CredentialAudienceCarrierMask: CredentialAudienceCarrierAPIKey},
 	// Groq inference API keys: "gsk_" prefix, 48+ alphanumeric chars.
 	// Source: https://console.groq.com/docs/api-keys
-	{Name: "Groq API Key", Regex: `gsk_[a-zA-Z0-9]{48,}\b`, Severity: SeverityCritical, CredentialAudienceHosts: []string{"*.groq.com"}},
+	{Name: "Groq API Key", Regex: `gsk_[a-zA-Z0-9]{48,}\b`, Severity: SeverityCritical, CredentialAudienceHosts: []string{"api.groq.com"}, CredentialAudienceCarrierMask: CredentialAudienceCarrierAuthorizationBearer},
 	// xAI (Grok) API keys: "xai-" prefix, 80+ chars including hyphens.
 	// Source: https://docs.x.ai/docs/api-reference
-	{Name: "xAI API Key", Regex: `xai-[a-zA-Z0-9\-_]{80,}\b`, Severity: SeverityCritical, CredentialAudienceHosts: []string{"*.x.ai"}},
+	{Name: "xAI API Key", Regex: `xai-[a-zA-Z0-9\-_]{80,}\b`, Severity: SeverityCritical, CredentialAudienceHosts: []string{"api.x.ai"}, CredentialAudienceCarrierMask: CredentialAudienceCarrierAuthorizationBearer},
 
 	// Infrastructure and platform tokens
 	// DigitalOcean personal access tokens: 64 hex chars after prefix.
 	{Name: "DigitalOcean Token", Regex: `dop_v1_[a-f0-9]{64}`, Severity: SeverityCritical},
-	// Vault 1.10+ service tokens use hvs. plus 24+ random chars.
+	// Heroku OAuth access tokens are 65 characters and prefixed with HRKU-.
+	// The prefix is case-sensitive. Heroku publishes no alphabet; the published
+	// 65-character example uses letters, digits, and an underscore, so the
+	// body takes the base64url set, exactly 60 characters after the prefix. The same page also
+	// shows the prefix on a UUID, which tokens issued before the longer form
+	// keep until regenerated. The Platform API takes the token as an
+	// Authorization bearer at api.heroku.com, which is the compiled audience.
+	// id.heroku.com issues tokens and is not sent one as a bearer.
+	// Sources: https://devcenter.heroku.com/articles/oauth
+	// https://devcenter.heroku.com/articles/platform-api-reference
+	{Name: "Heroku OAuth Token", Regex: `(?-i:HRKU-)(?:[A-Za-z0-9_-]{60}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})`, Severity: SeverityCritical, CredentialAudienceHosts: []string{"api.heroku.com"}, CredentialAudienceGitHosts: []string{"git.heroku.com"}, CredentialAudienceCarrierMask: CredentialAudienceCarrierAuthorizationBearer | CredentialAudienceCarrierGitBasic},
+	// Doppler publishes each token kind and a 40-44 character alphanumeric
+	// payload. Service tokens may also carry a 2-35 character config name.
+	// No word boundary on either side: a letter or digit glued before or
+	// after the token must not hide it.
+	// Source: https://docs.doppler.com/reference/auth-token-formats
+	{Name: "Doppler Token", Regex: `dp\.(?:(?:ct|pt|sa|said|scim|audit)\.|st\.(?:[a-z0-9_-]{2,35}\.)?)[A-Za-z0-9]{40,44}`, Severity: SeverityCritical, CredentialAudienceHosts: []string{"api.doppler.com"}, CredentialAudienceCarrierMask: CredentialAudienceCarrierAuthorizationBearer},
+	// 1Password displays A3, a six-character account identifier, and 26
+	// secret characters. The Emergency Kit and the support page group the
+	// secret as 6-5-5-5-5. Section 3.2's example groups it as 11-5-5-5.
+	// Hyphens are display separators. No word boundary on either side: a
+	// glued letter or digit must not hide the key.
+	// Sources: https://support.1password.com/secret-key-security/
+	// https://agilebits.github.io/security-design/1Password_Security_Design.pdf
+	{Name: "1Password Secret Key", Regex: `A3-[A-Z0-9]{6}-(?:[A-Z0-9]{11}(?:-[A-Z0-9]{5}){3}|[A-Z0-9]{6}(?:-[A-Z0-9]{5}){4})`, Severity: SeverityCritical},
+	// Vault 1.10+ service tokens use hvs. plus 24 or more random characters.
+	// Vault publishes the prefixes and a 24-character minimum, and no
+	// alphabet. The body takes the base64url set with no trailing word
+	// boundary: a boundary would keep only the alphanumeric prefix when a
+	// hyphen follows, and miss the token when an underscore does. The service
+	// prefix stays case-insensitive. Batch (hvb.) and recovery (hvr.) prefixes
+	// stay case-sensitive. Vault is self-hosted, so there is no compiled audience.
 	// Source: https://developer.hashicorp.com/vault/docs/concepts/tokens#token-prefixes
-	{Name: "HashiCorp Vault Token", Regex: `hvs\.[A-Za-z0-9]{24,}\b`, Severity: SeverityCritical},
+	{Name: "HashiCorp Vault Token", Regex: `(?:(?-i:hv[br]\.)[A-Za-z0-9_-]{24,}|hvs\.[A-Za-z0-9_-]{24,})`, Severity: SeverityCritical},
 	{Name: "Vercel Token", Regex: `(?:vercel|vc[piark])_[a-zA-Z0-9]{24,}\b`, Severity: SeverityCritical},
 	// Supabase secret keys use sb_secret_<22-char-random>_<8-char-checksum>.
 	// Both suffix parts are base64url; the final checksum char may be '-',
@@ -360,12 +464,10 @@ var defaultDLPPatternSet = []DLPPattern{
 
 	// Package registry tokens
 	{Name: "npm Token", Regex: `npm_[A-Za-z0-9]{36,}\b`, Severity: SeverityCritical},
-	// PyPI API tokens are long base64url payloads with a stable
-	// "pypi-AgE" prefix (v2 macaroon, empty location). If PyPI
-	// rotates macaroon format or version, this regex MUST be updated:
-	// current shape is intentionally precise over future-proof.
-	// Source: https://pypi.org/help/#apitoken
-	{Name: "PyPI Token", Regex: `pypi-AgE[A-Za-z0-9_-]{90,}`, Severity: SeverityCritical},
+	// PyPI documents a base64url macaroon of at least 85 characters after
+	// pypi-. Its serialized version/location bytes need not start with AgE.
+	// Source: https://docs.pypi.org/api/secrets/#detecting-the-pypi-secret-format
+	{Name: "PyPI Token", Regex: `pypi-[A-Za-z0-9_-]{85,}`, Severity: SeverityCritical},
 
 	// Developer platform tokens
 	// Linear documents lin_api_ as the personal API key prefix; keep the
@@ -373,12 +475,20 @@ var defaultDLPPatternSet = []DLPPattern{
 	// Source: https://linear.app/changelog/2021-08-19-github-secret-scanning
 	{Name: "Linear API Key", Regex: `lin_api_[A-Za-z0-9]{40,}\b`, Severity: SeverityHigh},
 	{Name: "Notion API Key", Regex: `ntn_[a-zA-Z0-9]{40,}\b`, Severity: SeverityHigh},
-	// Sentry CLI documents sntrys_ auth tokens; keep the existing
-	// length floor but require a token boundary.
-	// Source: https://docs.sentry.dev/cli/configuration/
-	{Name: "Sentry Auth Token", Regex: `sntrys_[A-Za-z0-9]{40,}\b`, Severity: SeverityHigh},
+	// Personal tokens are sntryu_ plus 64 hex characters. Organization
+	// tokens are a base64 payload, an underscore, and a 43-character
+	// unpadded base64 secret. The previous sntrys_ alphanumeric form
+	// remains an alternative.
+	// Source: https://docs.sentry.io/security-legal-pii/security/token-formats/
+	{Name: "Sentry Auth Token", Regex: `sntryu_[a-f0-9]{64}|sntrys_(?:[A-Za-z0-9+/=]+_[A-Za-z0-9+/]{43}|[A-Za-z0-9]{40,}\b)`, Severity: SeverityHigh},
 
 	// Cryptographic material
+	// age X25519 identities encode 32 bytes in Bech32: 52 data characters
+	// plus six checksum characters, after the HRP and separator. Detect the
+	// shape without rejecting a damaged checksum. No word boundary on either
+	// side: a glued letter or digit must not hide the identity.
+	// Source: https://c2sp.org/age#the-x25519-recipient-type
+	{Name: "age Secret Key", Regex: `AGE-SECRET-KEY-1[QPZRY9X8GF2TVDW0S3JN54KHCE6MUA7L]{58}`, Severity: SeverityCritical},
 	// PGP + optional trailing BLOCK keep DLP detection aligned with
 	// the ssh-private-key redaction class (which covers PGP/BLOCK).
 	{Name: "Private Key Header", Regex: `-----BEGIN\s+(RSA\s+|EC\s+|DSA\s+|OPENSSH\s+|PGP\s+)?PRIVATE\s+KEY(\s+BLOCK)?-----`, Severity: SeverityCritical},
@@ -390,15 +500,15 @@ var defaultDLPPatternSet = []DLPPattern{
 	// "ey..."-ish fragments tripped it. Keep only narrow, case-sensitive
 	// JSON-object prefixes so the precision fix does not drop compact
 	// JWTs serialized with whitespace.
-	{Name: "JWT Token", Regex: `(?:(?-i:ey[JA])[a-zA-Z0-9_\-=]{7,}|(?-i:ew[ok0])[a-zA-Z0-9_\-=]{7,})\.(?:(?-i:ey[JA])[a-zA-Z0-9_\-=]{7,}|(?-i:ew[ok0])[a-zA-Z0-9_\-=]{7,}|(?-i:e30=?))\.[a-zA-Z0-9_\-=]{10,}`, Severity: SeverityHigh, CredentialAudienceHosts: githubDownloadGrantAudienceHosts, CredentialAudienceRegistryHosts: githubRegistryHosts, CredentialAudienceCarrierMask: CredentialAudienceCarrierURLQuery | CredentialAudienceCarrierRegistryBearer | CredentialAudienceCarrierRegistryBasic},
+	{Name: "JWT Token", Regex: `(?:(?-i:ey[JA])[a-zA-Z0-9_\-=]{7,}|(?-i:ew[ok0])[a-zA-Z0-9_\-=]{7,})\.(?:(?-i:ey[JA])[a-zA-Z0-9_\-=]{7,}|(?-i:ew[ok0])[a-zA-Z0-9_\-=]{7,}|(?-i:e30=?))\.[a-zA-Z0-9_\-=]{10,}`, Severity: SeverityHigh, CredentialAudienceHosts: githubDownloadGrantAudienceHosts, CredentialAudienceRegistryHosts: githubRegistryHosts, CredentialAudienceCarrierMask: CredentialAudienceCarrierURLQuery | CredentialAudienceCarrierRegistryBearer | CredentialAudienceCarrierRegistryBasic | CredentialAudienceCarrierSignInBearer},
 
 	// Cryptocurrency private keys
 	// Bitcoin WIF: base58check. Uncompressed (5 + 50 base58 = 51 chars) or
 	// compressed (K/L + 51 base58 = 52 chars). Mainnet only; testnet deferred.
-	{Name: "Bitcoin WIF Private Key", Regex: `(?:5[1-9A-HJ-NP-Za-km-z]{50}|[KL][1-9A-HJ-NP-Za-km-z]{51})`, Severity: SeverityCritical, Validator: ValidatorWIF},
-	// Extended private keys (BIP-32/49/84): xprv/yprv/zprv (mainnet) + tprv (testnet).
-	// 111 total chars, base58check encoded.
-	{Name: "Extended Private Key", Regex: `[xyzt]prv[1-9A-HJ-NP-Za-km-z]{107,108}`, Severity: SeverityCritical},
+	{Name: "Bitcoin WIF Private Key", Regex: BitcoinWIFRegex, Severity: SeverityCritical, Validator: ValidatorWIF},
+	// Extended private keys (BIP-32/49/84 and SLIP-132): xprv/yprv/zprv/Yprv/Zprv (mainnet) + tprv (testnet).
+	// 111 total chars, 78-byte payload + 4-byte SHA-256d Base58Check encoded.
+	{Name: "Extended Private Key", Regex: ExtendedPrivateKeyRegex, Severity: SeverityCritical, Validator: ValidatorXprv},
 	// Ethereum/EVM private keys: 0x-prefixed 64-char hex (256-bit).
 	// Requires 0x to avoid SHA-256 hash false positives. (?i) auto-prefix covers 0X.
 	{Name: "Ethereum Private Key", Regex: `0x[0-9a-f]{64}\b`, Severity: SeverityCritical},
@@ -474,7 +584,7 @@ var defaultDLPPatternSet = []DLPPattern{
 	// Luhn + issuer check drops ~95% of random matches. mod-97 drops ~99%
 	// of random IBAN-format matches. ABA is not in defaults due to high FP
 	// rate; users can add it via config with validator: "aba".
-	{Name: "Credit Card Number", Regex: jsonnumber.ShippedCardPattern, Severity: SeverityMedium, Validator: ValidatorLuhn},
+	{Name: "Credit Card Number", Regex: jsonnumber.ShippedCardPattern, Severity: SeverityMedium, Validator: ValidatorLuhn, BuiltInCreditCard: true},
 	{Name: "IBAN", Regex: `\b[A-Z]{2}\d{2}[A-Z0-9]{11,30}\b`, Severity: SeverityMedium, Validator: ValidatorMod97},
 }
 
@@ -599,11 +709,26 @@ func builtInAudiencePattern(name string) (DLPPattern, bool) {
 	return DLPPattern{}, false
 }
 
+// sameBuiltInCardPattern reports whether a and b both specify the built-in
+// Credit Card Number detector using either the current or legacy shipped
+// pattern spelling. On this binary both compile to the same candidate engine.
+func sameBuiltInCardPattern(a, b DLPPattern) bool {
+	return a.Name == "Credit Card Number" &&
+		b.Name == "Credit Card Number" &&
+		a.Validator == ValidatorLuhn &&
+		b.Validator == ValidatorLuhn &&
+		jsonnumber.IsShippedCardPattern(a.Regex) &&
+		jsonnumber.IsShippedCardPattern(b.Regex)
+}
+
 // changedFromBuiltIn names the identity fields in which a same-name pattern
 // differs from the shipped one: the fields whose change costs the pattern its
 // compiled credential audience.
 func changedFromBuiltIn(p, builtIn DLPPattern) []string {
 	var changed []string
+	if len(p.Keywords) > 0 || p.KeywordWindow != nil {
+		changed = append(changed, "keywords")
+	}
 	if p.Regex != builtIn.Regex {
 		changed = append(changed, "regex")
 	}

@@ -7,31 +7,40 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
+	"maps"
 	"math"
+	"math/big"
 	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"syscall"
 	"time"
 
+	"github.com/luckyPipewrench/pipelock/internal/config"
+
 	"github.com/luckyPipewrench/pipelock/internal/ael"
+	"github.com/luckyPipewrench/pipelock/internal/receipt/v3"
 	"github.com/luckyPipewrench/pipelock/internal/signing"
 )
 
 const (
-	clientTimeout  = 30 * time.Second
 	maxVersionText = 512
 )
 
 type options struct {
+	destinations    string
+	destinationPlan *destinationPlan
 	binary          string
 	out             string
 	rules           string
@@ -39,12 +48,16 @@ type options struct {
 	warmup          int
 	concurrency     int
 	chains          int
+	receiptFormat   string
 	seed            uint64
 	window          time.Duration
+	readyTimeout    time.Duration
+	requestTimeout  time.Duration
 	shutdownTimeout time.Duration
 	verifyTimeout   time.Duration
 	restartAfter    int
 	restartBefore   *recorderObservation
+	restartV3       *v3.StreamResult
 }
 
 // runMode runs one recorder mode end to end and always writes result.json once
@@ -58,29 +71,33 @@ func runMode(ctx context.Context, opt options, mode string) (*result, error) {
 	}
 	dirs := newRunDirs(filepath.Join(opt.out, name))
 	if err := dirs.create(); err != nil {
-		return nil, err
+		return nil, &setupError{err}
 	}
 	plan := newWorkload(opt.seed, opt.warmup, opt.requests)
-	nonce := make([]byte, 16)
-	_, _ = rand.Read(nonce)
-	plan.runNonce = hex.EncodeToString(nonce)
+	plan.runNonce = newRunNonce()
 	res := &result{
-		SchemaVersion: resultSchemaVersion, Mode: mode, ReceiptChains: opt.chains,
+		SchemaVersion: resultSchemaVersion, Mode: mode, ReceiptChains: opt.chains, ReceiptFormat: opt.receiptFormat,
 		Requests: opt.requests, WarmupRequests: opt.warmup, Concurrency: opt.concurrency,
 		Performance: performanceReport{Verdict: perfInvalid, Reasons: []string{"measurement did not complete"}},
 		Integrity:   integrityReport{Verdict: verdictFail, Reasons: []string{"integrity was not evaluated"}},
 	}
+	res.Inputs.ReadyTimeoutSeconds = opt.readyTimeout.Seconds()
+	res.Inputs.RequestTimeoutSeconds = opt.requestTimeout.Seconds()
 	res.Inputs.Workload = workloadReport{
 		Seed: plan.seed, Tag: plan.tag(), KeyParam: workloadKeyParam,
-		BlockEvery: blockEvery, BlockOffset: plan.blockOffset, WindowSeconds: opt.window.Seconds(),
+		Destinations: destinationMode(opt.destinations), BlockEvery: blockEvery, BlockOffset: plan.blockOffset, WindowSeconds: opt.window.Seconds(),
 	}
 	err := execute(ctx, opt, mode, dirs, plan, res)
 	if err != nil {
 		res.Integrity.fail("run failed: " + err.Error())
 		res.Performance.invalidate("run failed: " + err.Error())
+		if !isSetupFailure(err) {
+			failOnAuditGaps(&res.Integrity, dirs, true)
+		}
 	}
 	if writeErr := writeResult(dirs.root, res); writeErr != nil {
-		return res, errors.Join(err, writeErr)
+		// Failure to preserve the report makes the classification uncertain.
+		return res, fmt.Errorf("write result: %w (run error: %s)", writeErr, fmt.Sprint(err))
 	}
 	logSummary(mode, res)
 	return res, err
@@ -90,6 +107,11 @@ func logSummary(mode string, res *result) {
 	p, i := res.Performance, res.Integrity
 	logf("%q: performance=%q integrity=%q %.0f req/s (window min/median %.0f/%.0f) p99 %.2f ms; missing=%d errors=%d unexpected=%d body_read_errors=%d",
 		mode, p.Verdict, i.Verdict, p.RequestsPerSecond, p.Windows.MinRPS, p.Windows.MedianRPS, p.Latency.P99MS, i.ReceiptMissing, p.Errors, p.Unexpected, p.BodyReadErrors)
+	if p.Unexpected > 0 || p.Errors > 0 || p.BodyReadErrors > 0 {
+		// The result file lives in the run directory, which CI does not keep;
+		// name the response classes here so a failed run says what answered.
+		logf("%q: performance: measured status counts %s", mode, formatStatusCounts(p.StatusCounts))
+	}
 	for _, reason := range p.Reasons {
 		logf("%q: performance: %q", mode, reason)
 	}
@@ -98,9 +120,38 @@ func logSummary(mode string, res *result) {
 	}
 }
 
+// formatStatusCounts renders status counts in ascending status order, with 0
+// standing for transport errors.
+func formatStatusCounts(counts map[int]int) string {
+	if len(counts) == 0 {
+		return "none"
+	}
+	parts := make([]string, 0, len(counts))
+	for _, status := range slices.Sorted(maps.Keys(counts)) {
+		parts = append(parts, fmt.Sprintf("%d=%d", status, counts[status]))
+	}
+	return strings.Join(parts, " ")
+}
+
+// newRunNonce returns 128 random bits as digits. Pipelock decodes query values
+// to look for hidden URLs, and an ID with letters can decode to "//" and a name
+// that doesn't resolve, which it refuses to forward. A workload key built from
+// digits (see workload.key) never decodes to "//" in hex, base32 or base64.
+func newRunNonce() string {
+	nonce := make([]byte, 16)
+	_, _ = rand.Read(nonce)
+	return fmt.Sprintf("%039s", new(big.Int).SetBytes(nonce))
+}
+
 // execute performs the run and fills res. Any error it returns is recorded by
 // runMode as a failure of both verdicts.
-func execute(ctx context.Context, opt options, mode string, dirs runDirs, plan workload, res *result) error {
+func execute(ctx context.Context, opt options, mode string, dirs runDirs, plan workload, res *result) (err error) {
+	setup := true
+	defer func() {
+		if setup && err != nil {
+			err = &setupError{err}
+		}
+	}()
 	childEnv, envRep := buildChildEnv(os.Environ(), dirs)
 	res.Inputs.Env = envRep
 	res.Inputs.Host = describeHost(childEnv, opt.out)
@@ -118,27 +169,43 @@ func execute(ctx context.Context, opt options, mode string, dirs runDirs, plan w
 	if res.Inputs.Rules, err = prepareRules(opt.rules, dirs); err != nil {
 		return err
 	}
-	configPath, err := prepareConfig(ctx, opt, mode, dirs, childEnv, res)
-	if err != nil {
-		return err
-	}
-
-	sink, err := startSink(ctx, plan)
+	sink, err := startSink(ctx, plan, opt.destinations)
 	if err != nil {
 		return err
 	}
 	defer sink.close()
+	plan = sink.plan
+	opt.destinationPlan = plan.destinations
+	if plan.destinations != nil {
+		res.Inputs.Workload.DestinationPool = plan.destinations
+	}
+	configPath, err := prepareConfig(ctx, opt, mode, dirs, childEnv, res)
+	if err != nil {
+		return err
+	}
 	port, err := freePort(ctx)
 	if err != nil {
 		return err
 	}
 	proxyAddr := fmt.Sprintf("127.0.0.1:%d", port)
+	if os.Getenv("RECEIPT_LOAD_EVIDENCE_DIR") != "" {
+		ports, marshalErr := json.Marshal(map[string]any{"proxy_port": port, "sink_address": sink.addr()})
+		if marshalErr != nil {
+			return marshalErr
+		}
+		if writeErr := os.WriteFile(filepath.Join(dirs.root, "listener-ports.json"), ports, 0o600); writeErr != nil {
+			return writeErr
+		}
+	}
 	proxy, err := startProxy(ctx, opt.binary, dirs, childEnv, configPath, proxyAddr)
 	if err != nil {
 		return err
 	}
 	defer func() { proxy.cleanup() }()
-	if err := awaitProxy(ctx, proxyAddr, proxy); err != nil {
+	// Startup can emit session_open before the listener is ready. Once the
+	// process starts, readiness and later failures cannot prove setup-only.
+	setup = false
+	if err := awaitProxy(ctx, proxyAddr, proxy, opt.readyTimeout); err != nil {
 		return err
 	}
 	logf("%s: proxy ready; warmup %d then %d requests at concurrency %d", mode, opt.warmup, opt.requests, opt.concurrency)
@@ -148,6 +215,9 @@ func execute(ctx context.Context, opt options, mode string, dirs runDirs, plan w
 		return err
 	}
 	defer func() { samples.close() }()
+	if _, err := readProc(proxy.cmd.Process.Pid); err != nil {
+		return fmt.Errorf("initial process measurement: %w", err)
+	}
 
 	proxyURL, err := url.Parse("http://" + proxyAddr)
 	if err != nil {
@@ -158,7 +228,7 @@ func execute(ctx context.Context, opt options, mode string, dirs runDirs, plan w
 		MaxConnsPerHost: opt.concurrency * 2, IdleConnTimeout: time.Minute,
 	}
 	defer transport.CloseIdleConnections()
-	params := loadParams{client: &http.Client{Transport: transport, Timeout: clientTimeout}, plan: plan, sinkAddr: sink.addr(), concurrency: opt.concurrency}
+	params := loadParams{client: &http.Client{Transport: transport, Timeout: opt.requestTimeout}, plan: plan, sinkAddr: sink.addr(), concurrency: opt.concurrency}
 
 	// Warmup shares the proxy process and its connections with the measured
 	// phase; only the measured phase feeds the performance numbers.
@@ -191,20 +261,33 @@ func execute(ctx context.Context, opt options, mode string, dirs runDirs, plan w
 			return fmt.Errorf("restart stop failed within %s budget: %s (elapsed %.6fs)", opt.shutdownTimeout, rep.Shutdown.Error, rep.StopSeconds)
 		}
 		if mode != modeOff {
-			opt.restartBefore, err = scanRecorder(dirs.recorder, plan, sink.addr())
-			if err != nil {
-				return fmt.Errorf("scan before restart: %w", err)
+			if opt.receiptFormat == config.ReceiptFormatV3 {
+				verifyCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), verificationTimeout(opt))
+				var result v3.Result
+				rep.Verify, result = verifyLoadV3(verifyCtx, dirs, new(v3LoadCounts))
+				cancel()
+				if rep.Verify.Exit == 0 {
+					opt.restartV3 = v3LoadTip(result.Histories[0].Streams)
+				}
+			} else {
+				if err := checkReceiptFormat(dirs.recorder, config.ReceiptFormatLegacy); err != nil {
+					return err
+				}
+				opt.restartBefore, err = scanRecorder(dirs.recorder, plan, sink.addr())
+				if err != nil {
+					return fmt.Errorf("scan before restart: %w", err)
+				}
+				verifyCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), verificationTimeout(opt))
+				rep.Verify = verifyRecorder(verifyCtx, opt.binary, dirs, childEnv, opt.restartBefore)
+				cancel()
+				opt.restartBefore = &recorderObservation{opens: opt.restartBefore.opens, closes: opt.restartBefore.closes}
 			}
-			verifyCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), verificationTimeout(opt))
-			rep.Verify = verifyRecorder(verifyCtx, opt.binary, dirs, childEnv, opt.restartBefore)
-			cancel()
 			if err := os.Rename(filepath.Join(dirs.root, "verify.txt"), filepath.Join(dirs.root, "verify-before-restart.txt")); err != nil {
 				return fmt.Errorf("preserve pre-restart verification: %w", err)
 			}
 			if rep.Verify.Exit != 0 {
 				return fmt.Errorf("verification before restart exited %d", rep.Verify.Exit)
 			}
-			opt.restartBefore = &recorderObservation{opens: opt.restartBefore.opens, closes: opt.restartBefore.closes}
 		}
 		if err := ctx.Err(); err != nil {
 			return err
@@ -217,7 +300,7 @@ func execute(ctx context.Context, opt options, mode string, dirs runDirs, plan w
 			return fmt.Errorf("restart proxy: %w", err)
 		}
 		proxy = next
-		if err := awaitProxy(ctx, proxyAddr, proxy); err != nil {
+		if err := awaitProxy(ctx, proxyAddr, proxy, opt.readyTimeout); err != nil {
 			return fmt.Errorf("restart readiness: %w", err)
 		}
 		samples.close()
@@ -256,7 +339,7 @@ func execute(ctx context.Context, opt options, mode string, dirs runDirs, plan w
 		perf.invalidate("warmup was interrupted")
 	}
 	for _, out := range warm.outcomes {
-		if !out.ran || out.transportErr || out.bodyReadErr || out.bodyMismatch {
+		if !out.expectedResponse() {
 			perf.invalidate("warmup did not complete with expected responses")
 			break
 		}
@@ -275,14 +358,19 @@ func execute(ctx context.Context, opt options, mode string, dirs runDirs, plan w
 
 	integrity := finishIntegrity(context.WithoutCancel(ctx), opt, mode, dirs, childEnv, plan, sink, warm, measured, end, shutdown, &perf)
 
-	if lines, logErr := bundleLogLines(filepath.Join(dirs.root, "proxy.log")); logErr != nil {
+	// A decode error still returns the bundle lines found around it; keep them
+	// so a malformed record cannot hide the activity it sits next to.
+	lines, logErr := bundleLogLines(filepath.Join(dirs.root, "proxy.log"))
+	if logErr != nil {
 		integrity.fail("reading proxy.log failed: " + logErr.Error())
-	} else {
-		res.Inputs.Rules.ProxyLogLines = lines
-		if res.Inputs.Rules.Mode == rulesEmpty && len(lines) > 0 {
-			integrity.fail("proxy reported rule bundle activity under --rules empty: " + lines[0])
-		}
 	}
+	if lines != nil {
+		res.Inputs.Rules.ProxyLogLines = lines
+	}
+	if res.Inputs.Rules.Mode == rulesEmpty && len(lines) > 0 {
+		integrity.fail("proxy reported rule bundle activity under --rules empty: " + lines[0])
+	}
+	failOnAuditGaps(&integrity, dirs, false)
 	if ctx.Err() != nil {
 		integrity.fail("run interrupted")
 		perf.invalidate("run interrupted")
@@ -324,7 +412,7 @@ func prepareConfig(ctx context.Context, opt options, mode string, dirs runDirs, 
 	if err != nil {
 		return "", err
 	}
-	effective, err := applyConfig(base, configParams{mode: mode, chains: opt.chains, dirs: dirs})
+	effective, err := applyConfig(base, configParams{mode: mode, chains: opt.chains, dirs: dirs, destinations: opt.destinationPlan, receiptFormat: opt.receiptFormat})
 	if err != nil {
 		return "", err
 	}
@@ -503,10 +591,17 @@ func (s *sampler) close() {
 // receipt the proxy will ever write is on disk, then evaluates integrity and
 // folds in the shutdown and offline verification results.
 func finishIntegrity(ctx context.Context, opt options, mode string, dirs runDirs, env []string, plan workload, sink *sink, warm, measured phaseResult, end time.Time, shutdown shutdownReport, perf *performanceReport) integrityReport {
+	if mode != modeOff && opt.receiptFormat == config.ReceiptFormatV3 {
+		outcomes := append(append(make([]requestOutcome, 0, plan.total()), warm.outcomes...), measured.outcomes...)
+		return finishV3Integrity(ctx, v3IntegrityRun{opt: opt, mode: mode, dirs: dirs, plan: plan, sink: sink, outcomes: outcomes, shutdown: shutdown})
+	}
 	var obs *recorderObservation
 	var scanErr error
 	if _, statErr := os.Stat(dirs.recorder); statErr == nil {
-		obs, scanErr = scanRecorder(dirs.recorder, plan, sink.addr())
+		scanErr = checkReceiptFormat(dirs.recorder, config.ReceiptFormatLegacy)
+		if scanErr == nil {
+			obs, scanErr = scanRecorder(dirs.recorder, plan, sink.addr())
+		}
 	} else if mode != modeOff {
 		scanErr = fmt.Errorf("recorder directory missing: %w", statErr)
 	}
@@ -629,7 +724,15 @@ func pinBinary(source string, dirs runDirs) (string, string, error) {
 		return "", "", err
 	}
 	target := filepath.Join(binDir, filepath.Base(source))
+	// The copy is executed right after this, possibly while tests in the same
+	// process start children. A fork between opening and closing the copy
+	// would leave the child holding a write descriptor, and exec would fail
+	// with "text file busy". Holding the fork lock for reading, as the
+	// syscall package asks of code that creates descriptors, keeps forks out
+	// of that window (https://go.dev/issue/22315).
+	syscall.ForkLock.RLock()
 	digest, err := copyHashed(root, filepath.Base(resolved), target)
+	syscall.ForkLock.RUnlock()
 	if err != nil {
 		return "", "", err
 	}
@@ -638,4 +741,22 @@ func pinBinary(source string, dirs runDirs) (string, string, error) {
 		return "", "", err
 	}
 	return target, digest.SHA256, nil
+}
+
+// failOnAuditGaps adds the proxy's own audit-gap diagnostics to integrity. A
+// receipt the proxy failed to record is missing evidence even when the counts
+// happen to balance, and the proxy's line names the failure. Gaps found before
+// a read error are still reported. A run that failed before the proxy wrote a
+// log has nothing to read, so a missing log is not an extra failure there.
+func failOnAuditGaps(integrity *integrityReport, dirs runDirs, failedRun bool) {
+	count, lines, err := auditGapLines(filepath.Join(dirs.root, "proxy.log"))
+	if count > 0 {
+		integrity.fail(fmt.Sprintf("proxy reported %d audit gap(s); first: %s", count, lines[0]))
+		for _, line := range lines[1:] {
+			integrity.fail("proxy audit gap sample: " + line)
+		}
+	}
+	if err != nil && (!failedRun || !errors.Is(err, fs.ErrNotExist)) {
+		integrity.fail("reading proxy.log failed: " + err.Error())
+	}
 }

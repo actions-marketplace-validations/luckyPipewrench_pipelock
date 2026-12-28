@@ -5,7 +5,6 @@ package mcp
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -17,6 +16,7 @@ import (
 
 	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/egressobserve"
 	"github.com/luckyPipewrench/pipelock/internal/extract"
 	"github.com/luckyPipewrench/pipelock/internal/identitykey"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
@@ -292,8 +292,8 @@ func mcpCEEFragmentSessionKey(sessionKey, path string) string {
 	if path == "" {
 		return sessionKey
 	}
-	digest := sha256.Sum256([]byte(path))
-	return sessionKey + "|mcp-arg|" + fmt.Sprintf("%x", digest[:])
+	digest := fingerprint("cee-fragment-path", []byte(path))
+	return sessionKey + "|mcp-arg|" + fmt.Sprintf("%x", digest)
 }
 
 type ceeRecordMCPOptions struct {
@@ -311,6 +311,11 @@ type ceeRecordMCPOptions struct {
 	matchedPattern   *string
 	blockKind        *string
 	contributors     *[]json.RawMessage
+	// audit observes the entropy budget and ordinary fragment actions.
+	// Inspection limits, owner mismatch, capacity, and a reassembled core
+	// credential still refuse.
+	audit  bool
+	egress *mcpEgressTracker
 }
 
 // ceeFragmentBlockClientReason is the neutral client-visible reason for a
@@ -336,6 +341,9 @@ func ceeRecordMCP(opts ceeRecordMCPOptions) string {
 	}
 	tracker, buffer, m, ceeCfg, release := opts.cee.snapshot()
 	defer release()
+	if opts.audit {
+		ceeCfg.EntropyBudget.Action = auditObservedAction(true, ceeCfg.EntropyBudget.Action)
+	}
 	identity := identitykey.NewMCPCEEIdentity(opts.sessionKey)
 	if tracker == nil && (buffer == nil || !ceeCfg.FragmentReassembly.Enabled) {
 		return ""
@@ -358,8 +366,11 @@ func ceeRecordMCP(opts ceeRecordMCPOptions) string {
 		// streams falls back to scanning the whole raw frame. Record the same
 		// partition-fallback counter the forward proxy uses so operators see the
 		// degraded-inspection signal on the MCP transport too.
-		if fallbackReason != "" && m != nil {
-			m.RecordCrossRequestJSONPartitionFallback(fallbackReason)
+		if fallbackReason != "" {
+			opts.egress.markIncomplete()
+			if m != nil {
+				m.RecordCrossRequestJSONPartitionFallback(fallbackReason)
+			}
 		}
 	}
 	if len(opts.entropyPayload) == 0 && len(fragmentPayloads) == 0 {
@@ -450,7 +461,16 @@ func ceeRecordMCP(opts ceeRecordMCPOptions) string {
 				SourceRequestID: captureRPCID(opts.frame.ID),
 			})
 		}
+		var fragmentCheck metrics.EgressCheck
+		if len(appends) > 0 {
+			fragmentCheck = m.BeginEgressCheck()
+		}
 		appendResult, streamMatches := buffer.AppendAndScanOwnedBatch(context.Background(), identity, appends, opts.sc)
+		fragmentStatus := egressobserve.Fragments(appendResult, streamMatches, len(appends), opts.sc == nil)
+		fragmentCheck.Finish(fragmentStatus)
+		if len(appends) > 0 {
+			opts.egress.observeFragments(fragmentStatus, streamMatches)
+		}
 		for i, path := range paths {
 			payload := fragmentPayloads[path]
 			if appendResult.OwnerMismatch {
@@ -495,19 +515,45 @@ func ceeRecordMCP(opts ceeRecordMCPOptions) string {
 						}
 					}
 				}
+				// A core credential in this window is the finding the receipt
+				// and operator log name, unless an inspection limit already
+				// forced the refusal.
+				coreFragment := scanner.HasCoreFragmentMatch(matches)
+				if !inspectionLimit && coreFragment {
+					for _, match := range matches {
+						if config.IsCoreDLPPatternName(match.PatternName) {
+							primary = match
+							break
+						}
+					}
+				}
 				findingKey, kind := mcpCEEFragmentFindingKey(path, payload, primary.PatternName)
-				if !inspectionLimit && mcpCEEFragmentFindingAlreadyRecorded(kind, findingKey, seenSingletonFindings, seenArgumentFindings) {
+				// An earlier non-core copy in this frame must not hide a core
+				// credential that completed in the same window.
+				if !inspectionLimit && !coreFragment && mcpCEEFragmentFindingAlreadyRecorded(kind, findingKey, seenSingletonFindings, seenArgumentFindings) {
 					continue
 				}
 				if m != nil {
 					m.RecordCrossRequestDLPMatch()
 				}
 				operatorReason := fmt.Sprintf("cross-request fragment DLP match: %s; remove the secret from tool arguments, or lower cross_request_detection.fragment_reassembly.max_buffer_bytes for a narrower window (reduces protection against long chunk sequences)", primary.PatternName)
-				if inspectionLimit {
+				switch {
+				case inspectionLimit && primary.PatternName == scanner.UninspectableEncodedContentPattern:
+					operatorReason = scanner.DecodeFragmentLimitOperatorReason
+					if detail := primary.InspectionDetail(); detail != "" {
+						operatorReason = "cross-request fragment refused: " + primary.PatternName + "; " + detail
+					}
+				case inspectionLimit:
 					operatorReason = fmt.Sprintf("cross-request fragment refused: %s; reduce nesting or number size in the JSON tool arguments at their source (typed JSON number and depth limits are fixed)", primary.PatternName)
+				case coreFragment:
+					operatorReason = fmt.Sprintf("cross-request fragment DLP match: %s; core pattern cannot be downgraded", primary.PatternName)
 				}
 				_, _ = fmt.Fprintf(opts.logW, "pipelock: CEE: %s (session=%s)\n", operatorReason, opts.sessionKey)
-				if ceeCfg.Action == config.ActionBlock || inspectionLimit {
+				// Audit mode observes an ordinary configured block. A
+				// reassembled core credential stays refused in every mode.
+				blockFragment := inspectionLimit || coreFragment ||
+					(ceeCfg.Action == config.ActionBlock && !opts.audit)
+				if blockFragment {
 					if opts.matchedPattern != nil {
 						*opts.matchedPattern = primary.PatternName
 					}
@@ -516,9 +562,19 @@ func ceeRecordMCP(opts ceeRecordMCPOptions) string {
 					}
 					if opts.denialAudit != nil {
 						*opts.denialAudit = mcpCEEFragmentDenialAudit(operatorReason)
-						if inspectionLimit {
+						switch {
+						case inspectionLimit && primary.PatternName == scanner.UninspectableEncodedContentPattern:
+							denial := mcpCeeFragmentDecodeLimitDenialAudit()
+							if primary.InspectionDetail() != "" {
+								denial.pattern = operatorReason
+							}
+							*opts.denialAudit = denial
+						case inspectionLimit:
 							*opts.denialAudit = mcpCeeFragmentLimitDenialAudit()
 						}
+					}
+					if detail := primary.InspectionDetail(); detail != "" {
+						return ceeFragmentBlockClientReason + "; " + detail
 					}
 					return ceeFragmentBlockClientReason
 				}
@@ -568,12 +624,12 @@ const (
 
 func mcpCEEFragmentFindingKey(stream string, payload []byte, patternName string) (string, mcpCEEFragmentStreamKind) {
 	if strings.HasSuffix(stream, mcpCEESingletonStreamSuffix) {
-		digest := sha256.Sum256(payload)
-		return strings.TrimSuffix(stream, mcpCEESingletonStreamSuffix) + "|" + fmt.Sprintf("%x", digest[:]) + "|" + patternName, mcpCEEFragmentSingletonStream
+		digest := fingerprint("cee-fragment-finding", payload)
+		return strings.TrimSuffix(stream, mcpCEESingletonStreamSuffix) + "|" + fmt.Sprintf("%x", digest) + "|" + patternName, mcpCEEFragmentSingletonStream
 	}
 	if index := strings.Index(stream, mcpCEEArgumentStreamSuffix+"$"); index >= 0 {
-		digest := sha256.Sum256(payload)
-		return stream[:index] + "|" + fmt.Sprintf("%x", digest[:]) + "|" + patternName, mcpCEEFragmentArgumentStream
+		digest := fingerprint("cee-fragment-finding", payload)
+		return stream[:index] + "|" + fmt.Sprintf("%x", digest) + "|" + patternName, mcpCEEFragmentArgumentStream
 	}
 	return "", mcpCEEFragmentRawStream
 }

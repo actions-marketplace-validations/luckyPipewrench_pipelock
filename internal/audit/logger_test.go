@@ -6,6 +6,7 @@ package audit
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -19,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/emit"
 	scannerpkg "github.com/luckyPipewrench/pipelock/internal/scanner"
 )
@@ -888,6 +890,30 @@ func TestLogBlocked_Filtering(t *testing.T) {
 	}
 }
 
+func TestLogBlockedDetail_BodyBytes(t *testing.T) {
+	for size, want := range map[int]any{0: nil, 512: float64(512)} {
+		path := filepath.Join(t.TempDir(), "test.log")
+		logger, err := New("json", "file", path, true, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		logger.LogBlockedDetail(LogContext{method: testMethodGet, url: "https://api.vendor.example", clientIP: "127.0.0.1", requestID: testReqID}, "context", "not finished", BlockDetail{BodyBytes: size})
+		logger.Close()
+		data, err := os.ReadFile(filepath.Clean(path))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var entry map[string]any
+		if err := json.Unmarshal(bytes.TrimSpace(data), &entry); err != nil {
+			t.Fatal(err)
+		}
+		got, present := entry["body_bytes"]
+		if present != (want != nil) || got != want {
+			t.Errorf("size %d: body_bytes = %v, present %v, want %v", size, got, present, want)
+		}
+	}
+}
+
 func TestLogAllowed_JSONFormat(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "test.log")
@@ -1540,7 +1566,7 @@ func TestLogAllowed_IncludesAllFields(t *testing.T) {
 	checks := map[string]any{
 		"event":      "allowed",
 		"method":     testMethodGet,
-		"url":        "https://example.com/page",
+		"url":        "https://example.com",
 		"component":  "pipelock",
 		"client_ip":  "10.0.0.5",
 		"request_id": "req-100",
@@ -2504,7 +2530,7 @@ func TestLogWSOpen_JSONFormat(t *testing.T) {
 	if entry["event"] != "ws_open" {
 		t.Errorf("expected event=ws_open, got %v", entry["event"])
 	}
-	if entry["target"] != "ws://example.com/stream" {
+	if entry["target"] != "ws://example.com" {
 		t.Errorf("expected target, got %v", entry["target"])
 	}
 	if entry["agent"] != "test-agent" {
@@ -2559,7 +2585,7 @@ func TestLogWSClose_JSONFormat(t *testing.T) {
 	if entry["event"] != "ws_close" {
 		t.Errorf("expected event=ws_close, got %v", entry["event"])
 	}
-	if entry["target"] != "ws://example.com/stream" {
+	if entry["target"] != "ws://example.com" {
 		t.Errorf("expected target, got %v", entry["target"])
 	}
 	c2s, ok := entry["client_to_server_bytes"].(float64)
@@ -3075,7 +3101,7 @@ func TestEmit_OperationalLifecycleEvents(t *testing.T) {
 				l.LogWSOpen("ws://example.com/stream", testClientIP, testReqID, testAgentName)
 			},
 			want: map[string]any{
-				"target":     "ws://example.com/stream",
+				"target":     "ws://example.com",
 				"client_ip":  testClientIP,
 				"request_id": testReqID,
 				"agent":      testAgentName,
@@ -3098,7 +3124,7 @@ func TestEmit_OperationalLifecycleEvents(t *testing.T) {
 				})
 			},
 			want: map[string]any{
-				"target":                 "ws://example.com/stream",
+				"target":                 "ws://example.com",
 				"client_ip":              testClientIP,
 				"request_id":             testReqID,
 				"agent":                  testAgentName,
@@ -3310,6 +3336,7 @@ func TestAuditEmitLookupEventsHaveExplicitSeverity(t *testing.T) {
 		EventForwardHTTP:            emit.EventForwardHTTP,
 		EventInterceptHTTP:          emit.EventInterceptHTTP,
 		EventRedirect:               emit.EventRedirect,
+		EventRequestCanceled:        string(EventRequestCanceled),
 		EventToolRedirect:           emit.EventToolRedirect,
 		EventConfigReload:           emit.EventConfigReload,
 		EventAgentListener:          emit.EventAgentListener,
@@ -3470,7 +3497,7 @@ func TestEmit_LogContextFieldRouting(t *testing.T) {
 			},
 			wantType:  string(EventAllowed),
 			wantKey:   "url",
-			wantValue: "https://fetch.example/path",
+			wantValue: "https://fetch.example",
 			absent:    []string{"target", "resource"},
 		},
 		{
@@ -3500,7 +3527,7 @@ func TestEmit_LogContextFieldRouting(t *testing.T) {
 			},
 			wantType:  string(EventResponseScanExempt),
 			wantKey:   "url",
-			wantValue: "ws://socket.example/stream",
+			wantValue: "ws://socket.example",
 			absent:    []string{"target", "resource"},
 		},
 		{
@@ -3771,7 +3798,7 @@ func TestEmit_RemediationHintSweep(t *testing.T) {
 				logger.LogBodyScan(ctx, EventBodyPromptInjection, actionBlock, 1, []string{"Prompt Injection"})
 			},
 			wantEvent: EventBodyPromptInjection,
-			wantHint:  "request_body_scanning.trusted_hosts",
+			wantHint:  "request_body_scanning.action",
 		},
 		{
 			name: "chain detection",
@@ -3922,8 +3949,8 @@ func TestEmit_LogResponseScanExemptFullTrust(t *testing.T) {
 		t.Errorf("type = %q, want %s", ev.Type, EventResponseScanExempt)
 	}
 	effect, _ := ev.Fields["effect"].(string)
-	if !strings.Contains(effect, "injection scanning is disabled for ALL responses") ||
-		!strings.Contains(effect, "oversized over-cap responses that stream unscanned") {
+	if !strings.Contains(effect, "including oversized downloads, stream unscanned") ||
+		!strings.Contains(effect, "Event streams and declared SVG stay on separate paths") {
 		t.Errorf("fields[effect] = %q, want full-trust over-cap warning", effect)
 	}
 }
@@ -3951,8 +3978,8 @@ func TestEmit_LogResponseScanExemptOverCapUnscanned(t *testing.T) {
 		t.Errorf("fields[transport] = %v, want forward", ev.Fields["transport"])
 	}
 	effect, _ := ev.Fields["effect"].(string)
-	if !strings.Contains(effect, "injection scanning is disabled for ALL responses") ||
-		!strings.Contains(effect, "oversized over-cap responses that stream unscanned") {
+	if !strings.Contains(effect, "including oversized downloads, stream unscanned") ||
+		!strings.Contains(effect, "Event streams and declared SVG stay on separate paths") {
 		t.Errorf("fields[effect] = %q, want full-trust over-cap warning", effect)
 	}
 }
@@ -4029,7 +4056,8 @@ func TestEmit_LogForwardHTTP(t *testing.T) {
 	logger, sink := newLoggerWithEmitter(t)
 	defer logger.Close()
 
-	logger.LogForwardHTTP(LogContext{method: testMethodGet, url: "http://example.com/path", clientIP: testClientIP, requestID: "req-forward-http", agent: testAgentName}, 200, 2048, 100*time.Millisecond)
+	const written int64 = 1<<32 + 2048
+	logger.LogForwardHTTP(LogContext{method: testMethodGet, url: "http://example.com/path", clientIP: testClientIP, requestID: "req-forward-http", agent: testAgentName}, 200, written, 100*time.Millisecond)
 
 	ev, ok := sink.lastEvent()
 	if !ok {
@@ -4043,6 +4071,9 @@ func TestEmit_LogForwardHTTP(t *testing.T) {
 	}
 	if ev.Fields["status_code"] != 200 {
 		t.Errorf("fields[status_code] = %v, want 200", ev.Fields["status_code"])
+	}
+	if ev.Fields["size_bytes"] != written {
+		t.Errorf("fields[size_bytes] = %v, want %d", ev.Fields["size_bytes"], written)
 	}
 }
 
@@ -6084,7 +6115,7 @@ func TestLogTaintDecision_LocalLogAndEmit(t *testing.T) {
 		"authority_kind":      "agent",
 		"decision":            "block",
 		"reason":              "external content reached sensitive action",
-		"source_url":          "https://untrusted.example.org/page",
+		"source_url":          "https://untrusted.example.org",
 		"source_kind":         "fetch",
 	}
 	for k, want := range cases {
@@ -6259,5 +6290,115 @@ func TestJSONInspectionRemediationPatternIdentity(t *testing.T) {
 	}
 	if entry["remediation_hint"] != scannerpkg.OperatorHintFor(scannerpkg.ScannerBodyDLP) {
 		t.Fatalf("display text changed hint: %v", entry["remediation_hint"])
+	}
+}
+
+func TestLogAdaptiveRecoveryResidualScore(t *testing.T) {
+	logger, sink := newLoggerWithEmitter(t)
+	defer logger.Close()
+	logger.LogAdaptiveRecovery(LogAdaptiveRecoveryOptions{SessionKey: "session", From: "normal", To: "normal", Reason: "residual_score_expired", PreviousScore: 3})
+	ev := sink.onlyEvent(t)
+	if ev.Type != string(EventAdaptiveRecovery) || ev.Fields["previous_score"] != float64(3) {
+		t.Fatalf("expiry audit event = %+v", ev)
+	}
+}
+
+func TestAfterHostileAuditRemediation(t *testing.T) {
+	logger, sink := newLoggerWithEmitter(t)
+	t.Cleanup(logger.Close)
+	ctx := mustHTTPLogContext(t, http.MethodPost, "https://api.vendor.example/v1/responses", "req-task")
+	for _, tc := range []struct {
+		decision, reason string
+	}{
+		{"ask", "task_permission_required"},
+		{"block", "task_approval_unavailable (no operator channel)"},
+		{"block", "task_approval_stale"},
+		{"allow", "taint_trust_override_after_hostile"},
+	} {
+		logger.LogTaintDecision(ctx, TaintDecision{Decision: tc.decision, Reason: tc.reason})
+		ev, ok := sink.lastEvent()
+		if !ok || ev.Fields["reason"] != tc.reason {
+			t.Fatalf("expected audit event for %q, got %+v", tc.reason, ev)
+		}
+		hint, hasHint := ev.Fields["remediation_hint"].(string)
+		if tc.decision == "allow" {
+			if hasHint {
+				t.Fatalf("allowed action has a remediation hint: %s", hint)
+			}
+		} else if !strings.Contains(hint, "POST /api/v1/sessions/{key}/task") || !strings.Contains(hint, "after_hostile: true") {
+			t.Fatalf("incorrect remediation for %q: %q", tc.reason, hint)
+		}
+	}
+}
+
+// TestLogHeaderDLPMatches_CompressionHint checks that a header refused for an
+// unsupported compressed format gets advice about readable formats, not the
+// generic stacked-encoding or smaller-request advice chosen from the name.
+func TestLogHeaderDLPMatches_CompressionHint(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.Internal = nil
+	sc := scannerpkg.MustNew(cfg)
+	defer sc.Close()
+	// Base64 of a zstd frame magic: recognized, but not a readable format.
+	result := sc.ScanTextForDLP(t.Context(), base64.StdEncoding.EncodeToString([]byte("\x28\xb5\x2f\xfd")))
+	if !scannerpkg.HasInspectionLimit(result.Matches) {
+		t.Fatalf("fixture did not produce an inspection limit: %+v", result.Matches)
+	}
+
+	path := filepath.Join(t.TempDir(), "test.log")
+	logger, err := New("json", "file", path, true, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	logger.LogHeaderDLPMatches(LogContext{method: testMethodGet, url: "https://api.example.com"}, "X-Note", testActionWarn, result.Matches, nil)
+	logger.Close()
+
+	data, err := os.ReadFile(filepath.Clean(path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var entry map[string]any
+	if err := json.Unmarshal(bytes.TrimSpace(data), &entry); err != nil {
+		t.Fatalf("expected valid JSON: %v", err)
+	}
+	hint, _ := entry["remediation_hint"].(string)
+	if !strings.Contains(hint, "Unpack the content") || strings.Contains(hint, "stacked encoding") {
+		t.Fatalf("remediation_hint = %q", hint)
+	}
+	patterns, _ := entry["patterns"].([]any)
+	if len(patterns) != 1 || patterns[0] != scannerpkg.UninspectableEncodedContentPattern {
+		t.Fatalf("patterns = %v; pattern identity must stay stable", patterns)
+	}
+}
+
+func TestEmitIncompleteInspectionEvidence(t *testing.T) {
+	logger, sink := newLoggerWithEmitter(t)
+	logger.includeBlocked = false
+	for _, action := range []string{actionBlock, testActionWarn} {
+		logger.LogIncompleteBodyInspection(LogContext{requestID: action}, action, 1, []string{"inspection limit"})
+		ev, ok := sink.lastEvent()
+		if !ok || ev.Type != string(EventBodyDLP) || ev.Fields["request_id"] != action || ev.Fields["action"] != action || ev.Fields["match_count"] != 1 {
+			t.Fatalf("missing %s inspection evidence: %+v", action, ev)
+		}
+		if _, found := ev.Fields["mitre_technique"]; found {
+			t.Errorf("inspection limit reported a technique: %v", ev.Fields)
+		}
+		class, present := ev.Fields["block_class"]
+		if action == actionBlock && class != BlockClassInfrastructureError || action == testActionWarn && present {
+			t.Errorf("unexpected %s classification: %v", action, ev.Fields)
+		}
+	}
+
+	logger.LogWSBlocked(WSBlockedEvent{
+		Direction: DirectionClientToServer, Scanner: ScannerDLP, RequestID: "ws-limit",
+		Class: BlockClassInfrastructureError, BodyBytes: 42,
+	})
+	ev, ok := sink.lastEvent()
+	if !ok || ev.Type != string(EventWSBlocked) || ev.Fields["request_id"] != "ws-limit" ||
+		ev.Fields["block_class"] != BlockClassInfrastructureError || ev.Fields["body_bytes"] != 42 {
+		t.Fatalf("missing external WebSocket block evidence: %+v", ev)
+	}
+	if _, found := ev.Fields["mitre_technique"]; found {
+		t.Errorf("unfinished WebSocket scan reported a technique: %v", ev.Fields)
 	}
 }

@@ -4,10 +4,13 @@
 package proxy
 
 import (
+	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -17,6 +20,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 	"github.com/luckyPipewrench/pipelock/internal/session"
+	"github.com/luckyPipewrench/pipelock/internal/testwait"
 )
 
 const (
@@ -249,15 +253,15 @@ func TestAdaptiveScope_ScopeCardinalityIsBounded(t *testing.T) {
 	n := len(sess.scopes)
 	authoritative := sess.globalSignalsAuthoritative
 	sess.mu.Unlock()
-	if n > maxAdaptiveScopes {
-		t.Fatalf("scope map grew to %d entries, want <= %d", n, maxAdaptiveScopes)
+	if n > maxAdaptiveScopes+1 {
+		t.Fatalf("scope map grew to %d entries, want <= %d", n, maxAdaptiveScopes+1)
 	}
-	if !authoritative {
-		t.Fatal("over-cap destination signals must fall back to the global authoritative lane")
+	if authoritative {
+		t.Fatal("over-cap server signals must not make the aggregate authoritative")
 	}
 }
 
-func TestAdaptiveScope_OverCapEscalationLatchesGlobalBlockAll(t *testing.T) {
+func TestAdaptiveScope_OverCapEscalationLatchesOverflowBlockAll(t *testing.T) {
 	cfg := adaptiveScopedAirlockConfig()
 	p, logger := newAdaptiveScopeProxy(t, cfg)
 	sess := scopedSession(t, p)
@@ -283,12 +287,15 @@ func TestAdaptiveScope_OverCapEscalationLatchesGlobalBlockAll(t *testing.T) {
 	}
 	recordAdaptiveSignalForScope(sess, adaptiveScopeForHost("over-cap.example"), session.SignalBlock, &cfg.AdaptiveEnforcement, &cfg.Airlock, ep)
 
-	if !sess.BlockAll() {
-		t.Fatal("over-cap scoped escalation must latch global block_all")
+	sess.mu.Lock()
+	blocked := sess.scopes[adaptiveOverflowScope].atBlockAll
+	sess.mu.Unlock()
+	if !blocked || sess.BlockAll() {
+		t.Fatal("over-cap escalation must latch overflow block_all only")
 	}
 }
 
-func TestAdaptiveScope_OverCapAirlockFallsBackToGlobal(t *testing.T) {
+func TestAdaptiveScope_OverCapAirlockUsesOverflow(t *testing.T) {
 	cfg := adaptiveScopedAirlockConfig()
 	p, _ := newAdaptiveScopeProxy(t, cfg)
 	sess := scopedSession(t, p)
@@ -298,8 +305,8 @@ func TestAdaptiveScope_OverCapAirlockFallsBackToGlobal(t *testing.T) {
 	}
 	globalAirlock := sess.Airlock()
 	overCapAirlock := sess.AirlockForScope(adaptiveScopeForHost("over-cap-airlock.example"))
-	if globalAirlock != overCapAirlock {
-		t.Fatal("over-cap scoped airlock should fall back to the global airlock")
+	if globalAirlock == overCapAirlock {
+		t.Fatal("over-cap scoped airlock must not use the global airlock")
 	}
 }
 
@@ -422,10 +429,10 @@ func TestAdaptiveScope_HelperFallbackBranches(t *testing.T) {
 	sess := scopedSession(t, p)
 	scope := adaptiveScopeForHost(adaptiveScopePollHost)
 
-	recordCleanForAdaptiveScope(nil, scope, &cfg.AdaptiveEnforcement, true, adaptiveRecoveryContext{})
+	recordCleanForAdaptiveScope(nil, scope, &cfg.AdaptiveEnforcement, true, adaptiveRecoveryContext{assessment: benignRecoveryAssessment()})
 
 	generic := &interceptMockRecorder{}
-	recordCleanForAdaptiveScope(generic, scope, &cfg.AdaptiveEnforcement, true, adaptiveRecoveryContext{})
+	recordCleanForAdaptiveScope(generic, scope, &cfg.AdaptiveEnforcement, true, adaptiveRecoveryContext{assessment: benignRecoveryAssessment()})
 	if !generic.cleanCalled {
 		t.Fatal("generic recorder clean fallback was not called")
 	}
@@ -581,11 +588,11 @@ func TestRecordCleanForAdaptiveScope_IneligibleCleanDoesNotRecover(t *testing.T)
 			}
 		})
 	}
-	if got := sess.ScopedThreatScore(scope); got >= beforeScore {
-		t.Fatalf("ineligible clean should still decay score: before %.1f after %.1f", beforeScore, got)
+	if got := sess.ScopedThreatScore(scope); got != beforeScore {
+		t.Fatalf("unassessed traffic must not decay score: before %.1f after %.1f", beforeScore, got)
 	}
 
-	recordCleanForAdaptiveScope(sess, scope, &cfg, true, adaptiveRecoveryContext{reason: adaptiveRecoveryClean})
+	recordCleanForAdaptiveScope(sess, scope, &cfg, true, adaptiveRecoveryContext{assessment: benignRecoveryAssessment(), reason: adaptiveRecoveryClean})
 	if got := sess.EffectiveEscalationLevel(scope); got != 0 {
 		t.Fatalf("eligible fully scanned clean level = %d, want normal", got)
 	}
@@ -614,6 +621,7 @@ func TestRecordCleanForAdaptiveScope_CleanRecoveryObservable(t *testing.T) {
 	})
 
 	recordCleanForAdaptiveScope(sess, scope, &cfg, true, adaptiveRecoveryContext{
+		assessment: benignRecoveryAssessment(),
 		sessionKey: sessionKey,
 		scope:      scope,
 		reason:     adaptiveRecoveryClean,
@@ -702,14 +710,22 @@ func TestRecordCleanForAdaptiveScope_NonSessionRecorderBranches(t *testing.T) {
 		CleanRequestsToDeescalate: 1,
 	}
 
-	t.Run("ineligible_decays_only", func(t *testing.T) {
+	t.Run("unassessed_does_not_decay", func(t *testing.T) {
 		rec := &cleanRecoveryRecorder{}
 		recordCleanForAdaptiveScope(rec, "", &cfg, false, adaptiveRecoveryContext{})
-		if rec.recordCleanCalls != 1 {
-			t.Fatalf("RecordClean calls = %d, want 1", rec.recordCleanCalls)
+		if rec.recordCleanCalls != 0 {
+			t.Fatalf("RecordClean calls = %d, want 0", rec.recordCleanCalls)
 		}
 		if rec.recoverCalls != 0 {
 			t.Fatalf("RecordCleanWithRecovery calls = %d, want 0", rec.recoverCalls)
+		}
+	})
+
+	t.Run("ineligible_benign_does_not_decay", func(t *testing.T) {
+		rec := &cleanRecoveryRecorder{}
+		recordCleanForAdaptiveScope(rec, "", &cfg, false, adaptiveRecoveryContext{assessment: benignRecoveryAssessment()})
+		if rec.recordCleanCalls != 0 || rec.recoverCalls != 0 {
+			t.Fatalf("ineligible benign credit: RecordClean=%d RecordCleanWithRecovery=%d, want 0/0", rec.recordCleanCalls, rec.recoverCalls)
 		}
 	})
 
@@ -717,8 +733,9 @@ func TestRecordCleanForAdaptiveScope_NonSessionRecorderBranches(t *testing.T) {
 		rec := &cleanRecoveryRecorder{}
 		m := metrics.New()
 		recordCleanForAdaptiveScope(rec, "", &cfg, true, adaptiveRecoveryContext{
-			reason:  adaptiveRecoveryClean,
-			metrics: m,
+			assessment: benignRecoveryAssessment(),
+			reason:     adaptiveRecoveryClean,
+			metrics:    m,
 		})
 		if rec.recoverCalls != 1 {
 			t.Fatalf("RecordCleanWithRecovery calls = %d, want 1", rec.recoverCalls)
@@ -731,7 +748,7 @@ func TestRecordCleanForAdaptiveScope_NonSessionRecorderBranches(t *testing.T) {
 
 	t.Run("eligible_plain_recorder_decays", func(t *testing.T) {
 		rec := &plainCleanRecorder{}
-		recordCleanForAdaptiveScope(rec, "", &cfg, true, adaptiveRecoveryContext{})
+		recordCleanForAdaptiveScope(rec, "", &cfg, true, adaptiveRecoveryContext{assessment: benignRecoveryAssessment()})
 		if rec.recordCleanCalls != 1 {
 			t.Fatalf("RecordClean calls = %d, want 1", rec.recordCleanCalls)
 		}
@@ -852,5 +869,259 @@ func TestAdaptiveScope_AggregateCriticalAcrossDestinationsDeniesNoDestination(t 
 	}
 	if blockAll, tier := denied("fresh.example"); blockAll || tier != config.AirlockTierNone {
 		t.Fatalf("fresh destination block_all=%t airlock=%q after the hot one latched, want neither", blockAll, tier)
+	}
+}
+
+func TestAdaptiveScope_CleanAdmissionPreservesLaneBudget(t *testing.T) {
+	cfg := adaptiveScopedAirlockConfig()
+	cfg.Airlock.Triggers.OnElevated = config.AirlockTierDrain
+	cfg.Airlock.Triggers.OnHigh = config.AirlockTierDrain
+	p, logger := newAdaptiveScopeProxy(t, cfg)
+	sess := scopedSession(t, p)
+
+	for i := range 2000 {
+		scope := adaptiveScopeForHost(fmt.Sprintf("clean-%d.vendor.example", i))
+		if got := airlockTierForScope(sess, scope); got != config.AirlockTierNone {
+			t.Fatalf("clean admission %d tier = %q, want none", i, got)
+		}
+	}
+	if got := len(sess.ScopedSnapshots()); got != 0 {
+		t.Fatalf("2000 clean admissions consumed %d lanes, want 0", got)
+	}
+
+	recordPollThreat(p, logger, cfg, "req-poll-1")
+	recordPollThreat(p, logger, cfg, "req-poll-2")
+	for _, tc := range []struct {
+		host string
+		want string
+	}{
+		{adaptiveScopePollHost, config.AirlockTierDrain},
+		{"clean-0.vendor.example", config.AirlockTierNone},
+		{"fresh.vendor.example", config.AirlockTierNone},
+	} {
+		t.Run(tc.host, func(t *testing.T) {
+			got := airlockTierForScope(sess, adaptiveScopeForHost(tc.host))
+			if got != tc.want {
+				t.Fatalf("tier = %q, want %q", got, tc.want)
+			}
+			allowed, reason := ClassifyAction(got, http.MethodGet, TransportForward, false)
+			if allowed != (tc.want == config.AirlockTierNone) {
+				t.Fatalf("GET allowed = %t (%s), tier %q", allowed, reason, got)
+			}
+		})
+	}
+	if lanes := sess.ScopedSnapshots(); len(lanes) != 1 || lanes[0].Scope != adaptiveScopeForHost(adaptiveScopePollHost) {
+		t.Fatalf("scored destination did not get its own lane: %+v", lanes)
+	}
+}
+
+func TestAdaptiveScope_ConnectionRegistration(t *testing.T) {
+	const scope = "destination:active.vendor.example"
+	const other = "destination:other.vendor.example"
+	for _, tc := range []struct {
+		name       string
+		escalate   func(*SessionState)
+		closeFirst bool
+		wantCutoff bool
+	}{
+		{"destination", func(s *SessionState) {
+			s.RecordScopedSignal(scope, session.SignalBlock, 1)
+			s.escalateAirlockForScope(scope, config.AirlockTierDrain, "test")
+		}, false, true},
+		{"unrelated destination", func(s *SessionState) {
+			s.escalateAirlockForScope(other, config.AirlockTierHard, "test")
+		}, false, false},
+		{"session", func(s *SessionState) {
+			s.EscalateAirlock(config.AirlockTierDrain, "test")
+		}, false, true},
+		{"session with a scored destination", func(s *SessionState) {
+			// The destination has its own lane, which still admits it.
+			s.RecordScopedSignal(scope, session.SignalBlock, 1)
+			s.EscalateAirlock(config.AirlockTierDrain, "test")
+			if tier := airlockTierForScope(s, scope); tier != config.AirlockTierNone {
+				t.Errorf("scored destination tier = %q, want none", tier)
+			}
+		}, false, false},
+		{"operator", func(s *SessionState) {
+			s.ForceSetAirlockTierAllScopes(config.AirlockTierDrain, "test", airlockSourceAdminAPI)
+		}, false, true},
+		{"connection closed", func(s *SessionState) {
+			s.escalateAirlockForScope(scope, config.AirlockTierDrain, "test")
+		}, true, false},
+		{"reset", func(s *SessionState) { s.Reset(false) }, false, false},
+		{"terminate", func(s *SessionState) { s.Reset(true) }, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := &SessionState{airlock: *NewAirlockState()}
+			airlockTierForScope(s, scope)
+			cancelled := false
+			unregister := s.registerAirlockCancel(" DESTINATION:ACTIVE.VENDOR.EXAMPLE ", func() { cancelled = true })
+			defer unregister()
+			if tc.closeFirst {
+				unregister()
+			}
+			if got := len(s.ScopedSnapshots()); got != 0 {
+				t.Fatalf("read and registration consumed %d lanes", got)
+			}
+			tc.escalate(s)
+			if cancelled != tc.wantCutoff {
+				t.Fatalf("cancelled = %t, want %t", cancelled, tc.wantCutoff)
+			}
+		})
+	}
+
+	t.Run("concurrent registration and escalation", func(t *testing.T) {
+		s := &SessionState{airlock: *NewAirlockState()}
+		cancelled := make(chan struct{})
+		var unregister func()
+		var workers sync.WaitGroup
+		workers.Go(func() {
+			unregister = s.registerAirlockCancel(scope, func() { close(cancelled) })
+		})
+		workers.Go(func() {
+			s.escalateAirlockForScope(scope, config.AirlockTierDrain, "test")
+		})
+		workers.Wait()
+		defer unregister()
+		select {
+		case <-cancelled:
+		default:
+			t.Fatal("registration escaped concurrent drain")
+		}
+	})
+
+	// A connection that outlives a release or a reset is still cut by the next
+	// quarantine of its destination.
+	for name, recoverSession := range map[string]func(*SessionState){
+		"operator release": func(s *SessionState) {
+			s.ForceSetAirlockTierAllScopes(config.AirlockTierNone, "test", airlockSourceAdminAPI)
+		},
+		"airlock turned off": func(s *SessionState) { s.releaseAirlockLanes("test", airlockSourceAdminAPI) },
+		"reset":              func(s *SessionState) { s.Reset(false) },
+	} {
+		t.Run("cut after recovery/"+name, func(t *testing.T) {
+			s := &SessionState{airlock: *NewAirlockState()}
+			cancelled := 0
+			s.registerAirlockCancel(scope, func() { cancelled++ })
+			s.escalateAirlockForScope(scope, config.AirlockTierSoft, "test")
+			recoverSession(s)
+			if cancelled != 0 {
+				t.Fatal("recovery cut an open connection")
+			}
+			s.escalateAirlockForScope(scope, config.AirlockTierDrain, "test")
+			if cancelled != 1 {
+				t.Fatalf("connection cut %d times after a later quarantine, want 1", cancelled)
+			}
+		})
+	}
+
+	// Closing a connection can wait on its peer. The callback reads the session,
+	// which would deadlock if it still ran under the session lock.
+	for name, cut := range map[string]func(*SessionState){
+		"escalation": func(s *SessionState) { s.escalateAirlockForScope(scope, config.AirlockTierDrain, "test") },
+		"operator": func(s *SessionState) {
+			s.ForceSetAirlockTierAllScopes(config.AirlockTierDrain, "test", airlockSourceAdminAPI)
+		},
+		"already drained": func(s *SessionState) {
+			s.escalateAirlockForScope(scope, config.AirlockTierDrain, "test")
+			s.registerAirlockCancel(scope, func() { airlockTierForScope(s, other) })
+		},
+	} {
+		t.Run("teardown leaves the session usable/"+name, func(t *testing.T) {
+			s := &SessionState{airlock: *NewAirlockState()}
+			var during string
+			s.registerAirlockCancel(scope, func() { during = airlockTierForScope(s, scope) })
+			done := make(chan struct{})
+			go func() { defer close(done); cut(s) }()
+			select {
+			case <-done:
+			case <-time.After(testwait.Deadline(5 * time.Second)):
+				t.Fatal("teardown ran under the session lock")
+			}
+			if during != config.AirlockTierDrain {
+				t.Fatalf("tier during teardown = %q, want drain", during)
+			}
+		})
+	}
+
+	t.Run("many open connections stay open until the cutoff", func(t *testing.T) {
+		const open = 3000
+		s := &SessionState{airlock: *NewAirlockState()}
+		cancelled := 0
+		var unregister []func()
+		for range open {
+			unregister = append(unregister, s.registerAirlockCancel(scope, func() { cancelled++ }))
+		}
+		if cancelled != 0 {
+			t.Fatalf("%d connections closed before any cutoff", cancelled)
+		}
+		for _, closed := range unregister[:open/2] {
+			closed()
+		}
+		s.escalateAirlockForScope(scope, config.AirlockTierDrain, "test")
+		if cancelled != open/2 || len(s.airlockConnections) != 0 {
+			t.Fatalf("cancelled %d with %d still tracked, want %d and 0", cancelled, len(s.airlockConnections), open/2)
+		}
+	})
+}
+
+// These operations also hold the manager lock, which every other session needs
+// for admission.
+func TestSessionTerminate_ClosesConnectionsUnlocked(t *testing.T) {
+	const key = "agent|10.0.0.1"
+	for name, terminate := range map[string]func(*SessionManager) error{
+		"one session": func(sm *SessionManager) error {
+			_, found, err := sm.SnapshotAndResetIfResettable(key)
+			if !found {
+				return errors.New("session not found")
+			}
+			return err
+		},
+		"operator drain": func(sm *SessionManager) error {
+			if _, changed, _, _ := sm.ForceSetAirlockTier(key, config.AirlockTierDrain); !changed {
+				return errors.New("tier unchanged")
+			}
+			return nil
+		},
+		"reset helper": func(sm *SessionManager) error {
+			if _, found := sm.ResetSession(key); !found {
+				return errors.New("session not found")
+			}
+			return nil
+		},
+		"recorder reset": func(sm *SessionManager) error {
+			sm.GetOrCreate(key).Reset(true)
+			return nil
+		},
+		"all sessions": func(sm *SessionManager) error {
+			if reset, _ := sm.ResetAllIdentitySessions(); reset != 1 {
+				return fmt.Errorf("reset %d sessions, want 1", reset)
+			}
+			return nil
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			sm := NewSessionManager(testSessionConfig(), nil, metrics.New(), SessionManagerOptions{AirlockCfg: &config.Airlock{Enabled: true}})
+			defer sm.Close()
+			sess := sm.GetOrCreate(key)
+			closed := 0
+			for range 2 {
+				sess.registerAirlockCancel("destination:api.vendor.example", func() {
+					sm.GetOrCreate("other|10.0.0.2").airlockTierForScope("")
+					sess.airlockTierForScope("")
+					closed++
+				})
+			}
+			done := make(chan error, 1)
+			go func() { done <- terminate(sm) }()
+			select {
+			case err := <-done:
+				if err != nil || closed != 2 {
+					t.Fatalf("closed %d of 2 connections, err = %v", closed, err)
+				}
+			case <-time.After(testwait.Deadline(5 * time.Second)):
+				t.Fatal("connections were closed under a session or manager lock")
+			}
+		})
 	}
 }

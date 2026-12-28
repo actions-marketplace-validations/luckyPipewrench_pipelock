@@ -10,6 +10,48 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/config"
 )
 
+func TestIncompleteFileHoldGuidance(t *testing.T) {
+	reason := "RAR upload not fully read: no reader; " + IncompleteFileGovernedSuffix
+	got, ok := GuidanceForResult(ScannerParser, reason)
+	if !ok {
+		t.Fatal("unread-file reason produced no guidance")
+	}
+	if got.AgentReason != "Request blocked: the upload could not be fully read." {
+		t.Fatalf("agent reason = %q", got.AgentReason)
+	}
+	if strings.Contains(got.AgentReason, "secret") || strings.Contains(got.AgentReason, "suppress") || strings.Contains(got.OperatorKnob, "suppress") {
+		t.Fatalf("file hold named a secret or suppress: %+v", got)
+	}
+	if !strings.Contains(got.OperatorKnob, "request_body_scanning.action") || !strings.Contains(got.OperatorKnob, "enforce") {
+		t.Fatalf("operator knob omitted the hold controls: %s", got.OperatorKnob)
+	}
+	// The same clause selects the hold text even when the caller still carries
+	// the body DLP label. A shorter "upload not fully read" string does not.
+	labeled, ok := GuidanceForResult(ScannerBodyDLP, reason)
+	if !ok || labeled.AgentReason != got.AgentReason {
+		t.Fatalf("body label changed the hold sentence: %+v ok=%t", labeled, ok)
+	}
+	loose, ok := GuidanceForResult(ScannerBodyDLP, "ZIP upload not fully read: gap")
+	if !ok || !strings.Contains(loose.OperatorKnob, "suppress:") {
+		t.Fatalf("a reason without the hold clause left the secret knob: %+v ok=%t", loose, ok)
+	}
+	secret, ok := GuidanceForResult(ScannerBodyDLP, "request body contains secret: AWS Access Key")
+	if !ok || !strings.Contains(secret.OperatorKnob, "suppress:") || secret.AgentReason != secretAgentReason {
+		t.Fatalf("credential reason changed: %+v ok=%t", secret, ok)
+	}
+	combined := "request body contains secret: Stripe Key; " + reason
+	both, ok := GuidanceForResult(ScannerBodyDLP, combined)
+	if !ok || !strings.HasPrefix(both.AgentReason, secretAgentReason) || !strings.Contains(both.AgentReason, "could not be fully read") ||
+		!strings.Contains(both.OperatorKnob, "suppress:") || !strings.Contains(both.OperatorKnob, "request_body_scanning.action") ||
+		strings.Index(both.AgentReason, "secret/credential") > strings.Index(both.AgentReason, "fully read") {
+		t.Fatalf("combined guidance = %+v ok=%t", both, ok)
+	}
+	hint := OperatorHintForPatterns(ScannerBodyDLP, []string{reason})
+	if strings.Contains(hint, "suppress:") || !strings.Contains(hint, "request_body_scanning.action") {
+		t.Fatalf("pattern hint for a file reason = %q", hint)
+	}
+}
+
 func TestMCPHeaderGuidanceNamesActualScanControls(t *testing.T) {
 	dlp, ok := guidanceForResult(AuditMCPHeaderDLP, "test credential")
 	if !ok {
@@ -177,6 +219,8 @@ func TestRemediationGuidanceCoversAllLabels(t *testing.T) {
 		AuditBudgetTruncated,
 		AuditTLSResponseBlocked,
 		AuditSessionDeny,
+		AuditRequestScanCapacity,
+		AuditTunnelCapacity,
 		AuditTLSHandshakeError,
 		AuditTLSAuthorityMismatch,
 		DecideInjectionLabel,
@@ -477,6 +521,8 @@ func TestOperatorHintForResultResolvesAuditReasons(t *testing.T) {
 		want   string
 	}{
 		{"media image size", AuditMediaPolicy, "media_policy: image size 2048 exceeds limit 1024", "media_policy.max_image_bytes"},
+		{"svg not checked", AuditMediaPolicy, "media_policy: SVG requires complete browser-shield validation", "media_policy.deliver_checked_svg"},
+		{"svg refused", AuditMediaPolicy, "media_policy: SVG failed browser-shield validation: malformed SVG document", "no exemption knob"},
 		{"media audio", AuditMediaPolicy, "media_policy: audio stripped", "media_policy.strip_audio"},
 		{"media video", AuditMediaPolicy, "media_policy: video stripped", "media_policy.strip_video"},
 		{"media images", AuditMediaPolicy, "media_policy: images stripped", "media_policy.strip_images"},
@@ -499,6 +545,7 @@ func TestOperatorHintForResultResolvesAuditReasons(t *testing.T) {
 		{"URL tool scanning inspection", ScannerMCPToolScanning, "tools/list cannot be safely inspected: tool_inventory_capacity", "does not override this refusal"},
 		{"session deny alias", AuditSessionDeny, "critical", "affected identity session"},
 		{"A2A header alias", AuditA2AHeader, "a2a: A2A-Extensions header contains blocked URI", "a2a_scanning.action"},
+		{"taint policy", AuditTaintPolicy, "external_publish_after_untrusted_external_exposure", "`form_fields` for queryless form requests"},
 		{"redaction non JSON route", AuditRedaction, "redaction blocked request: non_json_body", "redaction.allowlist_unparseable_routes"},
 		{"MCP cross-request entropy", AuditCrossRequestEntropy, "cross-request entropy budget exceeded: 900/800 bits", "entropy_budget.bits_per_window"},
 		{"submit method", AuditReverseSubmit, "submit profile: method GET not in allowed_methods", "reverse_proxy.allowed_methods"},
@@ -521,17 +568,47 @@ func TestOperatorHintForResultResolvesAuditReasons(t *testing.T) {
 	}
 }
 
+func TestA2ASSEStreamRemediationFollowsFinding(t *testing.T) {
+	for _, reason := range []string{
+		"a2a stream finding: a2a: DLP: test-pattern",
+		"a2a stream finding: a2a: 1 URL/SSRF finding(s); DLP: test-pattern",
+		"a2a stream finding: a2a: 1 URL/SSRF finding(s); injection: wording-rule; DLP: test-pattern",
+		"response stream stopped: a2a stream finding: a2a: DLP: test-pattern",
+		"a2a stream finding: dlp (action=warn): test-pattern",
+		"a2a stream finding: dlp in sse metadata: test-pattern",
+		"a2a stream finding: informational JSON card run (action=warn)",
+		"a2a stream finding: cross-event dlp detected: test-pattern",
+	} {
+		t.Run(reason, func(t *testing.T) {
+			for _, label := range []string{AuditSSEStream, AuditResponseScan} {
+				if got := OperatorHintForResult(label, reason); got != sseStreamDLPOperatorKnob {
+					t.Fatalf("%s: want inbound DLP guidance, got %q", label, got)
+				}
+			}
+		})
+	}
+	wording := OperatorHintForResult(AuditSSEStream, "a2a stream finding: injection in sse metadata: test-pattern")
+	if wording == sseStreamDLPOperatorKnob || !strings.Contains(wording, "prompt_injection_detection") {
+		t.Fatalf("want wording guidance, got %q", wording)
+	}
+}
+
 func TestRemediationHintsDoNotRecommendInertKnobs(t *testing.T) {
 	t.Run("request body prompt injection omits response exemptions", func(t *testing.T) {
 		hint := OperatorHintForResult(AuditBodyPromptInjection, "request body contains prompt injection")
-		if !strings.Contains(hint, "request_body_scanning.trusted_hosts") {
-			t.Fatalf("request-body prompt-injection hint = %q, want trusted-host control", hint)
+		// Wording follows request_body_scanning.action, so trusted_hosts no
+		// longer changes the outcome and must not be recommended.
+		if !strings.Contains(hint, "request_body_scanning.action") || !strings.Contains(hint, "prompt_injection_detection") {
+			t.Fatalf("request-body prompt-injection hint = %q, want the body action and wording controls", hint)
+		}
+		if strings.Contains(hint, "trusted_hosts") {
+			t.Fatalf("request-body prompt-injection hint = %q, recommends trusted_hosts, which no longer changes a wording decision", hint)
 		}
 		if strings.Contains(hint, "response_scanning.exempt_domains") {
 			t.Fatalf("request-body prompt-injection hint = %q, recommends an unconsulted response exemption", hint)
 		}
-		if !strings.Contains(hint, "configured action") || !strings.Contains(hint, "`block` action") {
-			t.Fatalf("request-body prompt-injection hint = %q, must preserve the configured action", hint)
+		if !strings.Contains(hint, "`warn` logs and forwards, `block` refuses") {
+			t.Fatalf("request-body prompt-injection hint = %q, must state what each configured action does", hint)
 		}
 	})
 
@@ -755,13 +832,14 @@ func TestGuidanceForResultRemainingReasonRoutes(t *testing.T) {
 		{"reverse allowed paths", AuditReverseSubmit, "path not in allowed_paths", "allowed_paths[].exact"},
 		{"reverse body cap", AuditReverseSubmit, "body exceeds submit limit", "submit gate enforces their minimum"},
 		{"reverse raw path", AuditReverseSubmit, "raw path is not canonical", "encoded traversal"},
+		{"MCP timeout", AuditMCPResponseInspection, "response_timeout", "timed out"},
 		{"response inflight", AuditResponseScan, "size-exempt response scan inflight limit", "size_exempt_scan_max_inflight_bytes"},
 		{"response size-exempt", AuditResponseScan, "size-exempt response too large", "size_exempt_scan_max_bytes"},
 		{"response oversized", AuditResponseScan, "oversized upstream body", "transport response ceiling"},
 		{"media audio", AuditMediaPolicy, "audio stripped from request", "strip_audio: false"},
 		{"media video", AuditMediaPolicy, "video stripped from request", "strip_video: false"},
 		{"media images", AuditMediaPolicy, "images stripped from request", "strip_images: false"},
-		{"media type", AuditMediaPolicy, "image/webp not in allowed list", "SVG remains unsupported"},
+		{"media type", AuditMediaPolicy, "image/webp not in allowed list", "media_policy.deliver_checked_svg"},
 		{"media parse", AuditMediaPolicy, "media parse error", "unvalidated media payload"},
 		{"request unreadable", AuditRequestPolicy, "request body could not be inspected", "cannot be forwarded intact"},
 		{"a2a hostname", AuditA2AScan, "hostname exfiltration in card", "no A2A suppression knob"},
@@ -874,6 +952,29 @@ func TestJSONInspectionRemediationReasonFormats(t *testing.T) {
 	}
 }
 
+func TestURLDLPMatchWithNoteMarkerDoesNotTriggerInspectionLimit(t *testing.T) {
+	for _, tt := range []struct {
+		label, reason string
+	}{
+		{ScannerDLP, "DLP match: " + UninspectableEncodedContentPattern + "; warning only: note (high)"},
+		{ScannerCoreDLP, "core DLP match: " + UninspectableJSONNumberPattern + "; warning only: note (high)"},
+		{ScannerDLP, "DLP match: " + UninspectableEncodedContentPattern + "; request body scan failed: err (high)"},
+	} {
+		t.Run(tt.reason, func(t *testing.T) {
+			got, ok := GuidanceForResult(tt.label, tt.reason)
+			baseline, _ := GuidanceFor(tt.label)
+			if !ok || got != baseline {
+				t.Fatalf("URL DLP reason %q got fixed-limit guidance %+v, want baseline %+v", tt.reason, got, baseline)
+			}
+		})
+	}
+	// WebSocket/reverse "DLP: " still cuts trailing body refusal notes.
+	got, ok := GuidanceForResult(ScannerDLP, "DLP: "+UninspectableEncodedContentPattern+"; warning only: Other")
+	if !ok || !got.Immutable || !strings.Contains(got.OperatorKnob, "Decoder depth and work bounds are fixed") {
+		t.Fatalf("WS DLP refusal with note lost decoder-limit guidance: %+v, %v", got, ok)
+	}
+}
+
 func TestJSONInspectionRemediationRequiresPatternIdentity(t *testing.T) {
 	for _, pattern := range []string{"prefix " + UninspectableJSONNumberPattern, UninspectableJSONNumberPattern + " suffix", "ordinary, " + UninspectableJSONNumberPattern, "request body contains secret: " + UninspectableJSONNumberPattern, " " + UninspectableJSONNumberPattern + " "} {
 		got, ok := GuidanceForResultWithPatterns(ScannerBodyDLP, pattern, []string{pattern})
@@ -981,6 +1082,7 @@ func TestMCPRemediationReasonPrerequisites(t *testing.T) {
 		immutable           bool
 	}{
 		{AuditContract, "MCP contract evaluation failed", "Restore the active contract loader", false},
+		{AuditMCPResponseInspection, "MCP response scan failed", "Check the destination", false},
 		{AuditA2AScan, "A2A input could not be inspected", "does not override a failed inspection", false},
 		{AuditA2AScan, "A2A input URL check refused", "cloud metadata and core-critical destination blocks remain enforced", false},
 		{AuditA2AScan, "A2A input inspection budget exceeded", "budget-only refusal after fallback scanning", false},
@@ -988,6 +1090,8 @@ func TestMCPRemediationReasonPrerequisites(t *testing.T) {
 		{AuditMCPProtocol, "MCP batch responses are unsupported", "correct the upstream server", true},
 		{AuditMCPProtocol, "MCP listener admission refused", "listener_require_state_token", true},
 		{AuditMCPProtocol, "MCP listener protocol refused", "no scanner or policy setting relaxes protocol validation", true},
+		{AuditMCPProtocol, "MCP bridge routed notification refused", "non-null", true},
+		{AuditMCPProtocol, "MCP bridge re-initialize refused", "new bridge", true},
 		{AuditMCPProtocol, "MCP listener state capacity exhausted", "Retry after an existing state expires", true},
 		{AuditMCPProtocol, "MCP listener client-registry capacity exhausted (4096 clients); wait for listener idle expiry (24h) or session end", "does not raise this registry limit", true},
 		{AuditMCPProtocol, "session capacity exhausted; wait for session recovery or increase max_sessions", "session_profiling.max_sessions", true},
@@ -1051,5 +1155,135 @@ func TestQueryEntropyKeyHint(t *testing.T) {
 				t.Errorf("hint %q recommends a parameter exclusion that cannot lift a key block", hint)
 			}
 		})
+	}
+}
+
+func TestParserBodySizeGuidance(t *testing.T) {
+	for _, reason := range []string{
+		"request body exceeds max_body_bytes (1024)",
+		"multipart headers exceed max_body_bytes (1024)",
+		"multipart part exceeds max_body_bytes (1024)",
+	} {
+		t.Run(reason, func(t *testing.T) {
+			got, ok := GuidanceForResult(ScannerParser, reason)
+			if !IsUnreadBodyReason(reason) {
+				t.Fatal("size refusal did not reach reason-specific body hints")
+			}
+			if !ok || !strings.Contains(got.OperatorKnob, "`request_body_scanning.max_body_bytes`") ||
+				!strings.Contains(got.OperatorKnob, "regardless of `request_body_scanning.action`") ||
+				got.AgentReason != protectiveCeilingAgentReason {
+				t.Fatalf("size-limit guidance = %#v, found %v", got, ok)
+			}
+			if hint := OperatorHintForResult(ScannerParser, reason); hint != got.OperatorKnob {
+				t.Fatalf("audit hint = %q, want %q", hint, got.OperatorKnob)
+			}
+		})
+	}
+	if got, ok := GuidanceForResult(ScannerParser, RequestMemoryReason); !ok || !IsUnreadBodyReason(RequestMemoryReason) ||
+		!strings.Contains(got.OperatorKnob, "raise the memory limit") || got.AgentReason != protectiveCeilingAgentReason {
+		t.Fatalf("memory guidance = %#v, found %v", got, ok)
+	}
+	memory := requestMemoryGuidance()
+	for finding, agent := range map[string]string{
+		secretAndUnreadPrefix + " Example Key":                           secretAgentReason,
+		injectionAndUnreadPrefix + " Jailbreak":                          promptInjectionAgentReason,
+		secretAndUnreadPrefix + " " + UninspectableEncodedContentPattern: decodeInspectionLimitGuidance().AgentReason,
+	} {
+		reason := finding + "; " + RequestMemoryReason
+		got, ok := GuidanceForResult("body_dlp", reason)
+		if !ok || !strings.HasSuffix(got.OperatorKnob, " "+memory.OperatorKnob) || !strings.Contains(got.OperatorKnob, "then a scan stopped for memory.") ||
+			strings.Contains(got.OperatorKnob, "upload") || got.AgentReason != agent+" "+memory.AgentReason {
+			t.Errorf("%q = %#v, found %v", reason, got, ok)
+		}
+		if hint, ok := FindingAndUnreadAgentReason(reason); !ok || hint != got.AgentReason {
+			t.Errorf("%q agent hint = %q, found %v", reason, hint, ok)
+		}
+	}
+	for _, reason := range []string{
+		"invalid JSON request body",
+		"error reading request body: request body exceeds max_body_bytes (1024)",
+		"multipart body exceeds 100 parts limit",
+	} {
+		got, ok := GuidanceForResult(ScannerParser, reason)
+		if !ok || got.OperatorKnob != parseContextOperatorKnob {
+			t.Fatalf("ordinary parser guidance for %q = %#v, found %v", reason, got, ok)
+		}
+	}
+}
+
+func TestUnscannedEncodingGuidance(t *testing.T) {
+	reason := `request body uses Content-Encoding "gzip"; ` + UnscannedEncodingSuffix
+	for _, label := range []string{ScannerParser, ScannerBodyDLP} {
+		got, ok := GuidanceForResult(label, reason)
+		if !ok {
+			t.Fatalf("%s: compressed-body reason produced no guidance", label)
+		}
+		if got.AgentReason != "Request blocked: the compressed request body could not be scanned. Send it without Content-Encoding." {
+			t.Fatalf("%s: agent reason = %q", label, got.AgentReason)
+		}
+		if strings.Contains(got.OperatorKnob, "suppress") || !strings.Contains(got.OperatorKnob, "Content-Encoding") {
+			t.Fatalf("%s: operator knob = %q", label, got.OperatorKnob)
+		}
+		// The same reason is returned for a gzip or deflate body that was
+		// refused because it did not decode in full.
+		if !strings.Contains(got.OperatorKnob, "did not decode completely") {
+			t.Fatalf("%s: operator knob omits the incomplete decode case: %q", label, got.OperatorKnob)
+		}
+		if hint := OperatorHintForResult(label, reason); hint != got.OperatorKnob {
+			t.Fatalf("%s: audit remediation hint = %q", label, hint)
+		}
+	}
+	if !IsUnreadBodyReason(reason) || !IsUnreadBodyReason("ZIP upload not fully read: gap; "+IncompleteFileGovernedSuffix) {
+		t.Fatal("unread-body reasons not recognized")
+	}
+	// A client-chosen encoding name sits inside the quotes, never at the end.
+	if IsUnreadBodyReason(UnscannedEncodingSuffix+" (x)") || IsUnreadBodyReason("request body contains secret: AWS Access Key") {
+		t.Fatal("a reason without the terminal clause was treated as unread")
+	}
+}
+
+func TestGuidanceForResultUserinfoEntropy(t *testing.T) {
+	cfg := testConfig()
+	cfg.Internal = nil
+	cfg.FetchProxy.Monitoring.SubdomainEntropyExclusions = []string{"api.vendor.example"}
+	cfg.FetchProxy.Monitoring.PathEntropyExclusions = []config.PathEntropyExclusion{{Host: "api.vendor.example", PathPrefix: "/"}}
+	s := MustNew(cfg)
+	defer s.Close()
+	credential := "Q7mZ9pL4vR2sK8hF6dA0nT5cW3xB1jG" + "uEoYiHkSqVfDtNr"
+	result := s.Scan(t.Context(), "https://reader:"+credential+"@api.vendor.example/")
+	if result.Allowed || !strings.HasPrefix(result.Reason, "high entropy URL userinfo") {
+		t.Fatalf("expected userinfo entropy block: %+v", result)
+	}
+	g, ok := GuidanceForResult(result.Scanner, result.Reason)
+	if !ok || !strings.Contains(g.OperatorKnob, "Authorization header") || !strings.Contains(g.OperatorKnob, "fetch_proxy.monitoring.entropy_threshold") {
+		t.Fatalf("incorrect guidance: %+v", g)
+	}
+	if strings.Contains(g.OperatorKnob+g.OperatorBroader, "_entropy_exclusions") {
+		t.Fatalf("inert exclusion in guidance: %+v", g)
+	}
+	cfg.FetchProxy.Monitoring.EntropyThreshold = 0
+	relaxed := MustNew(cfg)
+	defer relaxed.Close()
+	if got := relaxed.Scan(t.Context(), "https://reader:"+credential+"@api.vendor.example/"); !got.Allowed {
+		t.Fatalf("documented threshold control did not take effect: %+v", got)
+	}
+}
+
+// These refusals are capacity limits with their own settings. Advice about the
+// per-minute ceilings that share their label would send a person to a setting
+// that changes nothing.
+func TestCapacityRefusalsNameTheirOwnSetting(t *testing.T) {
+	for _, tc := range []struct{ label, reason, want string }{
+		{ScannerDataBudget, RequestBodyTooLargePrefix + "5000 exceeds max_body_bytes (1024)", "request_body_scanning.max_body_bytes"},
+		{ScannerDataBudget, "per-minute data limit", "max_data_per_minute"},
+		{ScannerRateLimit, WebSocketCapacityReason, "websocket_proxy.max_concurrent_connections` and restart Pipelock"},
+		{ScannerRateLimit, "rate limit exceeded", "max_requests_per_minute"},
+		{AuditRequestScanCapacity, "", "reverse_proxy.max_inflight_scan_bytes"},
+		{AuditTunnelCapacity, "", "no setting changes it"},
+	} {
+		guidance, ok := GuidanceForResult(tc.label, tc.reason)
+		if !ok || !strings.Contains(guidance.OperatorKnob, tc.want) || (tc.want != "max_data_per_minute" && strings.Contains(guidance.OperatorKnob, "max_data_per_minute") && tc.label == ScannerDataBudget) {
+			t.Errorf("%s %q: %t %q", tc.label, tc.reason, ok, guidance.OperatorKnob)
+		}
 	}
 }

@@ -9,9 +9,10 @@ The subcommands are:
 | `install` | Create users, systemd unit, nftables rules, wrappers, sudoers entry, CA bundle, runtime contract | yes (root only) |
 | `upgrade` | Download, verify, replace, re-pin integrity, restart, and verify in one fail-closed command | yes (root only) |
 | `run` | Verify the containment boundary, emit a signed posture capsule, then launch a registered tool as `pipelock-agent` | writes proof + starts process |
+| `audit-workspace` | Compare workspace control paths with a host-local baseline | only with `--record` (root only) |
 | `verify` | Read-only probes that report pass / fail / skip for the invariants below | no |
 | `doctor` | Live self-test that proves common tooling reaches the internet *through* the proxy, with per-check remediation | no |
-| `rollback` | Idempotently undo `install`. Restores the prior state and removes wrappers, users, unit, rules | yes (root only) |
+| `rollback` | Remove host containment and the deployed Pipelock executable. Keeps config and data by default. | yes (root only) |
 | `add-tool` | Register an additional tool wrapper under `/usr/local/bin/plk-<name>` after install | yes (root only) |
 | `explain` | Explain a contain egress block event and print remediation | no |
 | `grant-workspace` | Grant the contained agent user ACL access to one project workspace | yes (root only) |
@@ -21,7 +22,7 @@ The subcommands are:
 | `view` | Open a local VNC socket onto the contained display for the configured viewer operator | starts a relay (no persistent state) |
 | `reload-nft-rules` | Reconcile loopback/published-service nftables units and namespace forwarders from the current config without a full reinstall | yes (root only) |
 
-Each mutating subcommand accepts `--dry-run` to print the planned actions without touching state.
+The mutating subcommands other than `upgrade` and `audit-workspace` accept `--dry-run` to print the planned actions without touching state.
 
 ## Why a separate user model
 
@@ -42,9 +43,13 @@ sudo pipelock contain run -- claude
 sudo pipelock contain run -- codex --ask-for-approval never
 ```
 
+Input and output can be a terminal, a pipe or a file. The installed `plk-*` wrappers hand a redirected file straight to systemd, which SELinux refuses for files in home and temporary directories, so on Fedora and other SELinux systems pipe their output instead: `plk-claude | tee session.log`.
+
+For `contain run` without `--lifecycle-output`, a Ctrl-C, SIGTERM or SIGHUP received by Pipelock is forwarded to the tool's service. Pipelock asks systemd to kill the service if it still has work after 5 seconds or you interrupt again. On a pseudo-terminal, Ctrl-C goes through the terminal to the tool. `contain run` reports a cleanup error with the unit name if systemd can't confirm the service stopped. In that case, the workspace change statement is unavailable. Once cleanup is confirmed, normal workspace reporting applies. The command returns the tool's status when available, or 128 plus the signal number when the interrupt ended the launcher. The installed `plk-*` wrappers don't do this: interrupting one whose output isn't a terminal can leave its tool running, contained, until you stop its unit.
+
 Before it starts the tool, `contain run` fails closed unless every containment probe passes:
 
-- system users, systemd service, nftables owner-match rules, wrappers, CA bundle, loopback proxy, `NO_PROXY`, binary-integrity pin, allow-list enforcement, and registered tool targets must all be healthy;
+- system users, systemd service, nftables owner-match rules, wrappers, CA bundle, loopback proxy, `NO_PROXY`, binary-integrity pin, allowlist enforcement, and registered tool targets must all be healthy;
 - the direct-egress canary from `pipelock-agent` must fail while the operator can still reach the internet, proving the negative probe is meaningful rather than a generic outage;
 - a transient service launched as `pipelock-agent` must not see operator canaries in either `/tmp` or `/var/tmp`, proving the launch has private temporary directories;
 - the agent network namespace must differ from the host namespace, reject a host loopback canary, and reach the namespace-bound Pipelock proxy socket;
@@ -65,7 +70,7 @@ pipelock contain run: session contract for claude
 
 Use `--dry-run` to run preflight, print the contract, and exit without emitting a posture capsule or launching. This is the way to review what a launch would grant before running it. It applies the same expiry gate as a real launch: a grant that has already expired fails preflight at the `workspace_access` check (probe 15) before any contract is printed, and the command exits 1. A grant that expires after probe 15 passes is refused by a final expiry check after the contract prints, and that refusal exits 2.
 
-Without `--dry-run`, if preflight passes and no recorded workspace grant has expired, the command emits a signed posture capsule using `flight_recorder.signing_key_path` from the config. It then starts `/usr/local/bin/plk-launch <tool> ...` in a transient systemd service as `pipelock-agent` with `PrivateTmp=true`, `PrivateNetwork=true`, and `JoinsNamespaceOf=pipelock-agent-netns.service`. Each managed launch also hides host `/run` and `/dev/shm` with temporary filesystems, even when filesystem confinement is off. Only the root-owned network namespace identity is bound back under `/run`; proxy access uses the loopback forwarder. An expired grant is refused fail-closed (re-grant or `revoke-workspace` first). Pipelock doesn't read or store the agent's API keys. The launched tool loads its own credentials from the contained user's environment and config, the same as the `plk-*` wrappers.
+Without `--dry-run`, if preflight passes and no recorded workspace grant has expired, the command emits a signed posture capsule using `flight_recorder.signing_key_path` from the config. It then starts `/usr/local/bin/plk-launch <tool> ...` in a transient systemd service as `pipelock-agent` with `PrivateTmp=true`, `PrivateNetwork=true`, and `JoinsNamespaceOf=pipelock-agent-netns.service`. Each managed launch also configures temporary filesystems to mask host `/run` and `/dev/shm`, even when filesystem confinement is off. The limits of the runtime mount check are described under `service-posture` below. Only the root-owned network namespace identity is bound back under `/run`; proxy access uses the loopback forwarder. An expired grant is refused fail-closed (re-grant or `revoke-workspace` first). Pipelock doesn't read or store the agent's API keys. The launched tool loads its own credentials from the contained user's environment and config, the same as the `plk-*` wrappers.
 
 The capsule stays schema version 1. An off-mode capsule has the same JSON fields as a capsule from before filesystem confinement: `filesystem_mode` and `filesystem_binds_sha256` are absent. An enforce-mode capsule adds those two fields on the launch evidence and the containment evidence. A verifier older than this release rejects an enforce-mode capsule, because it rejects unknown fields, and that rejection is fail-closed. Upgrade the verifier before it checks an enforce-mode capsule.
 
@@ -102,27 +107,61 @@ unavailable cleanup evidence or observed cancellation cannot report successful
 completion. An unobserved submitted service may still exist: preserve
 the incomplete report and its exact unit identity for operator diagnosis, rather
 than treating a stopped `systemd-run` client as cleanup proof. The ordinary launch
-path is unchanged when the option is omitted. See the
-[synthetic browser workflow](browser-reproduction.md) for its dedicated-VM scope
-and capable-host acceptance requirements.
+path is unchanged when the option is omitted.
 
 ### Workspace change statement
 
-The posture capsule proves what the agent was *allowed* to do. It does not say what the agent actually changed on disk. `contain run` closes that gap with a second, independent artifact: a signed **workspace change statement**, written next to the posture capsule as `workspace-change-statement.json`.
+The posture capsule records the pre-launch containment checks. A separate signed **workspace change statement** records differences observed between launch and tool exit. `contain run` writes it next to the capsule as `workspace-change-statement.json`. A difference can come from any writer with access to the grant.
 
 Before launch, `contain run` records a manifest of every granted workspace (the same grants shown in the session contract): each path's kind (file/dir/symlink/other), size, modification time, and a sha256 content digest for regular files at or under `--workspace-diff-cap-bytes`. The digest is read through a symlink-safe, identity-checked open, so a path swapped for a symlink or a different file between listing and reading is refused rather than silently hashed. Symlinks themselves are recorded by their target string and are never followed. When the kernel supplies mount IDs, any entry on a different mount than the granted root, file or directory, is recorded as unreadable/excluded with a reason and is never hashed or descended into. When mount IDs are unavailable, the statement records `boundary_check: "device-only"`, uses `st_dev` as a weaker fallback, and is incomplete with an explicit reason because same-device bind mounts cannot be excluded reliably. The walk also stops at a local entry-count and total-path-bytes budget (`internal/cli/contain/workspacediff.DefaultBudget`, currently 200,000 entries or 64 MiB of path bytes, a Pipelock operational default, not a standard) so a pathological tree cannot make evidence collection itself unbounded.
 
 After the launched tool exits, whether it exited cleanly, crashed, or was refused, `contain run` takes the same manifest again and diffs the two, naming every path added, removed, or modified, plus an unreadable/excluded count. A path that is unreadable, mount-excluded, or identity-changed in either snapshot is excluded from added/removed/modified along with its entire subtree, a directory that merely became unreadable mid-session is never reported as if its still-present contents had been removed. Whenever any such exclusion exists, or a snapshot's walk budget was exceeded, or the granted workspace root itself disappeared during the session, the statement sets `incomplete: true` and names the reason, instead of reporting an empty, misleadingly-clean diff.
 
-The signing key (`flight_recorder.signing_key_path`) is resolved once before launch, then that exact key signs both the posture capsule and the statement after launch. An operator rotating the signing key while the agent runs cannot change which key signs either artifact for that session. If the key cannot be loaded before launch, `contain run` says so up front (before starting the agent) and never attempts the statement afterward.
+When the signing key (`flight_recorder.signing_key_path`) loads before launch, Pipelock uses that key for both the posture capsule and the workspace statement. Rotating the key during the session leaves that pair bound to the original key. If the initial key load fails, Pipelock reports the statement as unavailable and does not sign it. The pre-launch capsule must still succeed before the tool can start.
 
 The statement binds itself to this exact session by carrying the sha256 digest of this run's posture capsule BYTES (`posture_capsule_sha256`). **This binding is checked only by `pipelock posture verify --workspace-statement <path>`, not by the statement's own signature.** A statement's signature alone proves only that the statement is authentic; it verifies just as well when paired with a capsule from an unrelated session. `--workspace-statement` additionally re-hashes the exact capsule file bytes at `--proof` and rejects the pair if that hash does not equal the statement's declared binding, so a mismatched capsule/statement pair, or a capsule file that was altered after the statement was bound to it, is caught rather than accepted as coherent evidence. An incomplete statement is authentic evidence of a partial observation, not a passing verification: the command reports its signed boundary-check mode and incomplete reason, then fails.
 
-This is evidence, not backup: the written statement lists the paths that were added, removed, or modified, and each unreadable path with its reason, alongside the workspace root, digest cap, boundary check, generation time, completeness fields, and counts. It never carries file content or per-file sizes, modification times, or content digests; the snapshots that compared them stay in memory. There is no snapshot store, no restore path, no dedup, and no retention policy, Pipelock does not keep copies of what changed, only a signed record that it changed. A statement failure (for example, a missing signing key) does not fail the session or block the launch; the posture capsule and the launch outcome stand on their own. Every outcome is also printed as a single stable line an operator script can key on without parsing prose: `workspace_change_statement=written path=<path> boundary_check=<mode>`, `workspace_change_statement=incomplete reason="<why>" path=<path> boundary_check=<mode>`, or `workspace_change_statement=unavailable reason="<why>"`.
+This is evidence, not backup: the written statement lists the paths that were added, removed, or modified, and each unreadable path with its reason, alongside the workspace root, digest cap, boundary check, generation time, completeness fields, and counts. It never carries file content or per-file sizes, modification times, or content digests; the snapshots that compared them stay in memory. There is no snapshot store, no restore path, no dedup, and no retention policy, Pipelock does not keep copies of what changed, only a signed record that it changed. A workspace statement failure leaves the tool's exit status intact. Every outcome is also printed as a single stable line an operator script can key on without parsing prose: `workspace_change_statement=written path=<path> boundary_check=<mode>`, `workspace_change_statement=incomplete reason="<why>" path=<path> boundary_check=<mode>`, or `workspace_change_statement=unavailable reason="<why>"`.
 
 If there are no granted workspaces, no statement is written and no outcome line is printed.
 
 Mount-boundary detection and the TOCTOU identity re-check rely on POSIX device/inode numbers and are available only where Go exposes them (Linux, and other unix targets); `contain run` itself is Linux-only today (see `containRunSupported`), so this is not a gap in current deployments.
+
+#### Control-path observation
+
+`pipelock contain run` reports changes to workspace Git metadata and agent and editor control paths after the tool exits. Pipelock takes separate start and end snapshots, so exhausting the whole-workspace diff budget does not erase the control-path observations. Every launched session with workspace grants gets this check, even if Pipelock cannot write a signed workspace statement.
+
+Pipelock starts with the root Git directory or gitfile and the workspace's known control paths. It checks Git config, hooks, linked worktree and submodule metadata, alternate object store declarations, and in-progress rebase and sequencer files. It also checks literal in-workspace paths named by Git config for hooks, filesystem monitoring, and includes, including conditional includes. A gitfile or common-directory pointer is itself evidence. Pipelock inspects its target only within the grant. It records a symlink by its target string and also observes a target inside the grant, resolved from the link's own path, so edits behind a symlinked hook, config, or agent directory are reported. A path that Git config, a gitfile, or a common-directory pointer names is resolved the way Git resolves it, one component at a time: a symlinked directory in the path is followed, and `..` applies to the directory the path has reached, not the one it was written through. A target outside the grant is not followed. A path that leaves the grant and names it again, a symlink loop, more than 40 symlinks in one path, or a directory that can't be inspected makes the observation incomplete and names the file that referenced it. A missing directory or file means no configuration, and creating it is reported as an addition. The snapshot skips known volatile Git files such as the index and ref updates, and known data directories such as object shards, packs, and the Git LFS object store at `lfs/objects`, only when their filesystem type matches the expected type.
+
+Pipelock then looks for nested Git directories, gitfiles, bare repositories, and the same fixed control paths at nested levels. A fixed control path is monitored as a whole, even when it is itself a repository. When a fixed control directory contains a checkout, Pipelock also inspects that checkout’s Git metadata. Its working-tree files stay monitored, because a repository cloned into a directory such as `.claude/skills` or `.claude/hooks` can hold scripts that run as the operator. The one exception is a linked worktree directly under a project's own `.claude/worktrees/`, not one inside another fixed control directory, where Claude Code's `--worktree` option places a full copy of the project. It counts only when its `.git` file names a directory under that project's own `.git/worktrees/` whose `gitdir` file points back at it, all inside the workspace; a standalone repository, a worktree of another repository, or a workspace whose own Git directory lives outside it is monitored whole like any other checkout. For such a worktree Pipelock inspects that checkout's Git metadata and the fixed control paths at its root, nested discovery continues into its directories to find deeper repositories and fixed control paths, and its ordinary source files fall outside the control scan. Those fixed paths are `.claude`, `.mcp.json`, `.codex`, `.cursor`, `.gemini`, `.vscode`, `.idea`, `.envrc`, `.direnv`, `.gitmodules`, and `.gitattributes`.
+
+Each snapshot has Pipelock defaults of **16384 control entries**, **8 MiB of control paths**, **32 control path components**, **200000 discovery directories**, **64 discovery levels** below the workspace root, and **64 MiB of discovery paths**. The directory count includes the root. Discovery also reads up to 200000 directory entries, matching the full workspace diff's entry limit. Ordinary paths are enumerated without hashing their contents. Control files share the existing control entry and path budgets, and Pipelock applies `--workspace-diff-cap-bytes` to each control file.
+
+Root checks fail closed on truncation. Unreadable paths, identity changes, and mount crossings in either pass also make the observation incomplete. If the nested pass runs out of budget, it reports partial discovery. Large or deep trees can still hit those limits, and so can an agent that creates enough files or directories. A large repository below a fixed control path, such as a cloned skill with installed dependencies, counts against the control entry limit and makes the observation incomplete, so keep such trees outside the granted workspace. Directories the pass did not reach were not searched for nested repositories, hooks, or fixed control paths, so partial discovery is not a clean result. Pipelock reports changes observed before truncation. Where collection leaves gaps, Pipelock only reports additions or removals when it has evidence that the path was absent at the other endpoint.
+
+A signed `workspace-change-statement/v2` carries the changed paths and any incomplete or partial discovery reasons in each workspace's `control_surface` result. `contain run` warns for control path changes, incomplete observations, and partial nested discovery. The machine line `workspace_control_surface=clean|changed|partial|incomplete|unavailable` includes `nested=partial` and its reason when a nested check runs out of budget. A result with no changes and partial nested discovery reports `partial`, never `clean`. The tool's exit status is preserved.
+
+`pipelock posture verify --workspace-statement <path>` reports the control surface status, changed paths, and partial discovery in text and JSON. Verification exits 2 for incomplete evidence. Observed changes require `--allow-control-surface-changes`, and partial discovery requires `--allow-partial-nested-discovery`. A statement with both findings requires both flags. Archived v1 statements show `not_recorded` and retain their original verification rules.
+
+This is an end-of-session check against the state at launch. A control path that was already modified before launch is part of the baseline and is not reported. The fixed path list is not exhaustive: other files that run code when a project is opened or built, such as `AGENTS.md`-style instruction files, `.devcontainer`, build scripts, and programs named by Git config settings, appear only in the whole-workspace diff, which has its own budget. A tool with read-write access can change control paths during the session, and host tools can read changes before the warning appears. Snapshots cannot see edits reverted between observations or resolve Git settings outside the grant, including user and system config. The `plk-*` launchers and operator-managed services do not run this check yet.
+
+#### Preventing .git metadata tampering: isolated agent-owned clone
+
+Grant access to a separate, agent-owned clone and keep the operator checkout and its Git directory outside the agent's write access. Give the clone its own Git metadata and object store. A linked worktree shares a Git directory and does not provide this separation.
+
+Ask the agent to commit its work to a branch in its clone. After the session, transfer that branch as a Git bundle. Use Git in the trusted operator checkout to verify the bundle and fetch it into a review branch before checking out the agent's changes.
+
+```bash
+# Produce the bundle from the agent-owned clone.
+git -C "$agent_clone" bundle create "$bundle" refs/heads/agent-work
+
+# Verify and fetch from the operator checkout.
+git -C "$operator_repo" bundle verify "$bundle"
+git -C "$operator_repo" fetch --no-tags "$bundle" refs/heads/agent-work:refs/heads/review/agent-work
+git -C "$operator_repo" diff HEAD...review/agent-work
+```
+
+A bundle transfers committed objects and refs without copying the agent clone's local hooks or Git config. Tracked control files still transfer with the commit and will land in your working tree on checkout. Review those files before checking out or merging. Commit any work you want to transfer. Bundles omit uncommitted changes, and separate clones have separate working trees for edits in progress.
 
 Exit codes:
 
@@ -132,14 +171,82 @@ Exit codes:
 
 Remaining operator responsibilities: register tools with `contain add-tool`, grant workspace ACLs with `contain grant-workspace`, keep the Pipelock service running as `pipelock-proxy`, and keep host-level setuid/sudo policy tight. The built-in sudo canary catches direct `pipelock-agent -> root` sudo access; it is not a full filesystem audit of every possible setuid helper on the host.
 
-## `pipelock contain install`
+## `pipelock contain audit-workspace`
 
-Run as root (typically via `sudo`):
+Record a trusted workspace on the Linux host before starting an agent. Audit
+the same workspace after use. Review any listed paths before replacing the
+baseline.
 
 ```bash
-sudo pipelock contain install \
-  --config /etc/pipelock/pipelock.yaml \
-  --pipelock-binary /usr/local/bin/pipelock
+sudo pipelock contain audit-workspace --record --workspace /srv/project
+sudo pipelock contain audit-workspace --workspace /srv/project
+sudo pipelock contain audit-workspace --record --replace --workspace /srv/project
+```
+
+Use `--agent-user USER` in place of `--workspace PATH` to process every
+grant for that user, including expired grants still in the inventory. Both
+modes require root. Use the canonical workspace path. If a workspace path
+traverses a symbolic link or contains `..`, the command refuses it. The
+inventory stores a name that is not valid UTF-8 as U+FFFD, so
+`--agent-user` refuses a grant path containing U+FFFD rather than audit a
+directory the grant may not name; audit that directory with `--workspace` and
+its exact name. An existing baseline requires `--record --replace`;
+the command prints the observed differences before replacement. An incomplete
+observation is saved as incomplete when no baseline exists, and continues to
+fail audits until replaced with a usable observation. It never replaces a
+complete baseline: the command keeps the old one and exits 2, so the next
+replacement is still reviewed against it.
+
+Audits use the saved per-file digest cap. They print the same warnings and
+`workspace_control_surface=clean|changed|partial|incomplete|unavailable`
+status line as `contain run`, with one result per workspace. A missing
+baseline reports `unavailable`. For machine output, `--json` emits an array
+with `workspace` and `workspace_control_surface` for each result. Observed
+results also include `changed`, `incomplete`, `added`, `removed`,
+`modified`, `unreadable`, and `counts`, plus
+`incomplete_reason`, `nested_discovery_partial`, and
+`nested_discovery_reason` when applicable. Findings include a `remedy`.
+Unavailable results include a `reason`. If a workspace has an integrity or
+observation error, the audit reports it as unavailable with reason
+`audit_error`, prints the other workspace results, and exits 1.
+
+```text
+Exit codes:
+  0  Clean, or all findings are allowed by the supplied flags.
+  1  Integrity, I/O, or usage error.
+  2  Unaccepted changes, unaccepted partial discovery, incomplete observation,
+     or missing baseline.
+```
+
+In audit mode, `--allow-control-surface-changes` accepts observed changes
+and `--allow-partial-nested-discovery` accepts partial nested discovery.
+An audit with both findings requires both flags. Neither flag accepts an
+incomplete observation. A kernel that does not report mount IDs (before
+Linux 5.8) makes every audit incomplete. After a reboot or workspace root
+identity or mount change, the audit is incomplete but still lists the changed paths; review them
+before recording a replacement.
+
+Baselines are stored in `/var/lib/pipelock-contain/control-audit/`. The
+directories are owned by root with mode `0700`, and the files by root with
+mode `0600`. The store is hidden by enforce-mode filesystem confinement
+when present. Rollback preserves it by default and removes it when invoked
+with `--keep-data=false`.
+
+This command detects changes. It does not prevent them, and the `plk-*`
+launchers do not run it automatically. Baselines are unsigned and host-local.
+They cannot be verified offline as signed attestations. A compromised root
+account can alter them and is outside this check's threat model.
+
+## `pipelock contain install`
+
+Before installing, the host needs `certutil` (`libnss3-tools` on Debian/Ubuntu; see step 6 for other distributions) and at least one agent tool that `pipelock-agent` can run: `claude`, `codex`, `gemini`, or `playwright` in `/usr/local/bin`, or a runnable entry in an existing `/etc/pipelock/contain/tools.list`. Install checks both before changing the host. A `--dry-run` run as root reports the same refusals. A dry run without root can't read every path the install reads, so it marks a check it can't complete as `[DEFERRED]` and the install repeats it: a path it isn't allowed to search, or a command missing from its own `PATH` that sudo's default `secure_path` would find. Run the dry run as root when you need a definite answer. Register other tools with [`add-tool`](#pipelock-contain-add-tool) after install.
+
+On a first install, run `pipelock init` as the operator in a private directory under your home, outside the workspace. Pass that file to both the preview and the install. The installer resolves a relative `--config` from the current directory and migrates the generated recorder, signing key and audit log paths to managed locations. It leaves the source file in place.
+
+```bash
+pipelock init --output ./pipelock.yaml
+sudo pipelock contain install --config ./pipelock.yaml --dry-run
+sudo pipelock contain install --config ./pipelock.yaml
 ```
 
 Flags:
@@ -154,9 +261,15 @@ Flags:
 
 The installed config must set `forward_proxy.enabled: true`. Contained agents reach the internet through Pipelock's forward proxy (`CONNECT` tunnels and absolute-URI requests). `contain install` refuses omitted, null, blank, or false forwarding settings before changing the system, including reinstalls and dry runs, and checks the staged config again before promotion. Set the field in the `--config` file before installing, or edit `/etc/pipelock/pipelock.yaml` before reinstalling without `--config`. General fetch-only configurations and `pipelock init` defaults remain supported. `contain verify` can still pass with the forward proxy off; [`contain doctor`](#pipelock-contain-doctor) diagnoses the runtime configuration.
 
-Install steps run in order; each one is idempotent. If a step fails, install undoes what that attempt changed in reverse order. Rollback restores only files and state changed by the attempt. For a previously loaded containment table, it restores the captured prior contents; if those contents could not be captured, it keeps the loaded table and reports `rollback incomplete`. For declared loopback services and published services, rollback puts back their unit files and records but restarts only the entries that attempt still declares and that haven't expired. A doorway the attempt removed or found expired stays stopped and disabled even when a later step fails. The next successful reconciliation deletes its unit files, or puts back a file that was at the same path before Pipelock installed the unit. The error also names any file or unit restore that could not finish and tells the operator to rerun `pipelock contain install` as root.
+Install and `reload-nft-rules` share the same chain observation check: only a failed listing that confirms a missing table or chain counts as absence. An empty successful response is unknown and refuses nftables reconciliation. Install checks the existing nftables chain for reconciliation conflicts before changing users, files, or services. Dry-run performs the same read-only check and needs permission to read nftables state. An unreadable or empty observation refuses the install. On a clean host with no managed chain, missing managed users produce an explicit deferred check because their UIDs aren't known yet. Real install checks again with the created identities before applying rules. If the chain is already present and `pipelock-proxy` or `pipelock-agent` doesn't exist, install stops before creating users or changing rules. Restore that user, then rerun install so the existing planner can classify the chain. A listener or loopback error names the config file that was parsed.
 
-Before replacing the service binary, writing the system unit, restarting Pipelock, or loading nftables rules, install validates the candidate with the selected binary using the local service's configuration environment and static user identity. With `--dry-run`, it checks your `--config` file when the manager and service identity are available. Otherwise it prints the plan with an explicit deferred-validation limitation; the config has not passed service validation. Real installs validate after creating the service identity and before config promotion. If that binary can parse the config but can't enforce it, for example named `agents.<profile>` entries under a build without agent profiles, install refuses. After writing the prospective unit and reloading systemd, install repeats validation against that loaded unit before starting or restarting it. See [`pipelock check --service pipelock`](cli/check.md) for supported environment sources and refusal conditions.
+Install steps run in order; each one is idempotent. If a step fails, install undoes what that attempt changed in reverse order. Rollback restores only files and state changed by the attempt. For a previously loaded containment table, it restores the captured prior contents; if those contents could not be captured, it keeps the loaded table and reports `rollback incomplete`. For declared loopback services and published services, rollback puts back their unit files and records but restarts only the entries that attempt still declares and that haven't expired. A doorway the attempt removed or found expired stays stopped and disabled even when a later step fails. A real install that refuses the early nft preflight still closes owned doorways revoked by either the installed policy or the candidate, under the same reconciliation lock. A published doorway whose operator, relay target, or listen address changes is one of those revocations even though its unit name stays the same. If closing a recorded loopback or published doorway fails, or restoring one of its unit files fails, removal leaves that doorway's unit files and inventory in place so the next attempt can find them. Rollback with `--keep-data=false` also leaves the config directory in place while those records still have to be retried. It does not open or renew grants; `--dry-run` only reports the refusal. The next successful reconciliation deletes its unit files, or puts back a file that was at the same path before Pipelock installed the unit. The error also names any file or unit restore that could not finish and tells the operator to rerun `pipelock contain install` as root.
+
+Before replacing the service binary, writing the system unit, restarting Pipelock, or loading nftables rules, install validates the candidate with the selected binary using the local service's configuration environment and static user identity.
+
+When the manager and service identity are available, `--dry-run` reads your `--config` file and checks relative paths from `/etc/pipelock`. The service user does not need access to your source directory. A dry run does not copy license or key files from your home. It can fail if the file is missing or check an older copy already in place. If the service check has to wait, for example because `/etc/pipelock` does not exist yet, the plan says that validation was deferred.
+
+Real installs validate after creating the service identity and before config promotion. If that binary can parse the config but can't enforce it, for example named `agents.<profile>` entries under a build without agent profiles, install refuses. After writing the prospective unit and reloading systemd, install repeats validation against that loaded unit before starting or restarting it. See [`pipelock check --service pipelock`](cli/check.md) for supported environment sources and refusal conditions.
 
 1. Create `pipelock-proxy` and `pipelock-agent` system users.
 2. Lay down `/etc/pipelock/` and `/var/lib/pipelock/` with strict ownership and permissions, copy `pipelock.yaml`, and set proxy ownership on the config/data roots. Agent-readable config artifacts stay traversable under `/etc/pipelock`; proxy-owned runtime state stays private under `/var/lib/pipelock`.
@@ -164,7 +277,7 @@ Before replacing the service binary, writing the system unit, restarting Pipeloc
 4. Migrate the user-mode systemd unit (if present), write and enable the system unit running as `pipelock-proxy`, then export the Pipelock CA.
 5. Bootstrap the combined CA bundle at `/etc/pipelock/combined-ca.pem` from the system trust store plus the Pipelock CA.
 6. Install the private agent network namespace and its socket-activated proxy bridge, add the Pipelock CA to the contained agent's per-user NSS database so Chromium-family browsers trust it, then install the nftables containment ruleset: deny direct outbound traffic from the agent user while allowing the operator and `pipelock-proxy` to reach the internet. When `containment.agent_listener` is set, a preceding log-and-drop rule restricts its host loopback address and port to `pipelock-proxy` and root. Browser trust requires `certutil` (`libnss3-tools` on Debian/Ubuntu, `mozilla-nss-tools` on SUSE, `nss` on Arch, or `nss-tools` on Red Hat-family distributions); installation fails rather than reporting ready when it cannot be established. Raw-egress drops are classed in nft logs (`direct_dns_blocked` or `not_routing_through_pipelock`) and counted before the terminal drop.
-7. Write `/etc/pipelock/contain/tools.list`, the runtime allow-list consumed by `plk-launch`.
+7. Write `/etc/pipelock/contain/tools.list`, the runtime allowlist consumed by `plk-launch`.
 8. Write the node undici proxy shim at `/etc/pipelock/contain/undici-shim.cjs` (see [Runtime contract](#runtime-contract)).
 9. Drop the `plk-launch` wrapper, the root-owned contained launcher, and one wrapper per registered tool into `/usr/local/bin/`.
 10. Drop the known-good `pipelock-curl` / `pipelock-python` / `pipelock-node` wrappers into `/usr/local/bin/`.
@@ -174,7 +287,7 @@ Before replacing the service binary, writing the system unit, restarting Pipeloc
 
 On systemd 253 or newer, newly installed `pipelock.service` units are `Type=notify-reload`, so `sudo systemctl reload pipelock` sends SIGHUP and waits for the daemon to finish evaluating the config. Older systemd (Debian 12, RHEL 9 and Ubuntu 22.04 ship 252 or earlier) cannot load that unit type, so `contain install` renders the previous `Type=simple` unit there; its reload only confirms signal delivery, and the verdict is in the journal. The version that decides is the running manager's, read from PID 1, not the installed `systemctl` binary's, so a host that upgraded the systemd package without rebooting keeps the older unit until it reboots and `contain install` runs again. A version the installer cannot read gets the legacy unit too, because that shape loads on every systemd. On the notify-reload unit only, exit status 0 means evaluation finished, not that the candidate policy was applied; check `sudo systemctl status pipelock` for the `Status` line and `sudo journalctl -u pipelock` for the verdict. A rejected trust expansion leaves the active policy unchanged and requires `sudo systemctl restart pipelock` to take effect.
 
-`contain install` writes the unit and runs `systemctl daemon-reload`; when it replaces a running managed unit or binary, it restarts the service. An old `Type=simple` unit with a new binary remains compatible (the notifier is a no-op because systemd does not provide `NOTIFY_SOCKET`). A new `Type=notify-reload` unit needs the matching new binary: an old binary never sends `READY=1`, so systemd waits until its start timeout.
+`contain install` writes the unit and runs `systemctl daemon-reload`; when it replaces the managed unit, binary, config or a migrated file such as the CA, it restarts a running proxy. It records the pending restart before writing those files and clears the record after the installed proxy passes its readiness checks. If the install is interrupted, rerun the original command, including its `--config` argument if supplied, to finish installing the files and apply the pending restart. An old `Type=simple` unit with a new binary remains compatible (the notifier is a no-op because systemd does not provide `NOTIFY_SOCKET`). A new `Type=notify-reload` unit needs the matching new binary: an old binary never sends `READY=1`, so systemd waits until its start timeout.
 
 When a managed doorway socket's definition changes while it is active, install stops that socket, stops its managed relay, reloads systemd, starts the socket, and checks that the new socket pathname exists before starting its namespace forwarder. An unchanged active socket stays up. Before reporting success, install requests the proxy's `/health` endpoint from inside the agent namespace, using the same probe as `contain verify`. A failed doorway check triggers rollback, including restoration of the previous socket definition and listener.
 
@@ -268,7 +381,7 @@ pipelock contain verify
 | 8 | `cc_agent_egress_denied` | A DNS-free direct outbound canary from `pipelock-agent` reports that its TCP dial did not complete and coincides with an increment in the exact managed catch-all nftables DROP counter. |
 | 9 | `operator_egress_reachable` | The same canary from the operator user is allowed (proves the rule scopes correctly). |
 | 10 | `binary_integrity_pin` | The installed pipelock binary hash matches `/etc/pipelock/integrity/binary-pin.sha256`. |
-| 11 | `cc_launch_allow_list_enforced` | `plk-launch` rejects tools that are not in the registered allow-list. |
+| 11 | `cc_launch_allow_list_enforced` | `plk-launch` rejects tools that are not in the registered allowlist. |
 | 12 | `listed_tool_targets_resolvable` | Every entry in `tools.list` resolves to an executable absolute path in the agent user's PATH. |
 | 13 | `managed_config_metrics` | The managed config keeps metrics on a dedicated numeric loopback port or verifies a current, source-scoped remote metrics exception. It skips only when the config file is missing or permission is denied, and reports unknown for any other read failure. |
 | 14 | `launch_env_allow_list` | `plk-launch` clears the operator environment with `env -i` before exec, so operator variables sudo leaves standing (e.g. `DISPLAY`, `XAUTHORITY`, `SUDO_*`) do not reach the contained agent. Fails if the launcher reverted to plain `env` or dropped the posture-proof forward. |
@@ -288,11 +401,11 @@ The namespace listener check is shared with `contain doctor` check 8. It reads `
 
 ## Filesystem confinement
 
-`containment.filesystem.mode` is `off` or `enforce`. A config that parses and omits the key stays off. A fresh `contain install` writes `enforce`. Upgrading an existing config does not turn the profile on. A missing or unreadable config file is an error: `contain run` refuses the launch, and the installed wrapper stops because its property helper exits non-zero.
+`containment.filesystem.mode` is `off` or `enforce`. A config that parses and omits the key stays off. A fresh `contain install` writes `enforce`. Upgrading an existing config does not turn the profile on. Replacing an installed config that enforces it with one that omits the key keeps `enforce` and says so; set `off` in the new config to turn it off. A missing or unreadable config file is an error: `contain run` refuses the launch, and the installed wrapper stops because its property helper exits non-zero.
 
 `off` retains host filesystem visibility except for private `/tmp` and `/var/tmp`, the runtime-directory masks described above, and the configured display bind when a display is enabled. It does not claim the host filesystem is hidden.
 
-`enforce` launches the agent with `ProtectSystem=strict`, `ProtectHome=tmpfs`, and `NoNewPrivileges=true`. The agent home is bind-mounted read-write. Each unexpired workspace grant for that agent is bind-mounted at the same path: `read-write` becomes `BindPaths`, `read-only` becomes `BindReadOnlyPaths`, both with `norbind`. Expired grants are not mounted. The display socket, when one is configured, stays a read-only bind. `/dev/shm` is a fresh temporary filesystem. Kernel tunables, kernel modules, and control groups are protected.
+`enforce` launches the agent with `ProtectSystem=strict`, `ProtectHome=tmpfs`, and `NoNewPrivileges=true`. The agent home is bind-mounted read-write. Each unexpired workspace grant for that agent is bind-mounted at the same path: `read-write` becomes `BindPaths`, `read-only` becomes `BindReadOnlyPaths`, both with `norbind`. Expired grants are not mounted. The display socket, when one is configured, stays a read-only bind. The launch configures `/dev/shm` as a temporary filesystem; the runtime mount check has the limits described under `service-posture` below. Kernel tunables, kernel modules, and control groups are protected.
 
 The profile hides secret subpaths the agent must not read: the integrity directory, the TLS private directory, signing keys, and the recorder, capture, baseline, contract, quarantine, log, and rules directories under the Pipelock data directory when those paths exist. It does not hide `/etc/pipelock/ca.pem`, the combined CA bundle, `tools.list`, or the posture proof the child reads. `ProtectSystem=strict` mounts the whole hierarchy read-only except `/dev`, `/proc`, `/sys`, and the paths this profile bind-mounts back. A secret path that is, or contains, a file the agent must read is refused before launch. An inaccessible parent cannot be reopened for one file inside it, and dropping the hide would leave the secret readable.
 
@@ -304,7 +417,7 @@ These limits remain. A process that can create a user namespace can remount file
 
 ### Managed metrics invariant
 
-Containment keeps `metrics_listen` on a numeric loopback address and a port other than the agent-accessible proxy port by default. Keep the key present. Removing it registers `/metrics` and `/stats` on the proxy listener, where the contained agent can reach them.
+Containment keeps `metrics_listen` on a numeric loopback address and a port other than the agent-accessible proxy port by default. Removing or blanking the key disables metrics exposure and is reported as managed-config drift; neither `/metrics` nor `/stats` is served on the agent-accessible proxy listener. A running service rejects a reload that removes or blanks the key: the existing metrics listener stays bound, `/metrics` returns `403` until a later valid reload clears the denial, and `/stats` keeps serving loopback clients. A restart with the key removed or blank disables the listener. Counters still collect internally.
 
 Repair the managed config with a dedicated loopback listener such as:
 
@@ -312,7 +425,7 @@ Repair the managed config with a dedicated loopback listener such as:
 metrics_listen: 127.0.0.1:9091
 ```
 
-Choose another unused non-proxy port if `9091` is unavailable. Do not delete `metrics_listen` to disable metrics.
+Choose another unused non-proxy port if `9091` is unavailable. Keep `metrics_listen` configured to avoid managed-config drift. Removing it disables exposure after a restart, while counters still collect internally.
 
 When a Prometheus server must scrape from another host, declare a short-lived exception with the listener's assigned numeric address and the exact source CIDRs that may scrape it. `allow_full_metrics` is deliberately explicit because `/metrics` contains live enforcement data. `owner` and `reason` record who accepted that exposure and why. `expires_at` uses RFC3339 and must remain in the future.
 
@@ -355,11 +468,15 @@ containment:
 
 Each entry uses the same reviewable lifecycle as `containment.metrics_exposure`. `host` must be `127.0.0.1` or `::1`, and `port` must be from 1 through 65535 without colliding with the proxy port. `owner`, `reason`, and a future RFC3339 `expires_at` value are required. Pipelock rejects malformed, duplicate, and proxy-port entries during config validation. An expired entry is a lapsed grant instead: Pipelock drops it from the effective set, warns by name, and keeps starting, so a date passing can't stop the proxy or cut off every contained agent's egress.
 
-`contain install` writes one socket and forwarder service pair for each declaration. It also writes a root-owned inventory containing the address, port, owner, reason, and expiry. `contain reload-nft-rules` re-reads the managed config and reconciles those units from the current declaration set. Removing an entry or letting it expire stops its namespace listener, its socket, and the host relay service the socket started, then deletes the three unit files, at the next successful reconciliation. A unit file that replaced an earlier file at the same path is replaced by that earlier file instead of deleted. Because the relay is stopped with the rest, you can declare the same port again afterward. Only units named in the inventory or carrying Pipelock's managed unit names are stopped; a service that Pipelock doesn't own is never touched, and systemd's refusal to listen next to it still stands. The host nftables rules never gain an allow for a declared service.
+`contain install` writes one socket and forwarder service pair for each declaration. It also writes a root-owned inventory containing the address, port, owner, reason, and expiry. `contain reload-nft-rules` re-reads the managed config and reconciles those units from the current declaration set. Removing an entry or letting it expire stops its namespace listener, its socket, and the host relay service the socket started, then deletes the three unit files, at the next successful reconciliation. A unit file that replaced an earlier file at the same path is replaced by that earlier file instead of deleted. Because the relay is stopped with the rest, you can declare the same port again afterward. Only units named in the inventory or matching Pipelock's complete rendered unit files are stopped. A familiar unit name alone doesn't establish ownership, and systemd's refusal to listen next to a foreign active service still stands. The host nftables rules never gain an allow for a declared service.
+
+Managed host rules carry versioned `pipelock:contain:v1:` rule comments, using the rule comment attribute documented in nft(8). Install and reload use the same reconciliation plan. A complete ordered block from the older unmarked renderer can migrate to marked rules. An incomplete block, an unknown ownership marker, or an unowned rule that overlaps the boundary causes a conflict instead: Pipelock leaves it untouched, exits with an error, and names the rule handle, text, and inspection/removal command. A `dup`, `fwd`, or `tproxy` statement, or a nat statement that accepts implicitly (`redirect`, `dnat`, `snat`, `masquerade`), is the same kind of conflict when it already sits ahead of the agent drop or a replacement would move it there. A verdict map (`vmap`) counts as a verdict even when no `accept` appears in the rule text, because its accept can live in a named map that the chain listing doesn't expand. Confirm the rule is obsolete before using that command. Verify and doctor report the conflict and use the same planner to predict repairs.
+
+A reload compares the live owned rules with the desired rules, including their order and multiplicity. After applying a batch, it reads the chain again; a mismatch is an error. A failed acknowledgement leaves the desired rules file available for retry, which observes whether the kernel already committed the batch. Doorway revocation also runs when the rules file or header can't be read. If an inventory can't be read, cleanup attempts independently identified managed unit files and still reports the inventory error. Units whose ownership can't be established require operator inspection.
 
 `pipelock contain install` prints a warning when a declared address has no reachable host TCP listener. It keeps the declaration because the host service may be temporarily stopped or start later. This still reserves the address inside the private namespace: if the contained tool is supposed to bind that port itself, remove the declaration instead of ignoring the warning.
 
-Run `sudo pipelock contain reload-nft-rules` after changing `containment.loopback_services`. The boot-time persistence unit runs the same reconciliation on startup. If the managed config is missing or unreadable, or the declared set is malformed, duplicated, or collides with the proxy port, reconciliation uses zero declared forwarders and logs the reason. An expired entry doesn't do that: reconciliation removes only the expired entry, prints a warning naming it, and keeps its unexpired siblings. The base namespace and proxy socket stay in place, so the agent loses the extra service without gaining another path.
+Run `sudo pipelock contain reload-nft-rules` after changing `containment.loopback_services`. The boot-time persistence unit runs the same reconciliation on startup. If the managed config is missing or unreadable, or the declared set is malformed, duplicated, or collides with the proxy port, reconciliation uses zero declared forwarders and logs the reason. An expired entry doesn't do that: reconciliation removes only the expired entry, prints a warning naming it, and keeps its unexpired siblings. The base namespace and proxy socket stay in place, so the agent loses the extra service without gaining another path. Reload attempts doorway reconciliation before returning listener-config or nft errors. If stopping a unit fails, reload reports that failure; an existing connection may remain open until cleanup succeeds.
 
 The boot-time persistence unit runs the same reconciliation command on every boot.
 
@@ -431,17 +548,30 @@ ExecStart=/usr/local/bin/plk-launch agent-tool
 Restart=on-failure
 ```
 
-Workspace and agent-home binds inside `/run`, `/var/run`, or `/dev/shm` are refused so a grant cannot reopen those runtime directories. The runtime mounts hide host pathname sockets in those directories. A filesystem grant also grants access to sockets inside that tree, including sockets outside the masked runtime directories; inspect the granted tree before admitting it. Socket-bearing grants are not automatically rejected. The example assumes `/var/run` resolves to `/run`; add `TemporaryFileSystem=/var/run:ro` if it is a separate directory. Managed units select this from the host filesystem during installation. Managed namespace forwarders receive only their doorway's dedicated directory and a read-only bind of systemd's notification socket, `/run/systemd/notify`, which their `Type=notify` readiness report needs. Managed display services retain only their display runtime directory under `/run`. Re-run `contain install` to update managed helpers and wrappers; operator-written units need the properties shown above. `contain doctor` checks the managed wrapper and configured unit mount settings and names `contain install` when that configuration is stale. The launcher checks applied runtime mounts before tool execution and posture signing. The existing user-namespace remount and same-UID `/proc` limitations still apply.
+`LoadCredential=` and `LoadCredentialEncrypted=` can supply this service's own credentials without binding host runtime directories. For example, add one of these settings to the service drop-in (the source file must already exist):
+
+```ini
+[Service]
+LoadCredential=api-key:/etc/agent-worker/api-key
+# For an encrypted source, use this instead:
+# LoadCredentialEncrypted=api-key:/etc/credstore.encrypted/agent-worker.api-key
+```
+
+The tool reads `api-key` from `$CREDENTIALS_DIRECTORY`; [systemd.exec(5), Credentials](https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html#Credentials) and [systemd's credentials guide](https://systemd.io/CREDENTIALS/) describe both settings. Pipelock doesn't use that environment variable as identity evidence. It requires the calling process's service unit name from the kernel's `/proc/self/cgroup`, then accepts exactly `/run/credentials/<unit-name>`. A [template instance](https://www.freedesktop.org/software/systemd/man/latest/systemd.unit.html#Description) uses its complete instantiated name, including any systemd escaping, such as `agent-worker@one\x2dtwo.service`. Pipelock retains unit-name escapes and removes only systemd's [extra cgroup-name underscore](https://github.com/systemd/systemd/blob/v257/src/basic/cgroup-util.c#L1555-L1592), when present. It doesn't accept another instance. Operator-written services aren't named by `contain install`, so the assertion can't use an installation-time unit name. Hidden identities (including a private cgroup namespace rooted at `/`), legacy cgroups and unreadable identity evidence refuse the credential exception. So does `DelegateSubgroup=`, because [it moves](https://github.com/systemd/systemd/blob/v262/src/core/execute.c#L417-L428) the service into the named subgroup and its pre-start commands into `.control`.
+
+The accepted layout has a private, root-owned, read-only tmpfs mask at `/run/credentials`, rooted at `/`, whose device appears nowhere in PID 1's mount table. That parent must contain exactly this unit's directory, with its own read-only tmpfs or ramfs mount rooted at `/` on a distinct device. A bare `/run/credentials` mount, other units, name prefixes, symlinks, nested mounts and sockets are refused. Both directories and every credential file must be root-owned with no group or other write permissions; only regular credential files are accepted, and every directory and file must be inspectable. When the kernel's tmpfs accepts the `noswap` option, systemd mounts the store as tmpfs, keeps root ownership and grants the service user read access through an ACL. Otherwise [its credential mount helper](https://github.com/systemd/systemd/blob/v257/src/shared/mount-util.c#L1657-L1718) uses ramfs, which has no ACLs, and its [ownership fallback](https://github.com/systemd/systemd/blob/v257/src/core/exec-credential.c#L846-L864) gives the service user ownership. Pipelock refuses that fallback, so a non-root service on a kernel whose tmpfs rejects `noswap` can't use this support; the refusal names that cause. This support is limited to the verified layout, not every systemd credential setup. [Systemd's namespace setup](https://github.com/systemd/systemd/blob/v257/src/core/namespace.c#L2675-L2701) defines the parent mask and per-unit bind. [Its credential mount helper](https://github.com/systemd/systemd/blob/v257/src/shared/mount-util.c#L1657-L1718) defines the tmpfs/ramfs choices. Keep the runtime masks shown above; don't add a bind of the host's whole credentials directory.
+
+Workspace and agent-home binds inside `/run`, `/var/run`, or `/dev/shm` are refused so a grant cannot reopen those runtime directories. The configured runtime masks hide host pathname sockets in those directories when applied as intended. A filesystem grant also grants access to sockets inside that tree, including sockets outside the masked runtime directories; inspect the granted tree before admitting it. Socket-bearing grants are not automatically rejected. The example assumes `/var/run` resolves to `/run`; add `TemporaryFileSystem=/var/run:ro` if it is a separate directory. Managed units select this from the host filesystem during installation. Managed namespace forwarders receive only their doorway's dedicated directory and a read-only bind of systemd's notification socket, `/run/systemd/notify`, which their `Type=notify` readiness report needs. Managed display services retain only their display runtime directory under `/run`. Re-run `contain install` to update managed helpers and wrappers; operator-written units need the properties shown above. `contain doctor` checks the managed wrapper and configured unit mount settings and names `contain install` when that configuration is stale. The launcher checks applied runtime mounts before tool execution and posture signing. The existing user-namespace remount and same-UID `/proc` limitations still apply.
 
 Restart all running agent services and sessions after upgrading. Sessions started before the upgrade keep host `/run` and are reachable from new sessions through same-UID `/proc`.
 
 The dependencies stop the agent when the namespace or proxy forwarder is missing, masked, failed, or stopped. `JoinsNamespaceOf=` belongs in `[Unit]`; systemd ignores it under `[Service]` and logs `Unknown key 'JoinsNamespaceOf' in section [Service], ignoring`, and the unit then gets its own empty namespace. `PrivateNetwork=true` creates that separate empty namespace whenever the join has no valid target, so it isn't enough on its own.
 
-The short-lived `ExecStartPre` command runs with root credentials because of the `!` prefix, but retains the service's namespace restrictions. Before it signs anything, `service-posture` compares its own live kernel network-namespace identity with `pipelock-agent-netns.service`, requires loopback to be the only interface, and checks the Pipelock proxy doorway from inside that namespace. It also reads live mount evidence: `/run` must be a private read-only tmpfs containing the read-only namespace identity bind. It may also contain systemd's mount-propagation directory at `/run/systemd/incoming`. The `systemd` parent must contain only that directory, which must have its own read-only mount on the host `/run` device, with a root beneath `/systemd/propagate/`. When `/proc/self/cgroup` exposes the service's unit name, the root must be exactly `/systemd/propagate/<unit-name>`; a legacy cgroup hierarchy or a private cgroup namespace may hide that identity, so those cases retain the prefix check. The directory must be root-owned with no group or other permission bits, and empty if readable; permission denial is accepted only after verifying those ownership and mode restrictions. No mount may exist beneath it. A Pipelock-rendered launch profile that requests `ProtectHome=tmpfs` also permits its empty, listable, read-only tmpfs mask at exactly `/run/user`, with root `/`, a device that appears nowhere in the host mount table, and no mounts beneath it. [The v257 ProtectHome table](https://github.com/systemd/systemd/blob/v257/src/core/namespace.c#L193-L197) and [the v261 table](https://github.com/systemd/systemd/blob/v261/src/core/namespace.c#L206-L210) specify that mask. Only launches Pipelock renders carry that profile context, so an operator-written unit should omit `ProtectHome=tmpfs`; the mount alone does not authorize this allowance. A `/run`, `/dev/shm` or `/run/user` mask whose device the host also mounts is a shared bind, not a private mask, and is refused with a remedy to remove that bind. A malformed requested mask reports a remedy to retain the profile and remove conflicting overrides or binds. Every other runtime mount or unexpected `/run` entry is refused with its path and a remedy to remove the extra bind, drop-in, or credential setting. [systemd's service code](https://github.com/systemd/systemd/blob/v257/src/core/exec-invoke.c#L3318-L3325) uses `/run/systemd/incoming`, while [systemd.exec(5)](https://github.com/systemd/systemd/blob/v257/man/systemd.exec.xml#L362-L364) names `/run/host/incoming`; the latter isn't accepted by this service-launch check. [The namespace setup](https://github.com/systemd/systemd/blob/v257/src/core/namespace.c#L2805-L2807) creates the propagation source with mode `0600`. `/dev/shm` must be a private tmpfs with the options shown above. An upgraded operator-written unit missing these properties is refused with the exact properties to add. It then runs the rest of the containment preflight, including the nftables ruleset and the private-namespace checks, in the host network and mount namespaces through `nsenter`, because that is where the managed ruleset, host loopback and the operator's own `/tmp` live. The host-side step refuses to run unless it is in both host namespaces, and a missing table or any failed probe fails the pre-start command. A mismatch or inconclusive check on either side fails the pre-start command, so systemd never starts the agent. The command needs `nsenter` from util-linux at `/usr/bin/nsenter`. The signer exits before the agent starts and never receives agent input or output.
+The short-lived `ExecStartPre` command runs with root credentials because of the `!` prefix, but retains the service's namespace restrictions. Before it signs anything, `service-posture` compares its own live kernel network-namespace identity with `pipelock-agent-netns.service`, requires loopback to be the only interface, and checks the Pipelock proxy doorway from inside that namespace. It also reads live mount evidence: `/run` must be a read-only tmpfs rooted at `/` containing the read-only namespace identity bind. It may also contain the verified per-unit credentials layout described above and systemd's mount-propagation directory at `/run/systemd/incoming`. The `systemd` parent must contain only that directory, which must have its own read-only mount on the host `/run` device, with a root beneath `/systemd/propagate/`. When `/proc/self/cgroup` exposes the service's unit name, the root must be exactly `/systemd/propagate/<unit-name>`; a legacy cgroup hierarchy or a private cgroup namespace may hide that identity, so those cases retain the prefix check. The directory must be root-owned with no group or other permission bits, and empty if readable; permission denial is accepted only after verifying those ownership and mode restrictions. No mount may exist beneath it. A Pipelock-rendered launch profile that requests `ProtectHome=tmpfs` also permits its empty, listable, read-only tmpfs mask at exactly `/run/user`, with root `/`, a device that appears nowhere in the host mount table, and no mounts beneath it. [The v257 ProtectHome table](https://github.com/systemd/systemd/blob/v257/src/core/namespace.c#L193-L197) and [the v261 table](https://github.com/systemd/systemd/blob/v261/src/core/namespace.c#L206-L210) specify that mask. Only launches Pipelock renders carry that profile context, so an operator-written unit should omit `ProtectHome=tmpfs`; the mount alone does not authorize this allowance. A `/run` or `/dev/shm` mask whose device is some other mount in PID 1's table is refused with a remedy to remove the extra bind. A `/run` or `/dev/shm` mask with no filesystem identity distinct from the host mount at that path is refused with a remedy to add the runtime mount properties. A `/run/user` mask whose device appears in PID 1's table is refused with a remedy to retain the managed ProtectHome=tmpfs profile and remove conflicting unit overrides or binds at that path. The check detects a device that also appears in PID 1's mount table. It misses sharing visible only in another mount namespace, and a bind whose source was unmounted after binding. A malformed requested mask reports a remedy to retain the profile and remove conflicting overrides or binds. Every other runtime mount or unexpected `/run` entry is refused with its path and a remedy to remove the extra bind or conflicting drop-in. The refusal names the supported credential layout; credential settings that produce a different layout remain refused. [systemd's service code](https://github.com/systemd/systemd/blob/v257/src/core/exec-invoke.c#L3318-L3325) uses `/run/systemd/incoming`, while [systemd.exec(5)](https://github.com/systemd/systemd/blob/v257/man/systemd.exec.xml#L362-L364) names `/run/host/incoming`; the latter isn't accepted by this service-launch check. [The namespace setup](https://github.com/systemd/systemd/blob/v257/src/core/namespace.c#L2805-L2807) creates the propagation source with mode `0600`. `/dev/shm` must be a tmpfs rooted at `/` with the options shown above. An upgraded operator-written unit missing these properties is refused with the exact properties to add. It then runs the rest of the containment preflight, including the nftables ruleset and the private-namespace checks, in the host network and mount namespaces through `nsenter`, because that is where the managed ruleset, host loopback and the operator's own `/tmp` live. The host-side step refuses to run unless it is in both host namespaces, and a missing table or any failed probe fails the pre-start command. A mismatch or inconclusive check on either side fails the pre-start command, so systemd never starts the agent. The command needs `nsenter` from util-linux at `/usr/bin/nsenter`. The signer exits before the agent starts and never receives agent input or output.
 
-Immediately before it executes the tool, `plk-launch` checks its user, its real kernel namespace identity, the interfaces visible in that namespace, and the Pipelock health endpoint. The root preflight and probe 21 also compare the managed namespace with the host and inspect every live process under the agent user. The service settings state the intended isolation. These checks prove the running process received it.
+Immediately before it executes the tool, `plk-launch` checks its user, its real kernel namespace identity, the interfaces visible in that namespace, and the Pipelock health endpoint. The root preflight and probe 21 also compare the managed namespace with the host and inspect every live process under the agent user. The service settings state the intended isolation. These checks inspect the running process, subject to the runtime mount limits above.
 
-The pre-start signer writes the same signed posture capsule path used by `contain run` and labels its signed `contain_launch.launcher` evidence as `systemd-service-prestart:/usr/local/bin/plk-launch`. That label means the signer directly observed the exact managed namespace and working proxy doorway before systemd admitted the pending unprivileged service launch. The tool and arguments on `ExecStartPre` must match `ExecStart`; they describe the pending launch, while the capsule doesn't claim that the agent process had already started. The capsule also omits `filesystem_mode` and `filesystem_binds_sha256`. Pipelock does not render the operator's unit, so it does not test that unit's filesystem and does not sign a filesystem claim taken from config or from a separate transient canary. The filesystem probe is reported as not applicable for an operator-managed unit. That result is not confinement, is not a pass, and does not refuse the service.
+The pre-start signer writes the same signed posture capsule path used by `contain run` and labels its signed `contain_launch.launcher` evidence as `systemd-service-prestart:/usr/local/bin/plk-launch`. That label means the signer observed the managed network namespace and working proxy doorway before systemd admitted the pending unprivileged service launch. Systemd builds a separate mount namespace for each `ExecStartPre` and `ExecStart` command, so the signer observes its own systemd-built twin mount namespace. The signed runtime mount claim is a construction claim, not a direct observation of the agent's mount namespace. The tool and arguments on `ExecStartPre` must match `ExecStart`; they describe the pending launch, while the capsule doesn't claim that the agent process had already started. The capsule also omits `filesystem_mode` and `filesystem_binds_sha256`. Pipelock does not render the operator's unit, so it does not test that unit's filesystem and does not sign a filesystem claim taken from config or from a separate transient canary. The filesystem probe is reported as not applicable for an operator-managed unit. That result is not confinement, is not a pass, and does not refuse the service.
 
 `contain run` makes a different observation. Its root supervisor signs the host-side preflight and intended launch contract, then `plk-launch` independently refuses to execute the child unless the child is in the exact managed namespace. Because the `contain run` signer itself is outside the child namespace, its capsule doesn't claim signer membership in that namespace. The supervisor remains alive and additionally emits the post-session workspace change statement; the unprivileged service path has no long-lived supervisor and therefore emits no final workspace statement.
 
@@ -515,7 +645,7 @@ A login-shell script at `/etc/profile.d/pipelock-contain.sh` exports the same ma
 
 `containment.display.geometry` sets the display size as one `WxH` token (default `1280x1024`, width 320–32768, height 200–32768, at most 16,777,216 pixels). Rerun `contain install` after changing it.
 
-`pipelock contain view` starts a local Unix socket for a standard VNC client. Run it as the configured `operator_user`; add `--control` to allow keyboard and pointer input. The command prints the socket path and an SSH forwarding example.
+`pipelock contain view` starts a local Unix socket for a standard VNC client. Run it as the configured `operator_user`. Add `--control` to allow keyboard and pointer input. The command prints the socket path and an SSH forwarding example. To use the browser from another computer, run that SSH command there and point your VNC client at `localhost:5901`. You can drive the agent's browser while Pipelock continues to enforce its network restrictions. The [contained browser check](browser-reproduction.md#contained-browser-check) exercises the local viewer socket.
 
 ### Xvfb display authorization
 
@@ -539,6 +669,8 @@ This makes compatible tooling work; it does **not** widen egress. Direct (proxy-
 
 Where `verify` proves the boundary is *installed*, `doctor` proves it is *usable*: it runs live checks that the contained agent can actually reach an allowed host through the proxy, and that direct egress is blocked. Run it as root (it sudoes to the agent for the live probes).
 
+Doctor runs its tool compatibility probes from `/`, so the operator's current project directory and package metadata don't affect those probes.
+
 ```bash
 sudo pipelock contain doctor
 ```
@@ -560,7 +692,7 @@ Checks:
 | 2 | `curl_through_proxy` | `curl` reaches an allowed host through the proxy (explicit `--proxy`/`--cacert`). |
 | 3 | `python_through_proxy` | `python` reaches an allowed host via the `pipelock-python` wrapper. |
 | 4 | `node_through_proxy` | node's `fetch()` reaches an allowed host via the `pipelock-node` wrapper + undici shim. |
-| 5 | `dns_failure_clean` | An unresolvable host fails fast with a clean proxy error, no hang, no bypass. |
+| 5 | `dns_failure_clean` | Passes only when curl exits nonzero and the proxy answers the unresolvable probe host with either a `403` carrying exactly one `X-Pipelock-Block-Reason: ssrf_private_ip` and exactly one `X-Pipelock-Block-Reason-Layer: ssrf`, or a plain `502` dial failure with no block-reason headers. Reports FAIL when the CONNECT succeeds and curl completes. Other refusals, any other status, and incomplete proxy evidence report `unknown`. In `mode: strict` that includes the allowlist refusing the probe host, so the check reports `unknown` unless `api_allowlist` admits it. |
 | 6 | `raw_egress_blocked` | A DNS-free direct, proxy-bypassing canary reports that its TCP dial did not complete and coincides with an increment in the positively attributed managed catch-all DROP counter. This is also the root cause a proxy-unaware tool surfaces, so the remediation names the fix. |
 | 7 | `managed_chain_structure` | The live managed nftables chain can be read and has the installed structure. This is a qualified structural result only; check 6 observes packet enforcement. |
 | 8 | `managed_doorway_sockets` | Every managed doorway socket and namespace forwarder is persistently enabled and active. The socket pathname must exist and be a Unix socket. Its socket-activated relay may be inactive between connections and doesn't need to be enabled, but a failed or masked relay reports FAIL. Invalid relay unit-file state reports FAIL; unrecognized state reports `unknown`. Missing or drifted proxy doorway definitions and missing units point at `pipelock contain install`; declared loopback definition drift points at the supported `pipelock contain reload-nft-rules` reconciliation. Socket recovery remedies close the socket before stopping its relay, clear failed or masked states when needed, start the socket, then start its namespace forwarder again. Stopping the socket also stops that forwarder through its systemd `Requires=` dependency, even if it was healthy when observed. A relay-only repair keeps the healthy socket and namespace forwarder running; it only unmasks or resets the failed relay, so the next connection can activate it. If the relay or forwarder is transitioning, or either state is unreadable, socket recovery waits for a fresh observation so it cannot interrupt a transition or strand the dependent forwarder. Only doorways whose managed definitions match installation receive runtime inspection and recovery commands; definition failures do not hide runtime failures in verified siblings. Independent doorway failures remain visible together with their own remedies; a failure takes precedence over an inconclusive observation. These are suggested commands; doctor makes no repairs. Unreadable runtime state and transitional socket, relay, or namespace-forwarder activity report `unknown`. A transition receives a recheck remedy instead of a restart, including when the unit is not persistently enabled; a definite enablement failure still takes precedence over the inconclusive activity. Verify's namespace probe uses the same observations and remedies, but reports FAIL for every inconclusive doorway result because it can't confirm that prerequisite. It continues its live boundary checks only after the doorway passes. |
@@ -569,7 +701,7 @@ Checks:
 | 11 | `viewer_service` (conditional) | Present when `containment.display.backend: xvnc`. The viewer socket is available to its operator. |
 | 12 | `viewer_rfb_access` (conditional) | Present when `containment.display.backend: xvnc`. The viewer RFB socket group is exact. |
 | 13 | `legacy_viewer_acl` (conditional) | Present whenever an agent home directory exists, whatever the current display backend. Obsolete agent-home viewer access is absent. |
-| 14 | `runtime_socket_isolation` | The managed contained-launch wrapper and configured namespace/display units specify the exact runtime mount options. This is a configuration check; the launcher verifies applied mounts before tool execution and posture signing. Restart running services and sessions after upgrades to apply changed unit settings. Missing or stale configuration reports FAIL with `contain install` as the remedy; unreadable state reports `unknown`. This check also applies when filesystem confinement is off. |
+| 14 | `runtime_socket_isolation` | The managed contained-launch wrapper and configured namespace/display units specify the exact runtime mount options. This is a configuration check; the launcher checks applied mounts against the host mount table before tool execution and posture signing, with the limits described under `service-posture`. Restart running services and sessions after upgrades to apply changed unit settings. Missing or stale configuration reports FAIL with `contain install` as the remedy; unreadable state reports `unknown`. This check also applies when filesystem confinement is off. |
 
 Compatibility note: doorway definition failures in `contain verify` now use the same `managed doorway definition ...` detail as `contain doctor`. An unreadable definition reports `could not be read`; readable content that differs from the managed definition reports `is missing or drifted`. Declared loopback definitions retain the `contain reload-nft-rules` remedy. These details can include several independent findings. Automation that matches the previous diagnostic text needs updating; use the JSON record's `name` and `status` fields to identify the probe and its result.
 
@@ -595,7 +727,8 @@ Flags:
 Exit code is 0 if every check passed, 1 if any check failed, and 2 if the
 diagnosis was incomplete because a check skipped or was inconclusive. Missing
 tools skip; unattributable raw-egress failures report `unknown` rather than
-claiming containment.
+claiming containment. A check that reports `off`, such as `filesystem_confinement`
+when `containment.filesystem.mode` is `off`, doesn't change the exit code.
 
 After the result summary, `doctor` prints the resolved evidence paths so operators know where to find audit logs and signed receipts:
 
@@ -628,13 +761,14 @@ By default the command reads `/var/lib/pipelock/contain/egress-events.jsonl`; pa
 
 ## `pipelock contain rollback`
 
-Idempotently undoes `install`. Safe to re-run on a partial install, every step checks state before mutating.
+Rollback removes `/usr/local/bin/pipelock` even with `--keep-data`, including when you ran the installer from that path. Keep a separate copy if you need to use Pipelock afterward. You can rerun rollback with that copy after a partial cleanup.
 
 ```bash
+sudo pipelock contain rollback --dry-run
 sudo pipelock contain rollback
 ```
 
-Removes the `plk-*` and `pipelock-*` wrappers, the node undici shim, the `/etc/profile.d` runtime-contract script, the per-tool agent config, Pipelock's recorded agent-browser launch flag, the sudoers entry, nftables rules, systemd unit migration, and the `pipelock-proxy` / `pipelock-agent` users by default. It preserves `/etc/pipelock` and `/var/lib/pipelock` unless you pass `--keep-data=false`.
+Removes the `plk-*` and `pipelock-*` wrappers, the node undici shim, the `/etc/profile.d` runtime-contract script, the per-tool agent config, Pipelock's recorded agent-browser launch flag, the sudoers entry, nftables rules, systemd unit migration, the credential guard, and the `pipelock-proxy` / `pipelock-agent` users by default. With `--keep-users` the credential guard stays too, because the agent account it guards against still exists. It preserves `/etc/pipelock` and `/var/lib/pipelock` unless you pass `--keep-data=false`.
 
 Flags:
 
@@ -768,6 +902,24 @@ Flags:
 |---|---|---|
 | `--socket` | `$XDG_RUNTIME_DIR/pipelock-contain-view.sock` | Local Unix socket for the VNC client to connect to. Required if `XDG_RUNTIME_DIR` is unset. |
 | `--control` | false | Allow keyboard and pointer control through the relay; without it, the connection is view-only. |
+
+The viewer service (the `pipelock-contain-viewer` systemd unit, not this client
+command) logs control-lease reservations, busy refusals, releases and expiry to
+its own journal as `viewer control lease` records with `event` set to
+`reserved`, `busy`, `released` or `expired`. Each record includes `lease_id`,
+`age_ms` (the lease's age at the transition; for `busy`, the age of the
+holder that blocked the request) and the `viewers` count after the event.
+The process-local `event_seq` records transition order; concurrent log handlers
+can emit records in a different order. Age and viewer count are captured with
+the sequence under the state lock, before handing the record to the logger.
+IDs identify lease reservations within one viewer process; they reset when that
+process restarts and do not identify users or browser tabs. A `reserved` event
+precedes the RFB connection checks and does not prove a successful handshake.
+Events contain no screen content, clipboard data or socket addresses. They are
+service diagnostics, not signed action receipts. Age alone does not establish
+that a connection is stale or authorize disconnecting it.
+
+The same service logs a connection-limit refusal as `viewer connection refused` with `reason=viewer_cap`, the `viewers` count at refusal and `max_viewers`. This limit applies to both view-only and controlling connections. These records contain no connection addresses or RFB content and are separate from control-lease events.
 
 ## `pipelock contain reload-nft-rules`
 

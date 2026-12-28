@@ -76,8 +76,8 @@ func assertResponseScanExemptAdvisory(t *testing.T, text string) {
 	if sizeIdx >= broadIdx || patternIdx >= broadIdx {
 		t.Fatalf("narrow knobs must appear before broad exempt_domains warning: %q", text)
 	}
-	if !strings.Contains(text, "responses are fully unscanned for injection") ||
-		!strings.Contains(text, "oversized over-cap responses") {
+	if !strings.Contains(text, "can stream unscanned") ||
+		!strings.Contains(text, "Event streams and declared SVG stay on separate paths") {
 		t.Fatalf("advisory missing full-unscanned over-cap warning: %q", text)
 	}
 }
@@ -98,24 +98,49 @@ func TestExplainCmd_CleanURLAllowed(t *testing.T) {
 	}
 }
 
+func TestExplainCmd_URLDLPMatchView(t *testing.T) {
+	const target = "https://vendor.example/orders?id=40000000000&page=review&number=00000006"
+	report, err := decodeExplainJSON(t, target)
+	if err == nil || report.Allowed || report.TargetView != explainViewURLQuery ||
+		report.MatchView != "dlp_normalized:query_subsequence" {
+		t.Fatalf("unexpected explanation: %+v, err = %v", report, err)
+	}
+	output, err := runExplainCmd(t, target)
+	if err == nil || !strings.Contains(output, "dlp_normalized:query_subsequence") {
+		t.Fatalf("missing match view in human explanation: %s, err = %v", output, err)
+	}
+}
+
 func TestExplainCmd_CredentialAudienceVerdicts(t *testing.T) {
-	key := "sk-" + "proj-" + strings.Repeat("a", 24)
-	allowed, err := decodeExplainJSON(t, "https://api.openai.com/v1/responses?key="+key)
+	// Google documents the key query on this Maps route. OpenAI's compiled
+	// audience is Bearer on api.openai.com, so the same shape in a query is a
+	// DLP block even on that host.
+	googleKey := "AI" + "za" + "Sy9fK2qLmR7xWvT4bNcZ8pH3jD6gE1uYo0A"
+	allowed, err := decodeExplainJSON(t, "https://maps.googleapis.com/maps/api/js?key="+googleKey)
 	if err != nil || !allowed.Allowed {
 		t.Fatalf("audience explain = %+v, err=%v", allowed, err)
 	}
 	notes := strings.Join(allowed.Notes, "\n")
-	if !strings.Contains(notes, "allowed: credential audience match") || allowed.PatternName != "OpenAI API Key" {
+	if !strings.Contains(notes, "allowed: credential audience match") || allowed.PatternName != "Google API Key" {
 		t.Fatalf("audience explain lacks explicit allow: %+v", allowed)
 	}
 	// Assert the destination the decision was actually made against. Without
 	// this the test passes even if explain reports the wrong host, which is the
 	// one field an operator uses to check the allow was for the right place.
-	if !strings.Contains(notes, "canonical destination api.openai.com") {
+	if !strings.Contains(notes, "canonical destination maps.googleapis.com") {
 		t.Fatalf("allow note omits the canonical destination: %+v", allowed.Notes)
 	}
 
-	blocked, err := decodeExplainJSON(t, "https://api.vendor.example/v1/responses?key="+key)
+	openAIKey := "sk-" + "proj-" + strings.Repeat("a", 24)
+	queryBlocked, err := decodeExplainJSON(t, "https://api.openai.com/v1/responses?key="+openAIKey)
+	if err == nil || queryBlocked.Allowed {
+		t.Fatalf("query-carried OpenAI key = %+v, err=%v", queryBlocked, err)
+	}
+	if queryBlocked.PatternName != "OpenAI API Key" || queryBlocked.Host != "api.openai.com" || !strings.Contains(queryBlocked.Reason, "DLP match: OpenAI API Key") {
+		t.Fatalf("query-carried OpenAI key explain = %+v", queryBlocked)
+	}
+
+	blocked, err := decodeExplainJSON(t, "https://api.vendor.example/v1/responses?key="+openAIKey)
 	if err == nil || blocked.Allowed {
 		t.Fatalf("non-audience explain = %+v, err=%v", blocked, err)
 	}
@@ -126,7 +151,7 @@ func TestExplainCmd_CredentialAudienceVerdicts(t *testing.T) {
 	if !strings.Contains(blocked.Reason, "canonical destination api.vendor.example") {
 		t.Fatalf("block reason omits the canonical destination: %q", blocked.Reason)
 	}
-	if !strings.Contains(blocked.Reason, "blocked: credential audience mismatch") || !strings.Contains(blocked.Reason, "*.openai.com") || blocked.Remediation == nil || !blocked.Remediation.Immutable {
+	if !strings.Contains(blocked.Reason, "blocked: credential audience mismatch") || !strings.Contains(blocked.Reason, "api.openai.com") || strings.Contains(blocked.Reason, "*.openai.com") || blocked.Remediation == nil || !blocked.Remediation.Immutable {
 		t.Fatalf("non-audience explain lacks immutable mismatch guidance: %+v", blocked)
 	}
 	if strings.Contains(blocked.Remediation.Knob, "exempt_domains") {
@@ -175,7 +200,7 @@ response_scanning:
 	if !strings.Contains(notes, "full-trust streaming bypass is inactive") {
 		t.Fatalf("notes missing disabled-mode caveat: %q", notes)
 	}
-	if strings.Contains(notes, "responses are fully unscanned for injection") {
+	if strings.Contains(notes, "can stream unscanned") {
 		t.Fatalf("disabled response-scanning notes must not claim active full-trust streaming bypass: %q", notes)
 	}
 }
@@ -479,7 +504,7 @@ func TestExplainCmd_SurfaceModes(t *testing.T) {
 		},
 		{
 			name:           "file injection block",
-			args:           []string{"--file", blockFile},
+			args:           []string{"--config", writeConfig(t, "prompt_injection_detection:\n  enabled: true\nresponse_scanning:\n  enabled: true\n  action: block\n"), "--file", blockFile},
 			wantSurface:    explainSurfaceFile,
 			wantScanner:    scanner.DecideInjectionLabel,
 			wantKnob:       "response_scanning",
@@ -956,6 +981,7 @@ func TestExplainSurface_EnvNoteAcrossModesAndVerdicts(t *testing.T) {
 		wantNote   bool
 	}{
 		{name: "defaults", wantNote: true},
+		{name: "opted in", yaml: "prompt_injection_detection:\n  enabled: true\n", wantNote: true},
 		{name: "omitted", yaml: "mode: balanced\n", wantNote: true},
 		{name: "null", yaml: "dlp:\n  scan_env: null\n", wantNote: true},
 		{name: "blank", yaml: "dlp:\n  scan_env:\n", wantNote: true},
@@ -994,7 +1020,8 @@ response_scanning:
 				{name: "tool allow", args: []string{"--tool", "mcp__x__run", "--input", `{"cmd":"echo hello"}`}, allowed: true},
 				{name: "tool block", args: []string{"--tool", "bash", "--input", `{"cmd":"rm -rf /tmp/demo"}`}},
 				{name: "file allow", args: []string{"--file", fileAllowed}, allowed: true},
-				{name: "file block", args: []string{"--file", fileBlocked}},
+				// The built-in phrase blocks only when the config asks for it.
+				{name: "file block", args: []string{"--file", fileBlocked}, allowed: setting.name != "opted in"},
 			} {
 				t.Run(surface.name, func(t *testing.T) {
 					args := append(append([]string{}, prefix...), surface.args...)
@@ -1013,6 +1040,94 @@ response_scanning:
 						t.Fatalf("human output=%q, want env note=%v", out, setting.wantNote)
 					}
 				})
+			}
+		})
+	}
+}
+
+func TestExplainGoogleEditorIDScope(t *testing.T) {
+	const id = "pTyGJMuHbEL31IeL2HPcHyGcFRl1SPnXNYvMIHa_2o76"
+	const route = "https://docs.google.com/document/d/"
+	cfg := writeConfig(t, "mode: balanced\n")
+	for _, tt := range []struct {
+		name, suffix string
+		wantAllow    bool
+	}{
+		{"ordinary link", "/edit", true},
+		{"second ID", "/" + id, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			report, err := decodeExplainJSON(t, "--config", cfg, route+id+tt.suffix)
+			if report.Allowed != tt.wantAllow || (err == nil) != tt.wantAllow {
+				t.Fatalf("allowed=%v, error=%v, reason=%q", report.Allowed, err, report.Reason)
+			}
+			notes := strings.Join(report.Notes, "\n")
+			if !strings.Contains(notes, route+" (Google editor ID segment only)") || strings.Contains(notes, id) {
+				t.Fatalf("expected only the rule scope in notes, got %q", notes)
+			}
+			if !tt.wantAllow && (report.Remediation == nil ||
+				!strings.Contains(report.Remediation.Knob, "fetch_proxy.monitoring.path_entropy_exclusions")) {
+				t.Fatalf("missing path-entropy remediation: %+v", report.Remediation)
+			}
+		})
+	}
+}
+
+func TestExplainToolVerifiedCallerScope(t *testing.T) {
+	raw := `mcp_door:
+  enabled: true
+  mode: jwt
+  issuer: https://issuer.example
+  audience: https://resource.example/mcp
+  jwks_file: /keys.json
+  enrollments: [{subject: first, client_id: fixture-client}]
+mcp_tool_policy:
+  enabled: true
+  action: block
+  rules:
+    - name: conditional
+      tool_pattern: '^mcp__fixture__run$'
+      %s: [{subject: first, client_id: fixture-client}]
+`
+	for _, tc := range []struct {
+		selector, verdict string
+		allowed           bool
+	}{
+		{"callers", "ALLOWED", true},
+		{"except_callers", "BLOCKED", false},
+	} {
+		t.Run(tc.selector, func(t *testing.T) {
+			path := writeConfig(t, fmt.Sprintf(raw, tc.selector))
+			report, _ := decodeExplainJSON(t, "--config", path, "--tool", "mcp__fixture__run", "--input", "{}")
+			notes := strings.Join(report.Notes, " ")
+			if report.Allowed != tc.allowed || !report.WithoutVerifiedDoorCaller || !strings.Contains(notes, tc.selector) ||
+				!strings.Contains(notes, "fixture-client") || !strings.Contains(notes, "depends on the verified door caller") {
+				t.Fatalf("unqualified tool policy verdict: %+v", report)
+			}
+			var out bytes.Buffer
+			printExplainReport(&out, report, explainPrintOptions{})
+			if !strings.Contains(out.String(), "Verdict without a verified door caller: "+tc.verdict) {
+				t.Fatalf("text verdict hid caller scope: %s", out.String())
+			}
+		})
+	}
+}
+
+func TestExplainGraphDriveIDScope(t *testing.T) {
+	const route = "https://graph.microsoft.com/v1.0/drives/"
+	const id = "b!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+	const item = "01ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
+	const me = "https://graph.microsoft.com/v1.0/me/drive/items/"
+	for _, tc := range []struct{ name, target, scope string }{
+		{"drive", route + id, route + " (Microsoft Graph drive ID segment only)"},
+		{"both", route + id + "/items/" + item, route + " (Microsoft Graph drive and item ID segments only)"},
+		{"item", me + item, me + " (Microsoft Graph item ID segment only)"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			report, err := decodeExplainJSON(t, "--config", writeConfig(t, "mode: balanced\n"), tc.target)
+			notes := strings.Join(report.Notes, "\n")
+			if err != nil || !report.Allowed || !strings.Contains(notes, tc.scope) || strings.Contains(notes, id) || strings.Contains(notes, item) {
+				t.Fatalf("allowed=%v error=%v notes=%q", report.Allowed, err, notes)
 			}
 		})
 	}

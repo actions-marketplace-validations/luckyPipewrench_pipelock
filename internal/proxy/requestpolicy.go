@@ -5,16 +5,22 @@ package proxy
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
+	"net/url"
 	"strings"
 
 	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/blockreason"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/jsonscan"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
 	"github.com/luckyPipewrench/pipelock/internal/reqpolicy"
+	"github.com/luckyPipewrench/pipelock/internal/responseencoding"
 )
 
 // blockLayerRequestPolicy labels request_policy decisions on receipts and audit
@@ -23,6 +29,14 @@ import (
 // leaves UNSET (request_policy is not a scanner.Scanner* pipeline layer, so the
 // reason code conveys the layer; see requestPolicyBlockInfo).
 const blockLayerRequestPolicy = "request_policy"
+
+// requestPolicyAuditAction is the decision-counter label for a configured
+// block that audit mode observes instead of refusing.
+const requestPolicyAuditAction = "audit_block"
+
+// requestPolicyWouldBlockSuffix marks an anomaly whose enforce-mode action
+// would have been block.
+const requestPolicyWouldBlockSuffix = " would_block=true"
 
 // headerContentType is the request Content-Type header, used to populate
 // RequestMeta.ContentType for content_type-scoped rules.
@@ -58,6 +72,20 @@ type requestPolicyInput struct {
 	Headers     http.Header // resolved for method-override detection
 	Body        []byte
 	BodyRead    bool
+	// Config is the configuration the request was admitted under. When set,
+	// the body limit comes from it, so a reload between admission and the body
+	// read cannot change the limit this request is held to.
+	Config *config.Config
+	// WireBody is the original compressed body when Body is the decoded view.
+	// WireBodySet distinguishes that original, including an empty one, from
+	// an identity body that was not decoded.
+	WireBody    []byte
+	WireBodySet bool
+	// UndecodableEncodingSettled is set after the body was fully read and its
+	// Content-Encoding could not be decoded. Body predicates and batch parsing
+	// must not run on those wire bytes. on_undecodable_encoding already decided
+	// them, separately from on_parse_error.
+	UndecodableEncodingSettled bool
 
 	Transport string
 	Target    string // full URL or host:port, for receipt/audit correlation
@@ -80,9 +108,12 @@ type requestPolicyInput struct {
 // only for an enforced (non-shadow) block; warn and shadow matches return
 // Block=false after being logged and counted, so the request forwards.
 type requestPolicyResult struct {
-	Block  bool
-	Info   blockreason.Info
-	Reason string // operator-facing reason from the matched rule, safe to surface
+	Block bool
+	// Observed is true when audit mode forwarded a configured rule block.
+	// The request continues, and it does not earn clean adaptive credit.
+	Observed bool
+	Info     blockreason.Info
+	Reason   string // operator-facing reason from the matched rule, safe to surface
 }
 
 // evaluateRequestPolicy evaluates the active ruleset against a request. It
@@ -108,6 +139,10 @@ type requestPolicyBody struct {
 	jsonDoc     any
 	jsonDupKeys map[string]struct{}
 	jsonParsed  bool
+	exactURL    string
+	bodySHA256  string
+	// jsonAmbiguous is true when the body repeats an object key at any depth.
+	jsonAmbiguous bool
 }
 
 func requestPolicyMeta(host, method, path, contentType string, body requestPolicyBody) reqpolicy.RequestMeta {
@@ -115,6 +150,8 @@ func requestPolicyMeta(host, method, path, contentType string, body requestPolic
 		Host: host, Method: method, Path: path, ContentType: contentType,
 		Operations: body.ops, JSONBody: body.jsonDoc, JSONBodyParsed: body.jsonParsed,
 		JSONDupKeys: body.jsonDupKeys,
+		ExactURL:    body.exactURL, JSONBodySHA256: body.bodySHA256,
+		JSONAmbiguous: body.jsonAmbiguous,
 	}
 }
 
@@ -124,6 +161,9 @@ func (p *Proxy) evaluateRequestPolicy(host, baseMethod string, headers http.Head
 		return reqpolicy.Decision{}
 	}
 	eff := reqpolicy.EffectiveMethod(baseMethod, headers)
+	if reqpolicy.HasMethodOverride(headers) {
+		body.exactURL, body.bodySHA256 = "", ""
+	}
 	d := m.Evaluate(requestPolicyMeta(host, eff, path, contentType, body))
 	base := strings.ToUpper(strings.TrimSpace(baseMethod))
 	if eff != base {
@@ -214,8 +254,11 @@ func (p *Proxy) evaluateRequestPolicyUninspectableBatch(in requestPolicyInput, a
 	return d
 }
 
-func (p *Proxy) requestPolicyBodyLimit() int {
-	cfg := p.cfgPtr.Load()
+func (p *Proxy) requestPolicyBodyLimit(admitted *config.Config) int {
+	cfg := admitted
+	if cfg == nil {
+		cfg = p.cfgPtr.Load()
+	}
 	if cfg != nil && cfg.RequestBodyScanning.MaxBodyBytes > 0 {
 		return cfg.RequestBodyScanning.MaxBodyBytes
 	}
@@ -234,23 +277,87 @@ func (p *Proxy) prepareRequestPolicyBody(r *http.Request, in *requestPolicyInput
 		in.BodyRead = true
 		return requestPolicyResult{}
 	}
-	limit := p.requestPolicyBodyLimit()
-	buf, err := io.ReadAll(io.LimitReader(r.Body, int64(limit)+1))
+	limit := p.requestPolicyBodyLimit(in.Config)
+	raw, err := io.ReadAll(io.LimitReader(r.Body, int64(limit)+1))
 	if err != nil {
-		return p.requestPolicyReadBlocked(*in, fmt.Sprintf("request body could not be inspected: %v", err))
+		return p.requestPolicyReadBlocked(*in, requestBodyReadFailureReason(err))
 	}
-	if len(buf) > limit {
+	if len(raw) > limit {
 		return p.requestPolicyReadBlocked(*in, fmt.Sprintf("request body exceeds max_body_bytes (%d)", limit))
 	}
-	r.Body = io.NopCloser(bytes.NewReader(buf))
-	r.ContentLength = int64(len(buf))
-	bufCopy := buf
-	r.GetBody = func() (io.ReadCloser, error) {
-		return io.NopCloser(bytes.NewReader(bufCopy)), nil
+	// A single gzip, x-gzip, or deflate body that finishes is matched on its
+	// decoded text and forwarded as sent. A decoded size over the limit is
+	// refused like any oversized body. A coding this path does not decode, or
+	// a body that does not decode completely, is not inspected: the original
+	// bytes stay forwardable and on_undecodable_encoding decides them. That
+	// action is separate from on_parse_error. The decision is unmarked, so
+	// an enforced block stays refused when enforce is false.
+	inspected := raw
+	wire := raw
+	undecodable := false
+	coding, codingErr := responseencoding.ParseRequestCoding(r.Header.Values("Content-Encoding"))
+	switch {
+	case len(raw) == 0:
+		// A body that was read and holds no bytes, such as an empty chunked
+		// request, has nothing a rule could miss. Its declared coding does
+		// not make it undecodable; ordinary empty-body evaluation follows.
+	case codingErr != nil:
+		undecodable = true
+	case coding != "":
+		decoded, decErr := responseencoding.ReadDecoded(coding, raw, limit)
+		if decErr != nil {
+			undecodable = true
+			break
+		}
+		if len(decoded) > limit {
+			return p.requestPolicyReadBlocked(*in, fmt.Sprintf("request body exceeds max_body_bytes (%d)", limit))
+		}
+		inspected = decoded
+		in.WireBody = append([]byte(nil), wire...)
+		in.WireBodySet = true
 	}
-	in.Body = buf
+	r.Body = io.NopCloser(bytes.NewReader(wire))
+	r.ContentLength = int64(len(wire))
+	wireCopy := wire
+	r.GetBody = func() (io.ReadCloser, error) {
+		return io.NopCloser(bytes.NewReader(wireCopy)), nil
+	}
+	in.Body = inspected
 	in.BodyRead = true
+	if !undecodable {
+		return requestPolicyResult{}
+	}
+	in.UndecodableEncodingSettled = true
+	d := p.requestPolicyUndecodableDecision(*in)
+	// warn and allow stay forwardable. The caller still runs apply so a
+	// stricter route-only rule is metered once, through the same finalizer.
+	// An enforced block stops here: the body stream is intact, but the
+	// decision is already final.
+	if d.Enforced() && d.Action == config.ActionBlock {
+		return p.finalizeRequestPolicyDecision(*in, d)
+	}
 	return requestPolicyResult{}
+}
+
+// requestPolicyUndecodableReason is the reason recorded when a body rule or
+// batch endpoint is decided by on_undecodable_encoding.
+const requestPolicyUndecodableReason = "undecodable_content_encoding"
+
+// requestPolicyUndecodableDecision applies on_undecodable_encoding to every
+// route-matched body predicate and batch endpoint. except rules stay block
+// inside EvaluateUninspectable even when the configured action is warn or
+// allow. The wire bytes are not parsed, so on_parse_error and GraphQL key
+// checks do not run on a coding this path did not decode.
+func (p *Proxy) requestPolicyUndecodableDecision(in requestPolicyInput) reqpolicy.Decision {
+	action := p.requestPolicyMatcher().OnUndecodableEncoding()
+	d := p.evaluateRequestPolicyUninspectable(in, action, reqpolicy.PredAnyBody)
+	d = reqpolicy.Stricter(d, p.evaluateRequestPolicyUninspectableBatch(in, action))
+	if d.Matched() {
+		// Name the cause. The rule's own reason describes the operation it
+		// guards, which is not why this request was decided.
+		d.Reason = requestPolicyUndecodableReason
+	}
+	return d
 }
 
 // requestPolicyReadBlocked handles a request body that cannot be read or
@@ -262,13 +369,14 @@ func (p *Proxy) prepareRequestPolicyBody(r *http.Request, in *requestPolicyInput
 // shared finalizer so it is metered, audited, and receipted like any other
 // match. reason is logged as bounded audit context for the failure cause.
 func (p *Proxy) requestPolicyReadBlocked(in requestPolicyInput, reason string) requestPolicyResult {
-	m := p.requestPolicyMatcher()
-	if m == nil {
-		return requestPolicyResult{}
-	}
 	p.logger.LogAnomaly(in.AuditCtx, blockLayerRequestPolicy, reason, 0)
 	d := p.evaluateRequestPolicyUninspectable(in, config.ActionBlock, reqpolicy.PredAnyBody)
 	d = reqpolicy.Stricter(d, p.evaluateRequestPolicyUninspectableBatch(in, config.ActionBlock))
+	// A reload can remove the matching rule during the read. A shadow rule
+	// also cannot make a partially consumed stream safe to forward.
+	if !d.Enforced() || d.Action != config.ActionBlock {
+		d = reqpolicy.Decision{Action: config.ActionBlock, RuleName: "body_uninspectable", Reason: "request body could not be inspected"}
+	}
 	return p.finalizeRequestPolicyDecision(in, d)
 }
 
@@ -282,6 +390,12 @@ func (p *Proxy) requestPolicyReadBlocked(in requestPolicyInput, reason string) r
 // suppress a request_policy block.
 func (p *Proxy) applyRequestPolicy(in requestPolicyInput) requestPolicyResult {
 	d := p.evaluateRequestPolicy(in.Host, in.Method, in.Headers, in.Path, in.ContentType, requestPolicyBody{})
+	if in.UndecodableEncodingSettled {
+		// Route-only rules still apply. Body predicates and the batch envelope
+		// are not evaluated on bytes this path did not decode.
+		d = reqpolicy.Stricter(d, p.requestPolicyUndecodableDecision(in))
+		return p.finalizeRequestPolicyDecision(in, d)
+	}
 	if !in.DeferBodyPredicate {
 		d = reqpolicy.Stricter(d, p.evaluateRequestPolicyBodyPredicates(in))
 	}
@@ -330,8 +444,23 @@ func (p *Proxy) evaluateRequestPolicyBodyPredicates(in requestPolicyInput) reqpo
 	}
 	ops, gqlParseOK, gqlOpaque := extractRequestPolicyOperations(in)
 	jsonDoc, jsonDupKeys, jsonParsed := parseRequestPolicyJSONBody(in)
+	body := requestPolicyBody{ops: ops, jsonDoc: jsonDoc, jsonDupKeys: jsonDupKeys, jsonParsed: jsonParsed}
+	meta := requestPolicyMeta(in.Host, in.Method, in.Path, in.ContentType, body)
+	if jsonParsed && m.NeedsExactRequest(meta) && jsonscan.RejectDuplicateKeys(in.Body) != nil {
+		body.jsonAmbiguous = true
+	}
+	if jsonParsed && m.NeedsExactRequest(meta) && !body.jsonAmbiguous {
+		u, urlErr := url.Parse(in.Target)
+		canonical, canonOK := config.CanonicalExactRequestURL(in.Target)
+		mediaType, _, typeErr := mime.ParseMediaType(in.ContentType)
+		if urlErr == nil && canonOK && typeErr == nil && mediaType == "application/json" &&
+			u.Hostname() == in.Host && u.EscapedPath() == in.Path && u.RawQuery == in.Query {
+			digest := sha256.Sum256(in.Body)
+			body.exactURL, body.bodySHA256 = canonical, hex.EncodeToString(digest[:])
+		}
+	}
 	d := p.evaluateRequestPolicy(in.Host, in.Method, in.Headers, in.Path, in.ContentType,
-		requestPolicyBody{ops: ops, jsonDoc: jsonDoc, jsonDupKeys: jsonDupKeys, jsonParsed: jsonParsed})
+		body)
 	switch {
 	case !gqlParseOK:
 		d = reqpolicy.Stricter(d, p.evaluateRequestPolicyUninspectable(in, m.OnParseError(), reqpolicy.PredGraphQL))
@@ -354,20 +483,37 @@ func (p *Proxy) finalizeRequestPolicyDecision(in requestPolicyInput, d reqpolicy
 	if !d.Matched() {
 		return requestPolicyResult{}
 	}
+	if p.requestPolicyAuditLift(in, d) {
+		// A configured rule block on inspected content is observed. Nil config
+		// and every unmarked block stay on the refusal path below.
+		p.metrics.RecordRequestPolicyDecision(d.RuleName, requestPolicyAuditAction)
+		detail := fmt.Sprintf("rule=%s action=%s shadow=%t%s", d.RuleName, d.Action, d.Shadow, requestPolicyWouldBlockSuffix)
+		p.logger.LogAnomaly(in.AuditCtx, blockLayerRequestPolicy, detail, 0)
+		return requestPolicyResult{Observed: true}
+	}
 	p.metrics.RecordRequestPolicyDecision(d.RuleName, d.Action)
 
 	if !d.Enforced() || d.Action != config.ActionBlock {
 		// Warn or shadow: log the would-be action and forward. Detail carries
 		// only bounded, operator-defined labels - never body or matched content.
-		p.logger.LogAnomaly(in.AuditCtx, blockLayerRequestPolicy,
-			fmt.Sprintf("rule=%s action=%s shadow=%t", d.RuleName, d.Action, d.Shadow), 0)
+		detail := fmt.Sprintf("rule=%s action=%s shadow=%t", d.RuleName, d.Action, d.Shadow)
+		if d.Reason == requestPolicyUndecodableReason {
+			detail += " cause=" + requestPolicyUndecodableReason
+		}
+		p.logger.LogAnomaly(in.AuditCtx, blockLayerRequestPolicy, detail, 0)
 		return requestPolicyResult{}
 	}
 
 	// Enforced block. Receipt recording is best effort: an emission failure
 	// never weakens the policy decision, but it must not leave a response header
 	// pointing at a receipt that was not recorded.
-	p.logger.LogBlocked(in.AuditCtx, blockLayerRequestPolicy, d.RuleName)
+	blockDetail := d.RuleName
+	if d.Reason == requestPolicyUndecodableReason {
+		// The rule name alone does not say the body was not decoded. The
+		// receipt pattern and the metric label stay the bare rule name.
+		blockDetail += ": " + requestPolicyUndecodableReason
+	}
+	p.logger.LogBlockedDetail(in.AuditCtx, blockLayerRequestPolicy, blockDetail, audit.BlockDetail{Class: forwardDenialClass(forwardDenialRequestPolicy)})
 	actionID := ""
 	if in.Emit != nil {
 		candidateActionID := receipt.NewActionID()
@@ -390,6 +536,20 @@ func (p *Proxy) finalizeRequestPolicyDecision(in requestPolicyInput, d reqpolicy
 		reason = d.RuleName
 	}
 	return requestPolicyResult{Block: true, Info: p.requestPolicyBlockInfo(actionID), Reason: reason}
+}
+
+// requestPolicyAuditLift reports whether this block is a configured rule
+// match that audit mode observes. The rules are read live on every call, so
+// the enforce flag is too: the admitted config and the live config must both
+// have enforcement off. A tunnel or socket admitted in audit mode therefore
+// refuses once a reload turns enforcement on, and one admitted under
+// enforcement keeps refusing after a reload turns it off. A nil config on
+// either side refuses.
+func (p *Proxy) requestPolicyAuditLift(in requestPolicyInput, d reqpolicy.Decision) bool {
+	if !p.auditEnforcementOff(in.Config) {
+		return false
+	}
+	return d.Enforced() && d.Action == config.ActionBlock && d.RuleMatch
 }
 
 // requestPolicyBlockInfo builds the X-Pipelock-Block-Reason metadata for a

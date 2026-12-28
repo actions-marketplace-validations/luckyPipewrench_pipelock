@@ -36,17 +36,24 @@ The package exposes `pipelock-verifier-ts` after build.
 pipelock-verifier-ts audit-packet PATH [--json] [--key HEX_OR_FILE]... [--offline]
 pipelock-verifier-ts chain PATH [--json] [--key HEX_OR_FILE]... [--rotation-endorsement FILE]... [--allow-unpinned] [--allow-prefix] [--expect-head HASH] [--expect-seq N] [--dir] [--session-id ID] [--group ID]
 pipelock-verifier-ts receipt PATH [--json] [--key HEX_OR_FILE]
+pipelock-verifier-ts aarp PATH --trust TRUST_JSON [--chain] [--allow-prefix] [--expect-head HASH] [--expect-seq N] [--json]
 ```
 
 Exit codes match the Go verifier:
 
-| Code | Meaning                                     |
-| ---- | ------------------------------------------- |
-| 0    | valid                                       |
-| 1    | invalid                                     |
-| 2    | runtime error                               |
-| 3    | valid prefix, end unproven (chain commands) |
-| 64   | CLI usage error                             |
+| Code | Meaning                                                                  |
+| ---- | ------------------------------------------------------------------------ |
+| 0    | valid                                                                    |
+| 1    | invalid                                                                  |
+| 2    | runtime error                                                            |
+| 3    | valid prefix, end unproven (`chain`, `aarp --chain`, and `audit-packet`) |
+| 64   | CLI usage error                                                          |
+
+`aarp --chain` verifies contiguous links and a trusted signature on each
+envelope. The first envelope must be the genesis link. AARP has no terminal
+record, so the default result is `VALID PREFIX, END UNPROVEN` with exit code `3`.
+`--expect-head` or `--expect-seq` proves the endpoint when it matches; the
+explicit `--allow-prefix` option returns zero and keeps the prefix status.
 
 `audit-packet` validates `packet.json` against `sdk/audit-packet/v0.json`, applies the structural v0 checks, and re-verifies the referenced receipt chain unless `--offline` is set. `chain` accepts either an `evidence.jsonl` file or a recorder session directory with `--dir`. `receipt` verifies one receipt JSON file. For EvidenceReceipt v2, `receipt` requires a pinned `--key`, verifies the JCS preimage, and enforces strict validation for supported v2 payload kinds, including source-span rules for `proxy_decision_with_spans`.
 
@@ -88,6 +95,23 @@ receipt-chain verification.
 
 When full verification fails, the report never repeats the packet's own trust claim: a packet that claimed `verdict: valid` or `self_consistent_only` is reported as `verdict: invalid` with `trusted: false` and `valid: false`. A successful report is unchanged.
 
+## Receipt v3
+
+Run `pipelock-verifier-ts v3 --key HEX PATH` to verify one file, a set of v3 files, or a directory with v3 evidence. Mixed old-format and v3 evidence returns `USE_HOST_VERIFIER`; run `pipelock verify-receipt --chain <dir>`. Repeat `--key` to pin multiple signers. Use `--format v3` for a single file whose name omits the v3 suffix. Use `v3 --claims PATH` to check which format the file claims.
+
+The command writes a canonical JSON verification result. Pass `--output projection` for the fields compared across verifiers. The result carries the process exit code. Usage and read errors exit 2 with a message on stderr.
+
+```ts
+import { canonicalV3, verifyV3Paths } from "@pipelock/verifier-ts";
+
+const { result, projection } = await verifyV3Paths(["evidence-dir"], {
+  directory: true,
+  keys: [publicKeyHex],
+});
+console.log(result.verdict);
+console.log(canonicalV3(projection));
+```
+
 ## Development
 
 ```bash
@@ -106,15 +130,15 @@ signer or verdict. The report uses `verdict: schema_checked_trust_unverified`,
 consumers must require full chain verification before accepting a trusted
 verdict.
 
-## Fixture-only secret-egress receipts
+## Secret-egress receipts
 
-The `receipt` command also understands the candidate EvidenceReceipt v2 kind
+The `receipt` command also understands the EvidenceReceipt v2 kind
 `secret_egress_decision_v1`, exercised by the shared signed corpus under
 `sdk/conformance/testdata/secret-egress-v1/`. It requires the matching critical
 feature, policy hash, registry commitment and strict typed decision fields.
 Ordinary JCS formatting semantics are preserved. Structural/signature success
 does not establish registry membership, policy compliance, producer coverage or
-durable append; no production transport emits this kind yet.
+durable append. Pipelock signs this kind on legacy flight recorders.
 
 Use `runReceipt` or recorder extraction for untrusted serialized input. These
 paths check the new-kind source profile before typed verification, including
@@ -134,4 +158,4 @@ Receipt-chain CLI verification returns 0 only when integrity verifies and the en
 
 A terminal signed `session_close` proves the action-chain endpoint when its run's `session_open` names a per-run recorder session (`<base>.run.<id>`). Chains written before Pipelock v3.6.0 recorded every run under one shared session and resumed it after each restart, so their closes don't prove the end; pin those or accept the prefix. A complete receipt-group close proves its group scope. `--expect-head HASH` or `--expect-seq N` checks an independently known final receipt hash or sequence. A signer key, restart link, or recovery seal alone doesn't prove an end. Mixed action/evidence input verifies both chains, with pins applied to the evidence chain. Directory verification requires proof for every selected run; select one run before supplying a pin across several runs.
 
-JSON separates `integrity`, `end_proof` (`proven` and checked `evidence`), `scope`, and `status` from signer trust. Low-level prefix-verification APIs and signed formats retain their existing contracts. Audit Packet, AARP, provenance, and single-receipt commands retain their existing exit codes.
+JSON separates `integrity`, `end_proof` (`proven` and checked `evidence`), `scope`, and `status` from signer trust. Low-level prefix-verification APIs and signed formats retain their existing contracts. Provenance and single-receipt commands retain their existing exit codes. `audit-packet` returns `3` when the packet's chain verifies but doesn't end with a signed `session_close` from a per-run session; it has no prefix opt-in. AARP chain mode returns `3` for a valid prefix unless an endpoint pin or `--allow-prefix` is supplied.

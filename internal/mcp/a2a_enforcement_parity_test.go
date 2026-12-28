@@ -6,6 +6,7 @@ package mcp
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -149,7 +150,11 @@ func TestScanHTTPInput_A2AChainNonMatchAllows(t *testing.T) {
 
 func TestRunHTTPListenerProxy_A2ASessionBindingBlocksNoBaseline(t *testing.T) {
 	var upstreamCalls atomic.Int32
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/" {
+			rejectMisroutedMCPBackendRequest(t, w, r)
+			return
+		}
 		upstreamCalls.Add(1)
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"ok":true}}`))
@@ -214,6 +219,8 @@ func TestScanHTTPInput_A2ASessionBindingDoesNotUseSameNamedTool(t *testing.T) {
 func TestScanHTTPInput_A2ATaintAskDeniedWithoutApprover(t *testing.T) {
 	sc := testScannerWithAction(t, config.ActionWarn)
 	cfg := config.Defaults()
+	// Strict keeps the ordinary-exposure publish hold this test exercises.
+	cfg.Taint.Policy = config.ModeStrict
 	rec := &taintRecorder{}
 	rec.ObserveRisk(session.RiskObservation{
 		Source: session.TaintSourceRef{
@@ -236,6 +243,7 @@ func TestScanHTTPInput_A2ATaintAskDeniedWithoutApprover(t *testing.T) {
 	if !strings.Contains(blocked.ErrorMessage, "external_publish_after_untrusted_external_exposure") {
 		t.Fatalf("ErrorMessage = %q, want taint reason", blocked.ErrorMessage)
 	}
+	assertTaintHintRPC(t, *blocked)
 }
 
 func TestEvaluateMCPInputGates_A2ATaintActionRefDoesNotCollideWithSameNamedTool(t *testing.T) {
@@ -509,6 +517,8 @@ func TestForwardScannedInput_A2ASessionBindingDoesNotUseSameNamedTool(t *testing
 func TestForwardScannedInput_A2ATaintAskDeniedWithoutApprover(t *testing.T) {
 	sc := testScannerWithAction(t, config.ActionWarn)
 	cfg := config.Defaults()
+	// Strict keeps the ordinary-exposure publish hold this test exercises.
+	cfg.Taint.Policy = config.ModeStrict
 	rec := &taintRecorder{}
 	rec.ObserveRisk(session.RiskObservation{
 		Source: session.TaintSourceRef{
@@ -543,6 +553,7 @@ func TestForwardScannedInput_A2ATaintAskDeniedWithoutApprover(t *testing.T) {
 	var gotBlock bool
 	for br := range blockedCh {
 		if strings.Contains(br.ErrorMessage, "external_publish_after_untrusted_external_exposure") {
+			assertTaintHintRPC(t, br)
 			gotBlock = true
 		}
 	}
@@ -653,5 +664,27 @@ func TestForwardScannedInput_A2ABodyURLFieldBlocks(t *testing.T) {
 	}
 	if !strings.Contains(logW.String(), "a2a input blocked") {
 		t.Fatalf("expected A2A body gate log, got: %s", logW.String())
+	}
+}
+
+func assertTaintHintRPC(t *testing.T, br BlockedRequest) {
+	t.Helper()
+	var response struct {
+		JSONRPC string          `json:"jsonrpc"`
+		ID      json.RawMessage `json:"id"`
+		Error   struct {
+			Code    int    `json:"code"`
+			Message string `json:"message"`
+			Data    struct {
+				Hint string `json:"hint"`
+			} `json:"data"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(blockRequestResponse(br), &response); err != nil {
+		t.Fatal(err)
+	}
+	hint := session.TaintApprovalUnavailableHint(session.ActionClassPublish)
+	if response.JSONRPC != "2.0" || string(response.ID) != "1" || response.Error.Code != -32002 || response.Error.Data.Hint != hint || !strings.Contains(response.Error.Message, hint) {
+		t.Fatalf("response = %+v", response)
 	}
 }

@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/luckyPipewrench/pipelock/internal/mcp/jsonrpc"
 )
@@ -118,6 +119,26 @@ func (f MCPFrame) IsToolsCall() bool {
 	return f.Method == methodToolsCall
 }
 
+const methodToolsList = "tools/list"
+
+func (f MCPFrame) isFirstToolListPage() bool {
+	if f.Method != methodToolsList || f.ParseErr != nil {
+		return false
+	}
+	var request struct {
+		Params map[string]json.RawMessage `json:"params"`
+	}
+	if json.Unmarshal(f.Raw, &request) != nil {
+		return false
+	}
+	for key, value := range request.Params {
+		if strings.EqualFold(key, "cursor") && !isNullRawMessage(value) {
+			return false
+		}
+	}
+	return true
+}
+
 // ParseMCPFrame decodes msg into the fields needed by the MCP pipeline.
 // The returned Frame is always usable: even on parse failure the caller
 // gets back a populated Raw and a set ParseErr so fail-closed handling
@@ -225,7 +246,7 @@ func ParseMCPFrame(msg []byte) MCPFrame {
 			frame.Args = params.Arguments
 		}
 	}
-	if field := routingFieldForMethod(frame.Method); field != "" {
+	if field := routingFieldForMethod(frame.Method); field != "" && frame.Method != methodToolsCall {
 		var params map[string]json.RawMessage
 		if err := json.Unmarshal(decoded.Params, &params); err != nil {
 			frame.RoutingNameErr = err
@@ -264,7 +285,7 @@ func routingFieldForMethod(method string) string {
 	switch method {
 	case methodResourcesRead:
 		return "uri"
-	case methodPromptsGet:
+	case methodToolsCall, methodPromptsGet:
 		return "name"
 	default:
 		return ""

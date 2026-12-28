@@ -915,8 +915,7 @@ func TestRunSidecar_EmittedProxyState(t *testing.T) {
 				if lookupErr != nil {
 					t.Skip("Helm unavailable; chart policy checks cover rendering")
 				}
-				// #nosec G204 -- fixed chart and generated values in a private t.TempDir.
-				data, err = exec.CommandContext(t.Context(), "helm", "template", "pipelock", "../../../charts/pipelock", "-f", filepath.Join(output, "values.yaml")).CombinedOutput()
+				data, err = helmTemplate(t, "pipelock", "../../../charts/pipelock", "-f", filepath.Join(output, "values.yaml"))
 				if err != nil {
 					t.Fatalf("helm render: %v: %s", err, data)
 				}
@@ -926,8 +925,7 @@ func TestRunSidecar_EmittedProxyState(t *testing.T) {
 				if err := os.WriteFile(rendered, data, 0o600); err != nil {
 					t.Fatal(err)
 				}
-				// #nosec G204 -- fixed validation chart and private generated input.
-				checked, err := exec.CommandContext(t.Context(), "helm", "template", "state-check", "../../../scripts/helmstate", "--set-file", "manifests.emitted="+rendered).CombinedOutput()
+				checked, err := helmTemplate(t, "state-check", "../../../scripts/helmstate", "--set-file", "manifests.emitted="+rendered)
 				if err != nil || !bytes.Contains(checked, []byte("decoded Helm proxy state checks passed")) {
 					t.Fatalf("decoded Helm state checks: %v: %s", err, checked)
 				}
@@ -1096,7 +1094,7 @@ func TestPrintSidecarSummary_HelmNextSteps(t *testing.T) {
 			}
 			for _, want := range []string{
 				"render and inspect first: see " + bundle + "/README.txt",
-				"oci://ghcr.io/luckypipewrench/charts/pipelock --version <chart-version> -f " + bundle + "/values.yaml",
+				"oci://ghcr.io/pipelab-org/charts/pipelock --version <chart-version> -f " + bundle + "/values.yaml",
 			} {
 				if !strings.Contains(buf.String(), want) {
 					t.Errorf("summary missing %q: %s", want, &buf)
@@ -1164,7 +1162,7 @@ func TestRunSidecar_VerificationOutputFormats(t *testing.T) {
 					}
 					// The chart is published only as an OCI artifact: every Helm command
 					// must name that reference, and a repo search cannot list it.
-					const ociChart = "oci://ghcr.io/luckypipewrench/charts/pipelock"
+					const ociChart = "oci://ghcr.io/pipelab-org/charts/pipelock"
 					if got := bytes.Count(readme, []byte(ociChart)); got != 3 || bytes.Contains(readme, []byte("helm search repo")) || bytes.Contains(readme, []byte(" pipelock/pipelock ")) {
 						t.Fatalf("README must use the OCI chart reference in show, template and install (found %d): %s", got, readme)
 					}

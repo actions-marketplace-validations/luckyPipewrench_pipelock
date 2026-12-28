@@ -4,10 +4,10 @@
 
 set -euo pipefail
 
-# Tripwire: forbid the two flaky-test root causes (fixed wall-clock sleeps and
-# fixed local ports) from re-entering the test suite. Runs in CI and via
-# `make lint`, so it must FAIL CLOSED: a runner that cannot actually scan has
-# to error loudly, never report "clean" by scanning nothing.
+# Tripwire: forbid known flaky-test root causes (fixed wall-clock sleeps and fixed
+# local ports) from re-entering the test suite. Runs in CI and via `make lint`,
+# so it must FAIL CLOSED: a runner that cannot actually scan has to error loudly,
+# never report "clean" by scanning nothing.
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"

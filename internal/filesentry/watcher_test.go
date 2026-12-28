@@ -145,7 +145,7 @@ func TestWatcher_DetectsSecretWrite(t *testing.T) {
 		if f.Path != filepath.Join(dir, "data.json") {
 			t.Errorf("expected path %q, got %q", filepath.Join(dir, "data.json"), f.Path)
 		}
-	case <-time.After(filesentryPositiveBackstop):
+	case <-time.After(testwait.Deadline(filesentryPositiveBackstop)):
 		t.Fatal("timeout waiting for finding")
 	}
 }
@@ -330,7 +330,7 @@ func TestWatcher_SubdirCreationReconcilesExistingFiles(t *testing.T) {
 		if finding.Path != secretPath {
 			t.Errorf("new-directory reconcile scanned %q, want non-ignored %q", finding.Path, secretPath)
 		}
-	case <-time.After(filesentryPositiveBackstop):
+	case <-time.After(testwait.Deadline(filesentryPositiveBackstop)):
 		t.Fatal("timeout waiting for Create-event reconciliation Finding")
 	}
 }
@@ -679,7 +679,7 @@ func TestWatcher_OversizedSkipIsVisibleAndCapConfigurable(t *testing.T) {
 		if f.Path != smallPath {
 			t.Errorf("expected finding for %q, got %q", smallPath, f.Path)
 		}
-	case <-time.After(filesentryPositiveBackstop):
+	case <-time.After(testwait.Deadline(filesentryPositiveBackstop)):
 		t.Fatal("expected finding for under-cap file with secret, got none")
 	}
 }
@@ -796,7 +796,7 @@ func TestWatcher_FlushScanReportsSkippedFiles(t *testing.T) {
 		if f.Path != secretPath || !f.IsAgent {
 			t.Fatalf("flush finding = %+v, want path %q with IsAgent", f, secretPath)
 		}
-	case <-time.After(filesentryPositiveBackstop):
+	case <-time.After(testwait.Deadline(filesentryPositiveBackstop)):
 		t.Fatal("expected finding from flush scan")
 	}
 }
@@ -1181,7 +1181,7 @@ func TestWatcher_WithLineageAttribution(t *testing.T) {
 		if !f.IsAgent {
 			t.Error("expected IsAgent=true when lineage reports file is open")
 		}
-	case <-time.After(filesentryPositiveBackstop):
+	case <-time.After(testwait.Deadline(filesentryPositiveBackstop)):
 		t.Fatal("timeout waiting for finding")
 	}
 }
@@ -1246,7 +1246,7 @@ func TestWatcher_CloseWaitsForInFlightDebounceScan(t *testing.T) {
 
 	select {
 	case <-sc.entered:
-	case <-time.After(filesentryPositiveBackstop):
+	case <-time.After(testwait.Deadline(filesentryPositiveBackstop)):
 		t.Fatal("debounce scan did not start")
 	}
 
@@ -1264,7 +1264,7 @@ func TestWatcher_CloseWaitsForInFlightDebounceScan(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Close: %v", err)
 		}
-	case <-time.After(filesentryPositiveBackstop):
+	case <-time.After(testwait.Deadline(filesentryPositiveBackstop)):
 		t.Fatal("Close did not finish after scan release")
 	}
 
@@ -1341,7 +1341,7 @@ func TestWatcher_DebounceTimerRace(t *testing.T) {
 		if f.Path != filePath {
 			t.Errorf("finding path = %q, want %q", f.Path, filePath)
 		}
-	case <-time.After(filesentryPositiveBackstop):
+	case <-time.After(testwait.Deadline(filesentryPositiveBackstop)):
 		t.Fatal("timeout waiting for debounced finding")
 	}
 
@@ -1678,7 +1678,7 @@ func TestWatcher_PIDSnapshotAtEventTime(t *testing.T) {
 		if !f.IsAgent {
 			t.Error("expected IsAgent=true from event-time snapshot")
 		}
-	case <-time.After(filesentryPositiveBackstop):
+	case <-time.After(testwait.Deadline(filesentryPositiveBackstop)):
 		t.Fatal("timeout waiting for finding")
 	}
 }
@@ -1719,7 +1719,7 @@ func TestWatcher_NilLineageNoSnapshot(t *testing.T) {
 		if f.IsAgent {
 			t.Error("expected IsAgent=false when lineage is nil")
 		}
-	case <-time.After(filesentryPositiveBackstop):
+	case <-time.After(testwait.Deadline(filesentryPositiveBackstop)):
 		t.Fatal("timeout waiting for finding")
 	}
 }
@@ -1761,7 +1761,7 @@ func TestWatcher_ScanContentNilDefaultsTrue(t *testing.T) {
 		if f.PatternName == "" {
 			t.Error("expected finding when ScanContent is nil (defaults to true)")
 		}
-	case <-time.After(filesentryPositiveBackstop):
+	case <-time.After(testwait.Deadline(filesentryPositiveBackstop)):
 		t.Fatal("timeout — nil ScanContent should behave like true")
 	}
 }
@@ -1959,7 +1959,7 @@ func TestWatcher_StartContextCancelled(t *testing.T) {
 		if startErr != nil {
 			t.Errorf("Start with cancelled ctx should return nil, got: %v", startErr)
 		}
-	case <-time.After(filesentryPositiveBackstop):
+	case <-time.After(testwait.Deadline(filesentryPositiveBackstop)):
 		t.Fatal("Start did not return after context cancellation")
 	}
 }
@@ -2003,7 +2003,7 @@ func TestWatcher_FindingsChannelFull(t *testing.T) {
 
 	// Wait until saturation reaches the overflow lane before draining. This
 	// proves burst handling remains non-blocking while making overflow visible.
-	deadline := time.After(filesentryPositiveBackstop)
+	deadline := time.After(testwait.Deadline(filesentryPositiveBackstop))
 	tick := time.NewTicker(10 * time.Millisecond)
 	defer tick.Stop()
 	for len(w.(*fsWatcher).overflow) == 0 {
@@ -2266,7 +2266,7 @@ func TestWatcher_ArmMixedPathsArmsTheArmable(t *testing.T) {
 		if f.Path != filepath.Join(healthy, "leak.json") {
 			t.Errorf("finding path = %q, want %q", f.Path, filepath.Join(healthy, "leak.json"))
 		}
-	case <-time.After(filesentryPositiveBackstop):
+	case <-time.After(testwait.Deadline(filesentryPositiveBackstop)):
 		t.Fatal("timeout waiting for finding from healthy path (was it actually armed?)")
 	}
 }
@@ -2830,7 +2830,7 @@ func TestWatcher_RenameIntoPlace(t *testing.T) {
 		if f.Path != dest {
 			t.Errorf("expected path %q, got %q", dest, f.Path)
 		}
-	case <-time.After(filesentryPositiveBackstop):
+	case <-time.After(testwait.Deadline(filesentryPositiveBackstop)):
 		t.Fatal("timeout — rename-into-place write was not detected")
 	}
 }
@@ -2870,7 +2870,7 @@ func TestWatcher_FileRemovalNoFinding(t *testing.T) {
 	// Consume the write finding.
 	select {
 	case <-w.Findings():
-	case <-time.After(filesentryPositiveBackstop):
+	case <-time.After(testwait.Deadline(filesentryPositiveBackstop)):
 		t.Fatal("timeout waiting for write finding")
 	}
 
@@ -3048,5 +3048,41 @@ func TestCheckCoverage_FlatFilesUnderBudgetAreNotTruncated(t *testing.T) {
 	}
 	if report.WatchablePaths != 1 {
 		t.Fatalf("WatchablePaths = %d, want the root directory only", report.WatchablePaths)
+	}
+}
+
+type incompleteDLPScanner struct{ matches []scanner.TextDLPMatch }
+
+func (s incompleteDLPScanner) ScanTextForDLP(context.Context, string) scanner.TextDLPResult {
+	return scanner.TextDLPResult{Incomplete: true, Matches: s.matches}
+}
+
+func TestWatcherIncompleteDLPScanIsError(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "ordinary.txt")
+	if err := os.WriteFile(path, []byte("ordinary content"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, found := range []bool{false, true} {
+		sc := incompleteDLPScanner{}
+		if found {
+			sc.matches = []scanner.TextDLPMatch{{PatternName: "fixture"}}
+		}
+		errorsFound := make(chan error, 1)
+		w := &fsWatcher{
+			cfg: &config.FileSentry{}, scanner: sc,
+			findings: make(chan Finding, 1), onError: func(err error) { errorsFound <- err },
+		}
+		w.scanFile(t.Context(), path, false)
+		select {
+		case err := <-errorsFound:
+			if !errors.Is(err, scanner.ErrTextDLPIncomplete) {
+				t.Fatalf("unscanned file error = %v", err)
+			}
+		default:
+			t.Fatal("incomplete file scan produced no error")
+		}
+		if got := len(w.findings) > 0; got != found {
+			t.Fatalf("incomplete scan finding present=%v, want %v", got, found)
+		}
 	}
 }

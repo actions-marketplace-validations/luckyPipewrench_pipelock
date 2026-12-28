@@ -8,6 +8,7 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"strings"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -22,6 +23,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
+	"github.com/luckyPipewrench/pipelock/internal/testwait"
 )
 
 var errConnectIdentityDialStopped = errors.New("connect identity test stopped dial")
@@ -38,7 +40,7 @@ func installConnectDialRecorder(t *testing.T, p *Proxy) (*atomic.Int32, <-chan s
 
 	var calls atomic.Int32
 	targets := make(chan string, 1)
-	p.dialer.ControlContext = func(_ context.Context, _ string, address string, _ syscall.RawConn) error {
+	p.dialer.(*net.Dialer).ControlContext = func(_ context.Context, _ string, address string, _ syscall.RawConn) error {
 		calls.Add(1)
 		select {
 		case targets <- address:
@@ -129,7 +131,7 @@ func readConnectDialTarget(t *testing.T, targets <-chan string) string {
 	select {
 	case target := <-targets:
 		return target
-	case <-time.After(2 * time.Second):
+	case <-time.After(testwait.Deadline(2 * time.Second)):
 		t.Fatal("CONNECT never reached the TCP dial path")
 		return "" // unreachable
 	}
@@ -228,8 +230,8 @@ func TestConnectHandler_TargetIdentityBindsScannerReceiptAndDial(t *testing.T) {
 			}
 
 			r := findConnectIntentReceipt(t, rph.findReceipts(t))
-			if r.ActionRecord.Target != tc.wantScannerURL {
-				t.Fatalf("receipt target = %q, want %q", r.ActionRecord.Target, tc.wantScannerURL)
+			if wantReceiptTarget := strings.TrimSuffix(tc.wantScannerURL, "/"); r.ActionRecord.Target != wantReceiptTarget {
+				t.Fatalf("receipt target = %q, want %q", r.ActionRecord.Target, wantReceiptTarget)
 			}
 		})
 	}

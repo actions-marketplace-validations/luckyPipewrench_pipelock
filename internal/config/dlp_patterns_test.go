@@ -5,6 +5,7 @@ package config
 
 import (
 	"bytes"
+	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -43,6 +44,38 @@ func TestMarkBuiltInCredentialURLWhitespaceGrammar(t *testing.T) {
 	markBuiltInCredentialURLWhitespaceGrammar(patterns)
 	if patterns[credentialIndex].CredentialURLWhitespaceGrammar {
 		t.Fatal("customized Credential in URL pattern received built-in runtime provenance")
+	}
+}
+
+func TestMarkBuiltInCreditCard(t *testing.T) {
+	patterns := DefaultDLPPatterns()
+	cardIdx := -1
+	for i := range patterns {
+		if patterns[i].BuiltInCreditCard {
+			cardIdx = i
+			break
+		}
+	}
+	if cardIdx < 0 {
+		t.Fatal("defaultDLPPatternSet missing BuiltInCreditCard marker")
+	}
+	patterns[cardIdx].BuiltInCreditCard = false
+	includeTrue := true
+	markBuiltInCreditCard(&includeTrue, patterns)
+	if !patterns[cardIdx].BuiltInCreditCard {
+		t.Fatal("canonical Credit Card Number pattern lost built-in provenance under include_defaults=true")
+	}
+
+	includeFalse := false
+	markBuiltInCreditCard(&includeFalse, patterns)
+	if patterns[cardIdx].BuiltInCreditCard {
+		t.Fatal("include_defaults=false must clear BuiltInCreditCard provenance")
+	}
+
+	patterns[cardIdx].Severity = SeverityHigh
+	markBuiltInCreditCard(&includeTrue, patterns)
+	if patterns[cardIdx].BuiltInCreditCard {
+		t.Fatal("modified Credit Card Number severity must not receive BuiltInCreditCard provenance")
 	}
 }
 
@@ -142,6 +175,34 @@ func TestProviderKeyPatternsRejectProsePrefixes(t *testing.T) {
 	}
 }
 
+// TestTogetherAIKeyIgnoresBearerTokenSubstrings pins the false positive that
+// retired the "tok_" shape: matched case-insensitively with no left boundary,
+// it fired on Google OAuth access tokens whose base64url body happened to hold
+// "Tok_" followed by 40 alphanumerics.
+func TestTogetherAIKeyIgnoresBearerTokenSubstrings(t *testing.T) {
+	t.Parallel()
+
+	re := regexpMustCompile(t, "(?i)"+mustDLPPatternRegex(t, "Together AI Key"))
+	body := "a0AQvPyIM" + "Tok_" + strings.Repeat("Xq7", 15) + "-Zk9_" + strings.Repeat("m", 30)
+	for _, value := range []string{
+		"ya29." + body,
+		"Bearer ya29." + body,
+		"tok_" + strings.Repeat("a", 40),
+	} {
+		if re.MatchString(value) {
+			t.Errorf("non-Together value %q matched", value)
+		}
+	}
+	for _, key := range []string{
+		"tgp_" + "v1_" + strings.Repeat("Ab9", 14) + "c",
+		"Bearer " + "tgp_" + "v1_" + strings.Repeat("Z", 20) + "-_" + strings.Repeat("4", 21),
+	} {
+		if !re.MatchString(key) {
+			t.Errorf("Together-shaped key %q did not match", key)
+		}
+	}
+}
+
 func mustDLPPatternRegex(t *testing.T, name string) string {
 	t.Helper()
 	pattern, ok := dlpPatternByName(DefaultDLPPatterns(), name)
@@ -164,14 +225,14 @@ func TestPresetDLPPatternsProfiles(t *testing.T) {
 		{
 			name:            "full",
 			profile:         DLPPresetProfileFull,
-			wantLen:         66,
+			wantLen:         75,
 			wantSeverity:    SeverityHigh,
 			wantPatternName: "Google API Key",
 		},
 		{
 			name:            "hostile",
 			profile:         DLPPresetProfileHostile,
-			wantLen:         66,
+			wantLen:         75,
 			wantSeverity:    SeverityCritical,
 			wantPatternName: "Google API Key",
 		},
@@ -271,6 +332,7 @@ func TestDefaultDLPPatternsRedactionMirrorCoverage(t *testing.T) {
 		{name: "Anthropic API Key", value: "sk-" + "ant-" + strings.Repeat("A", 20), class: redact.ClassAnthropicKey},
 		{name: "OpenAI API Key", value: "sk-" + "proj-" + strings.Repeat("A", 20), class: redact.ClassOpenAIAPIKey},
 		{name: "OpenAI Service Key", value: "sk-" + "svcacct-" + strings.Repeat("A", 20), class: redact.ClassOpenAIAPIKey},
+		{name: "OpenAI Admin Key", value: "sk-" + "admin-" + strings.Repeat("A", 20), class: redact.ClassOpenAIAPIKey},
 		// Underscore suffixes: the scanner and redactor alphabets must agree.
 		// A scanner class narrower than the redactor is a fail-open, because the
 		// value is rewritten in a JSON body but sails through URL and text DLP.
@@ -293,18 +355,30 @@ func TestDefaultDLPPatternsRedactionMirrorCoverage(t *testing.T) {
 		{name: "Azure SAS Token", value: "sig=" + strings.Repeat("A", 43) + "%3d", class: redact.ClassAzureSAS, exact: true},
 		{name: "Azure SAS Token", variant: " decoded", value: "sig=" + strings.Repeat("A", 43) + "=", class: redact.ClassAzureSAS, exact: true},
 		{name: "Slack Token", value: "xoxb-" + strings.Repeat("A", 15), class: redact.ClassSlackToken},
+		{name: "Slack Token", variant: " rotating", value: "xoxe." + "xoxb-" + strings.Repeat("A", 15), class: redact.ClassSlackToken},
+		{name: "Slack Refresh Token", value: "xoxe-" + "1-" + strings.Repeat("A", 15), class: redact.ClassSlackToken},
+		{name: "Slack Workflow Token", value: "xwfp-" + strings.Repeat("A", 15), class: redact.ClassSlackToken},
 		{name: "Hugging Face Token", value: "hf_" + strings.Repeat("A", 34), class: redact.ClassHuggingFaceToken},
 		{name: "Databricks Token", value: "dapi" + strings.Repeat("a", 32), class: redact.ClassDatabricksPAT},
 		{name: "Replicate API Token", value: "r8_" + strings.Repeat("a", 40), class: redact.ClassReplicateAPIToken},
-		{name: "Together AI Key", value: "tok_" + strings.Repeat("a", 40), class: redact.ClassTogetherAIKey},
+		{name: "Together AI Key", value: "tgp_" + "v1_" + strings.Repeat("a", 43), class: redact.ClassTogetherAIKey},
+		{name: "Together AI Key", variant: " base64url tail", value: "tgp_" + "v1_" + strings.Repeat("A", 20) + "-" + strings.Repeat("b", 21) + "_", class: redact.ClassTogetherAIKey, exact: true},
 		{name: "HashiCorp Vault Token", value: "hvs." + strings.Repeat("A", 24), class: redact.ClassVaultToken},
+		{name: "HashiCorp Vault Token", variant: " batch", value: "hvb." + strings.Repeat("A", 24), class: redact.ClassVaultToken},
+		{name: "HashiCorp Vault Token", variant: " batch base64url", value: "hvb." + "A-b_" + strings.Repeat("Cd", 10) + "-", class: redact.ClassVaultToken},
+		{name: "HashiCorp Vault Token", variant: " recovery", value: "hvr." + strings.Repeat("A", 24), class: redact.ClassVaultToken},
+		{name: "HashiCorp Vault Token", variant: " service base64url", value: "hvs." + strings.Repeat("A", 13) + "_" + strings.Repeat("B", 20), class: redact.ClassVaultToken},
+		{name: "HashiCorp Vault Token", variant: " service hyphen tail", value: "hvs." + strings.Repeat("A", 24) + "-" + strings.Repeat("B", 8), class: redact.ClassVaultToken, exact: true},
 		{name: "Vercel Token", value: "vercel_" + strings.Repeat("A", 24), class: redact.ClassVercelToken},
 		{name: "Supabase Service Key", value: "sb_secret_" + strings.Repeat("A", 22) + "_" + strings.Repeat("B", 8), class: redact.ClassSupabaseKey},
 		{name: "npm Token", value: "npm_" + strings.Repeat("A", 36), class: redact.ClassNPMToken},
 		{name: "PyPI Token", value: "pypi-" + "AgE" + strings.Repeat("A", 90), class: redact.ClassPyPIToken},
+		{name: "PyPI Token", variant: " documented minimum", value: "pypi-" + strings.Repeat("B", 85), class: redact.ClassPyPIToken, exact: true},
 		{name: "Linear API Key", value: "lin_api_" + strings.Repeat("A", 40), class: redact.ClassLinearAPIKey},
 		{name: "Notion API Key", value: "ntn_" + strings.Repeat("A", 40), class: redact.ClassNotionAPIKey},
 		{name: "Sentry Auth Token", value: "sntrys_" + strings.Repeat("A", 40), class: redact.ClassSentryAuthToken},
+		{name: "Sentry Auth Token", variant: " organization base64", value: "sntrys_" + strings.Repeat("QUJD", 12) + "+/==_" + strings.Repeat("B", 42) + "/", class: redact.ClassSentryAuthToken, exact: true},
+		{name: "Sentry Auth Token", variant: " personal", value: "sntryu_" + strings.Repeat("ab", 32), class: redact.ClassSentryAuthToken, exact: true},
 		{name: "Twilio API Key", value: "SK" + strings.Repeat("a", 32), class: redact.ClassTwilioAPIKey},
 		{name: "Mailgun API Key", value: "key-" + strings.Repeat("A", 32), class: redact.ClassMailgunAPIKey},
 		{name: "SendGrid API Key", value: "SG." + strings.Repeat("A", 22) + "." + strings.Repeat("B", 43), class: redact.ClassSendGridAPIKey},
@@ -507,8 +581,12 @@ func TestGenerateDLPPresetFilesDetectsFileDrift(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GenerateDLPPresetFiles write=true: %v", err)
 	}
+	full, err := PresetDLPPatterns(DLPPresetProfileFull)
+	if err != nil {
+		t.Fatalf("PresetDLPPatterns(%q): %v", DLPPresetProfileFull, err)
+	}
 	for _, want := range []string{
-		"updated configs/balanced.yaml (full): 66 patterns",
+		fmt.Sprintf("updated configs/balanced.yaml (full): %d patterns", len(full)),
 		"DLP preset generation complete: 8 files checked, 1 updated",
 	} {
 		if !strings.Contains(out, want) {
@@ -544,6 +622,7 @@ func scrubPatternRuntimeFields(patterns []DLPPattern) []DLPPattern {
 	for i := range out {
 		out[i].Compiled = false
 		out[i].CredentialURLWhitespaceGrammar = false
+		out[i].BuiltInCreditCard = false
 		out[i].Bundle = ""
 		out[i].BundleVersion = ""
 	}

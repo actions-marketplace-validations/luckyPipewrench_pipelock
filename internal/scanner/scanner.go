@@ -21,6 +21,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -37,6 +38,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/destination"
 	"github.com/luckyPipewrench/pipelock/internal/jsonnumber"
 	"github.com/luckyPipewrench/pipelock/internal/normalize"
+	"github.com/luckyPipewrench/pipelock/internal/regexscreen"
 	"github.com/luckyPipewrench/pipelock/internal/reqpolicy"
 	"github.com/luckyPipewrench/pipelock/internal/seedprotect"
 )
@@ -143,6 +145,8 @@ const (
 
 // Result describes the outcome of scanning a URL.
 type Result struct {
+	Decisions       URLDecisions `json:"-"`
+	relief          bool
 	Allowed         bool         `json:"allowed"`
 	Reason          string       `json:"reason,omitempty"`
 	Scanner         string       `json:"scanner,omitempty"` // which scanner triggered
@@ -152,6 +156,9 @@ type Result struct {
 	DNSErrorKind    DNSErrorKind `json:"-"`                 // internal: DNS resolver failure subtype (set only when Class == ClassInfrastructureError on the DNS path)
 	SSRFResolvedIPs []string     `json:"-"`                 // internal: DNS answers observed by the SSRF scan on an allowed URL, for dial-time rebind detection
 	WarnMatches     []WarnMatch  `json:"warn_matches,omitempty"`
+	// PathIDScope names the path-entropy exclusion applied to a single
+	// ID segment. It never includes the request's ID.
+	PathIDScope string `json:"-"`
 	// CredentialAudienceAllows records compiled provider-key matches allowed at
 	// their declared audience. It contains no credential material and is used by
 	// proxy audit, metrics, and receipt consumers.
@@ -160,13 +167,34 @@ type Result struct {
 	// using only public built-in audience hosts, not operator declarations.
 	// Parse failures intentionally leave this explanatory metadata empty and block.
 	CredentialAudienceMismatches []CredentialAudienceMismatch `json:"credential_audience_mismatches,omitempty"`
-	spans                        []MatchSpan
+	// Exemptions reports configured URL DLP matches skipped by policy. It is
+	// internal evidence metadata: it does not change the verdict or JSON shape.
+	Exemptions          []DLPExemption `json:"-"`
+	spans               []MatchSpan
+	structuralExemption bool
+}
+
+// DLPExemption names a configured DLP pattern skipped by an explicit policy
+// exemption. It never contains the matched value or exemption reason.
+type DLPExemption struct {
+	PatternName string
+	Kind        string
+	BuiltIn     bool
 }
 
 // Spans returns retained scanner match coordinates for this result.
 // The returned slice is caller-owned and never includes matched bytes.
 func (r Result) Spans() []MatchSpan {
 	return copySpans(r.spans)
+}
+
+// MatchView returns the scanner-generated label of the first retained span.
+// It carries neither the coordinates nor the matched bytes.
+func (r Result) MatchView() string {
+	if len(r.spans) == 0 {
+		return ""
+	}
+	return r.spans[0].ViewLabel
 }
 
 // IsProtective reports whether this result represents protective enforcement
@@ -199,6 +227,13 @@ func (r Result) IsStructuralExemption() bool {
 	return r.Class == ClassStructuralExemption
 }
 
+// HasStructuralExemption reports whether URL DLP applied a structural
+// credential carve-out (such as SigV4 or an Actions results grant), even if a
+// later non-DLP stage refused the URL and preserved its own block Class.
+func (r Result) HasStructuralExemption() bool {
+	return r.IsStructuralExemption() || r.structuralExemption
+}
+
 // IsAdaptiveNeutral reports whether this result should be score-neutral for
 // adaptive enforcement: protective enforcement (rate limiting, data budget),
 // infrastructure failures (DNS resolver errors), and structural exemptions
@@ -225,15 +260,32 @@ func IsHostnameExfilResult(r Result) bool {
 			strings.HasPrefix(r.Reason, subdomainEncodedChunksReasonPrefix))
 }
 
+func (s *Scanner) emitInboundURLCompressionWarning(ctx context.Context, decodes *decodingMemo) {
+	if decodes.compressionIssue.kind != "" {
+		s.EmitTextDLPWarnMatches(ctx, []TextDLPMatch{partialEncodedContentMatch(decodes.compressionIssue)})
+	}
+}
+
 // ScanURLCoreFloor runs only the core credential floor on rawURL, after the
 // same SigV4 presigned-URL carve-out the full pipeline applies. Scan stops at
 // the first failing stage, so a URL refused by an earlier stage (blocklist,
 // allowlist, traversal, CRLF, length, scheme) never reaches the core floor;
 // a caller that releases such findings, such as audit mode, asks here whether
 // the URL also carries a core credential. A URL that does not parse is checked
-// as text.
+// as text. Its userinfo is split the same way text inspection splits a token
+// Go refuses, because audit mode can release the parser finding on its own.
 func (s *Scanner) ScanURLCoreFloor(rawURL string) Result {
-	var decodes decodingMemo
+	return s.ScanURLCoreFloorWithContext(context.Background(), rawURL)
+}
+
+// ScanURLCoreFloorWithContext preserves inbound work accounting when ctx is
+// marked by WithInboundDirection. URL depth limits and credential findings
+// still hold on both directions.
+func (s *Scanner) ScanURLCoreFloorWithContext(ctx context.Context, rawURL string) Result {
+	decodes := decodingMemo{urlAccounting: true, inbound: inboundDirection(ctx), scanCtx: ctx}
+	if decodes.inbound {
+		defer s.emitInboundURLCompressionWarning(ctx, &decodes)
+	}
 	parsed, err := url.Parse(rawURL)
 	if err != nil {
 		if matches := s.scanCoreDLPWithDecodes(rawURL, &decodes); len(matches) > 0 {
@@ -244,11 +296,27 @@ func (s *Scanner) ScanURLCoreFloor(rawURL string) Result {
 				Score:   1.0,
 			}
 		}
+		// The text scan's decoding stopped at an inspection bound, so the URL was
+		// not fully inspected even though it does not parse.
+		if decodes.inspectionIncomplete() {
+			return urlInspectionLimitResult(decodes.compressionIssue)
+		}
 		// Parsing a different URL component must not discard recoverable
-		// query credentials. Inspection cannot grant trust to this URL.
+		// query credentials or a credential split across userinfo. Inspection
+		// cannot grant trust to this URL.
+		userinfoFloor := Result{Allowed: true}
+		if user, second, hasSecond, present := lenientURLUserinfo(rawURL); present {
+			values := urlUserinfoValues(user, second, hasSecond, true)
+			userinfoFloor = s.checkCoreDLPWithUserinfoValues(&url.URL{}, values, &decodes)
+		}
 		sent, _, _ := strings.Cut(rawURL, "#")
 		if _, query, ok := strings.Cut(sent, "?"); ok {
-			return s.checkCoreDLPWithDecodes(&url.URL{RawQuery: query}, &decodes)
+			if queryFloor := s.checkCoreDLPWithDecodes(&url.URL{RawQuery: query}, &decodes); !queryFloor.Allowed {
+				return queryFloor
+			}
+		}
+		if !userinfoFloor.Allowed {
+			return userinfoFloor
 		}
 		return Result{Allowed: true}
 	}
@@ -286,26 +354,46 @@ func IsCoreCriticalResult(r Result) bool {
 
 // Scanner checks URLs for suspicious content before fetching.
 type Scanner struct {
+	keywordPatterns           bool
+	textProofsOff             bool // for tests of the scan that runs when a text is not proved clean
 	now                       func() time.Time
-	core                      *compiledCoreScanner // immutable safety floor - always runs, no config knobs
+	inboundCleanViews         inboundCleanViews
+	cleanFieldDLP             cleanScanMemo[uint8]
+	cleanFieldInjection       cleanScanMemo[cleanInjectionField]
+	cleanStretches            cleanScanMemo[*stretchFacts]
+	historyStretches          cleanScanMemo[*stretchFacts] // apart, so neither takes the other's scopes
+	core                      *compiledCoreScanner         // immutable safety floor - always runs, no config knobs
 	allowlist                 []string
 	blocklist                 []string
 	dlpPatterns               []*compiledPattern
+	reassemblyPlan            *reassemblyPlan
 	canaryTokens              []compiledCanaryToken
 	dlpPreFilter              *dlpPreFilter
+	dlpDelta                  *dlpDeltaPlan
+	receiptProofOnce          sync.Once
+	receiptProof              *receiptFragmentPlan
+	inertSegmentsOnce         sync.Once
+	inertSegments             *inertSegments
+	dlpMatchingLiterals       *matchingLiterals
+	dlpCardPatternIndices     []int
 	entropyThreshold          float64
 	subdomainEntropyThreshold float64
 	entropyMinLen             int
 	maxURLLength              int
 	internalCIDRs             []*net.IPNet
 	ipAllowlistCIDRs          []*net.IPNet // SSRF-exempt IP ranges (ssrf.ip_allowlist)
-	trustedDomains            []string     // SSRF-exempt domains (wildcard via MatchDomain)
-	destinationGrants         destination.GrantSet
-	rawAPIAllowlist           []string // full api_allowlist for SSRF hint generation (all modes)
-	rateLimiter               *RateLimiter
-	dataBudget                *DataBudget
-	envSecrets                []string // filtered high-entropy env var values
-	fileSecrets               []string // loaded from secrets_file config
+	// shellPrivateCIDRs is the shell-execution literal exemption. It is empty
+	// unless Options.ShellPrivateLiterals is set. IsIPAllowlisted consults it
+	// before the non-overridable refusal so the core floor can let those
+	// literals through. See shellPrivateLiteralNets.
+	shellPrivateCIDRs []*net.IPNet
+	trustedDomains    []string // SSRF-exempt domains (wildcard via MatchDomain)
+	destinationGrants destination.GrantSet
+	rawAPIAllowlist   []string // full api_allowlist for SSRF hint generation (all modes)
+	rateLimiter       *RateLimiter
+	dataBudget        *DataBudget
+	envSecrets        []string // filtered high-entropy env var values
+	fileSecrets       []string // loaded from secrets_file config
 	// knownSecretWindows holds the partial-match windows for every configured
 	// env and file secret, keyed by the secret. It is built once here because
 	// the lists are fixed for a scanner's lifetime (a reload builds a new
@@ -315,7 +403,9 @@ type Scanner struct {
 	// knownSecretEncodings holds each secret's encoded forms, built once for
 	// the same reason. A secret missing from it is encoded per scan.
 	knownSecretEncodings       map[string]*knownSecretEncodings
+	cardBareAction             string
 	minEnvSecretLen            int // minimum env var length for leak detection
+	responseMatchingLiterals   *matchingLiterals
 	responsePatterns           []*compiledPattern
 	responseOptSpacePatterns   []*compiledPattern // \s+ → \s* variants for ZW-stripped pass
 	responseVowelFoldPatterns  []*compiledPattern // vowel-folded variants for confusable vowel attacks
@@ -324,6 +414,8 @@ type Scanner struct {
 	responseVowelFoldPreFilter *responsePreFilter // keyword candidate gate for vowel-fold pass
 	responseVerdicts           responseVerdictCache
 	injectionMode              string
+	builtInLanguageMode        string // policy for the wording rules compiled into Pipelock
+	operatorLanguageMode       string // policy for wording rules the operator supplied
 	injectionWarnHook          atomic.Pointer[InjectionWarnHook]
 	responseAction             string
 	responseEnabled            bool
@@ -336,7 +428,7 @@ type Scanner struct {
 	queryExclusions             []string // domains excluded from query parameter entropy checks (S3 pre-signed URLs, etc.)
 	queryParamExclusions        map[queryEntropyParamExclusionKey]string
 	oauthAuthorizationEndpoints []config.OAuthAuthorizationEndpoint
-	pathEntropyExclusions       []pathEntropyExclusion // host+path-prefix exemptions for the PATH entropy gate only
+	pathEntropyExclusions       []pathEntropyExclusion // scoped exemptions for the PATH entropy gate only
 	scanNestedURLs              bool                   // fetch_proxy.monitoring.scan_nested_urls; nil/true = enabled
 	nestedURLResolveBudget      time.Duration          // shared deadline for all nested lookups in one request
 	// pathEntropyExempt suppresses the path-entropy gate on paths the operator
@@ -427,28 +519,63 @@ func (s *Scanner) getDLPWarnHook() func(ctx context.Context, patternName, severi
 }
 
 type compiledPattern struct {
-	name                string
-	re                  *regexp.Regexp
-	withoutLeftBoundary *regexp.Regexp
-	providerKeyPrefix   string
-	severity            string
-	validate            func(string) bool // post-match checksum (nil = regex-only)
-	genericCard         bool              // validator provenance, never a display-name exemption
+	screen, bodyScreen, foldedScreen *regexscreen.Screen
+	// The folded alternative is valid only for the immutable source expression.
+	asciiFoldedRE, asciiFoldedSource *regexp.Regexp
+	keywords                         *config.DLPKeywordMatcher
+	keywordContext                   *keywordCandidateContext
+	name                             string
+	re                               *regexp.Regexp
+	withoutLeftBoundary              *regexp.Regexp
+	regexpWindows, bodyRegexpWindows *regexpWindowPlan
+	providerKeyPrefix                string
+	providerPrefixRE                 *regexp.Regexp
+	// relaxSingleGluedBoundary joins candidateHasLeftBoundary. A miss is still
+	// a finding when exactly one preceding rune caused it and the family
+	// strength check passes. Longer prose prefixes keep failing that check.
+	relaxSingleGluedBoundary bool
+	// gluedDigitExtendsNumber refuses a glued ASCII digit. In front of a card
+	// or an SSN that digit lengthens the number instead of disguising it.
+	gluedDigitExtendsNumber bool
+	severity                string
+	validate                func(string) bool // post-match checksum (nil = regex-only)
+	genericCard             bool              // validator provenance, never a display-name exemption
 	// cardPrefixRetry marks the canonical card rule with its luhn validator.
-	// Its failed greedy hits retry shorter candidates (jsonnumber.AcceptedCardEnd).
+	// Candidate enumeration uses the shared bounded digit-group scanner.
 	cardPrefixRetry bool
+	cardURL         bool // URL components admit non-canonical digit groupings
+	cardReceipt     bool // local receipt matchers admit published control-separated fixtures
+	// builtInCreditCard carries loader-verified built-in provenance for the
+	// shipped Credit Card Number rule so operator-configured rules with
+	// identical fields never receive numeric card-join relief.
+	builtInCreditCard bool
+	compiled          bool
+	// publicIdentifier marks a shipped rule whose match is a complete value its
+	// issuer documents as not secret. It is logged and never refuses.
+	publicIdentifier bool
+	// urlMaskable requires the exact shipped definition. A recognized display
+	// name alone cannot authorize rewriting an operator's own rule.
+	urlMaskable bool
+	// wifOverlapRetry is restricted to the canonical, fixed-width WIF grammar.
+	wifOverlapRetry bool
+	// xprvOverlapRetry is restricted to the canonical 111-char Base58Check xprv grammar.
+	xprvOverlapRetry bool
 	// validateAt judges a candidate in the view it was found in, with the view
 	// around it. It is set only in scanners built for tool-command text.
 	validateAt func(view string, start, end int) bool
 	// validateJoined judges a candidate found in the whitespace-joined view,
 	// where source is the view before joining and offsets maps each joined byte
 	// to its source offset. It only ever narrows: it runs after validate.
-	validateJoined                      func(joined string, start, end int, source string, offsets []int) bool
+	validateJoined func(joined string, start, end int, source string, offsets []int) bool
+	// skipSpan, when set on a per-call shallow copy via
+	// matchSpanWithDecodesFiltered, suppresses one relieved span and keeps
+	// iterating so any later unrelieved span in the same view still blocks.
+	skipSpan                            func(start, end int) bool
 	exemptDomains                       []string // domains where this pattern is skipped (wildcard supported)
 	core                                bool     // name belongs to the immutable floor: exemptDomains is never honored
 	credentialAudienceHosts             []string // compiled built-ins only; empty means no audience exception
 	credentialAudienceAuthorizationOnly bool     // compiled built-ins only; limits the allow to Authorization headers
-	credentialAudienceCarrierMask       uint16   // compiled built-ins only; which headers may carry the credential
+	credentialAudienceCarrierMask       uint32   // compiled built-ins only; which headers may carry the credential
 	credentialAudienceGitHosts          []string // compiled built-ins only; hosts of the git-over-HTTPS Basic rule
 	credentialAudienceRegistryHosts     []string // compiled built-ins only; hosts of the package-registry rule
 	bundle                              string   // empty for built-in/config patterns
@@ -471,19 +598,11 @@ type compiledPattern struct {
 // checksum - prevents a checksum-failing decoy from suppressing a later
 // valid match in the same text blob.
 func (p *compiledPattern) matches(text string) bool {
-	if p.validate == nil && p.validateAt == nil {
+	if p.validate == nil && p.validateAt == nil && p.keywords == nil {
 		return p.re.MatchString(text)
 	}
-	// Check all regex hits, not just the first. An attacker could front-load
-	// BIN-matching decoys that fail checksum before the real card/IBAN.
-	// No cap: regex specificity (BIN prefixes, IBAN format) and data budget
-	// limits already bound the match count in practice.
-	for _, loc := range p.re.FindAllStringIndex(text, -1) {
-		if _, _, ok := p.acceptedSpan(text, loc[0], loc[1]); ok {
-			return true
-		}
-	}
-	return false
+	_, _, ok := p.firstAcceptedSpan(text, nil)
+	return ok
 }
 
 // accepts reports whether a regex candidate counts as a finding after every
@@ -492,7 +611,24 @@ func (p *compiledPattern) accepts(view string, start, end int) bool {
 	if p.validate != nil && !p.validate(view[start:end]) {
 		return false
 	}
-	return p.validateAt == nil || p.validateAt(view, start, end)
+	if p.validateAt != nil && !p.validateAt(view, start, end) {
+		return false
+	}
+	if p.keywords != nil {
+		var ok bool
+		if p.keywordContext != nil {
+			ok = p.keywordContext.matches(p.keywords, view, start, end)
+		} else {
+			ok = p.keywords.Matches(view, start, end)
+		}
+		if !ok {
+			return false
+		}
+	}
+	if p.skipSpan != nil && p.skipSpan(start, end) {
+		return false
+	}
+	return true
 }
 
 // acceptedSpan returns the finding span of one regex hit. For every pattern
@@ -500,13 +636,7 @@ func (p *compiledPattern) accepts(view string, start, end int) bool {
 // The card rule may instead accept a shorter candidate with the same start,
 // so the returned span, not the hit, is the evidence to report.
 func (p *compiledPattern) acceptedSpan(view string, start, end int) (int, int, bool) {
-	if !p.cardPrefixRetry {
-		return start, end, p.accepts(view, start, end)
-	}
-	accepted, ok := jsonnumber.AcceptedCardEnd(view[start:end], func(candidateEnd int) bool {
-		return p.accepts(view, start, start+candidateEnd)
-	})
-	return start, start + accepted, ok
+	return start, end, p.accepts(view, start, end)
 }
 
 // New creates a Scanner from config. Config should be validated first via
@@ -526,6 +656,17 @@ type Options struct {
 	// UpstreamResolver answers lookups not covered by dns.host_overrides.
 	// Nil uses net.DefaultResolver.
 	UpstreamResolver Resolver
+	// ShellPrivateLiterals adds shellPrivateLiteralNets to this scanner's
+	// SSRF allowlist. Set it only on the scanner that evaluates a shell
+	// command. WebFetch, MCP, and file scanners leave it unset, so their
+	// core floor is unchanged. The ranges include the unspecified address
+	// and prefixes that contain a cloud-metadata address. Operator
+	// ssrf.ip_allowlist entries cannot name those, and IsIPAllowlisted
+	// refuses them. This scanner honors the ranges anyway so a literal
+	// private destination is scanned for credentials instead of stopped
+	// at the core SSRF floor. The shell decision refuses a metadata or
+	// link-local literal before that scan.
+	ShellPrivateLiterals bool
 }
 
 func New(cfg *config.Config) (*Scanner, error) {
@@ -559,6 +700,9 @@ func newWithOptionsAndWindowBudget(cfg *config.Config, opts Options, windowBudge
 	if err := cfg.ValidateHostPatterns(); err != nil {
 		return nil, fmt.Errorf("invalid host pattern: %w", err)
 	}
+	if err := cfg.ValidateRequestLimit(); err != nil {
+		return nil, err
+	}
 	grants, err := cfg.DestinationGrantSet()
 	if err != nil {
 		return nil, err
@@ -580,6 +724,8 @@ func newWithOptionsAndWindowBudget(cfg *config.Config, opts Options, windowBudge
 		now = time.Now
 	}
 	s := &Scanner{
+		cleanStretches:              cleanScanMemo[*stretchFacts]{limit: requesterStretchLimit},
+		historyStretches:            cleanScanMemo[*stretchFacts]{limit: historyStretchLimit},
 		now:                         now,
 		core:                        initCoreScanner(cfg),
 		allowlist:                   allowlist,
@@ -592,38 +738,51 @@ func newWithOptionsAndWindowBudget(cfg *config.Config, opts Options, windowBudge
 		queryExclusions:             cfg.FetchProxy.Monitoring.QueryEntropyExclusions,
 		queryParamExclusions:        buildQueryEntropyParamExclusions(cfg.FetchProxy.Monitoring.QueryEntropyParamExclusions),
 		oauthAuthorizationEndpoints: oauthEndpoints,
-		pathEntropyExclusions:       buildPathEntropyExclusions(effectivePathEntropyExclusions(cfg.FetchProxy.Monitoring.PathEntropyExclusions)),
+		pathEntropyExclusions:       buildPathEntropyExclusions(config.EffectivePathEntropyExclusions(cfg.FetchProxy.Monitoring.PathEntropyExclusions)),
 		scanNestedURLs:              cfg.FetchProxy.Monitoring.ScanNestedURLsEnabled(),
 		nestedURLResolveBudget:      defaultNestedURLResolveBudget,
 		pathEntropyExempt:           buildPathEntropyExempt(cfg),
 		destinationGrants:           grants,
 	}
+	if opts.ShellPrivateLiterals {
+		s.shellPrivateCIDRs = shellPrivateLiteralNets
+	}
 
 	// Initialize rate limiter if enabled
-	if cfg.FetchProxy.Monitoring.MaxReqPerMinute > 0 {
-		s.rateLimiter = NewRateLimiter(cfg.FetchProxy.Monitoring.MaxReqPerMinute)
+	if cfg.FetchProxy.Monitoring.MaxReqPerMinute.Limited() {
+		s.rateLimiter = NewRateLimiter(int(cfg.FetchProxy.Monitoring.MaxReqPerMinute))
 	}
 
 	// Compile DLP patterns - must succeed since config.Validate checks these.
 	// Force case-insensitive matching: agents can trivially .toUpperCase() a
 	// secret before exfiltration, so DLP patterns must match regardless of case.
 	for _, p := range cfg.DLP.Patterns {
+		keywords, err := p.CompileKeywords()
+		if err != nil {
+			return nil, err
+		}
 		pattern := p.Regex
+		if RetriesCardPrefixes(p) {
+			pattern = jsonnumber.ShippedCardPattern
+		}
 		if !strings.HasPrefix(pattern, "(?i)") {
 			pattern = "(?i)" + pattern
 		}
-		re, err := regexp.Compile(pattern)
+		re, err := compileScannerRegexp(pattern)
 		if err != nil {
 			return nil, fmt.Errorf("compile DLP pattern %q: %w", p.Name, err)
 		}
 		cp := &compiledPattern{
+			keywords:      keywords,
 			name:          p.Name,
 			re:            re,
 			severity:      p.Severity,
 			exemptDomains: p.ExemptDomains,
 			core:          config.IsCoreDLPPatternName(p.Name),
+			compiled:      p.Compiled,
 			bundle:        p.Bundle,
 			bundleVersion: p.BundleVersion,
+			urlMaskable:   config.IsUnmodifiedShippedDLPPattern(p),
 			// Gate on the pattern's OWN compiled audience, not its name. A
 			// customized pattern that merely reuses a built-in name carries no
 			// audience, and validation accepts a warn action for it, so gating by
@@ -651,21 +810,45 @@ func newWithOptionsAndWindowBudget(cfg *config.Config, opts Options, windowBudge
 				cp.providerKeyPrefix = "sk-proj-"
 			case config.OpenAIServiceKeyBodyRegex:
 				cp.providerKeyPrefix = "sk-svcacct-"
+			case config.OpenAIAdminKeyBodyRegex:
+				cp.providerKeyPrefix = "sk-admin-"
 			}
 		}
 		if cp.providerKeyPrefix != "" {
+			cp.providerPrefixRE = mustCompileScannerRegexp("(?i)" + regexp.QuoteMeta(cp.providerKeyPrefix))
 			if !strings.HasPrefix(body, "(?i)") {
 				body = "(?i)" + body
 			}
-			cp.withoutLeftBoundary, err = regexp.Compile(body)
+			cp.withoutLeftBoundary, err = compileScannerRegexp(body)
 			if err != nil {
 				return nil, fmt.Errorf("compile DLP pattern %q without left boundary: %w", p.Name, err)
 			}
+			cp.relaxSingleGluedBoundary = true
+		} else if body, rejectDigit, ok := gluedWordBoundaryBody(p.Regex); ok {
+			if !strings.HasPrefix(body, "(?i)") {
+				body = "(?i)" + body
+			}
+			cp.withoutLeftBoundary, err = compileScannerRegexp(body)
+			if err != nil {
+				return nil, fmt.Errorf("compile DLP pattern %q without left boundary: %w", p.Name, err)
+			}
+			cp.relaxSingleGluedBoundary = true
+			cp.gluedDigitExtendsNumber = rejectDigit
 		}
 		requirements := analyzePatternMatchRequirements(cp.re, cp.withoutLeftBoundary)
+		if cp.withoutLeftBoundary != nil && cp.providerKeyPrefix == "" {
+			// The removed \b is zero width, so every bounded hit is also a
+			// body hit at the same offset, and every glued candidate is a
+			// body hit. The body's shape is a necessary condition for both.
+			// The bounded grammar's gate is not: its whole-word length check
+			// rejects the glued rune.
+			requirements.shape = analyzeRegexpMatchRequirements(cp.withoutLeftBoundary.String()).shape
+		}
 		cp.requiresEquals = requirements.requiresEquals
 		cp.minASCIIDigits = requirements.minASCIIDigits
 		cp.shapeGate = requirements.shape
+		cp.regexpWindows = requirements.windows
+		cp.bodyRegexpWindows = requirements.bodyWindows
 		if p.Validator != "" {
 			fn, ok := DLPValidators[p.Validator]
 			if !ok {
@@ -674,6 +857,9 @@ func newWithOptionsAndWindowBudget(cfg *config.Config, opts Options, windowBudge
 			cp.validate = fn
 			cp.genericCard = p.Validator == config.ValidatorLuhn
 			cp.cardPrefixRetry = RetriesCardPrefixes(p)
+			cp.builtInCreditCard = p.BuiltInCreditCard && cp.cardPrefixRetry
+			cp.wifOverlapRetry = RetriesWIFOverlaps(p)
+			cp.xprvOverlapRetry = RetriesXprvOverlaps(p)
 		}
 		if cp.validate == nil {
 			cp.validate = builtinDLPValidatorForRegex(p.Regex)
@@ -682,11 +868,57 @@ func newWithOptionsAndWindowBudget(cfg *config.Config, opts Options, windowBudge
 		if opts.ToolCommandEnvLookups && p.Regex == config.URLKeywordAssignmentRegex {
 			cp.validateAt = toolCommandCredentialInURLCandidate
 		}
+		// OAuth 2.0 defines a client identifier as not a secret:
+		// https://www.rfc-editor.org/rfc/rfc6749#section-2.2
+		cp.publicIdentifier = p.Name == patternNameGoogleOAuthClientID && config.IsUnmodifiedShippedDLPPattern(p)
+		// Sign-in links carry it, so opening one must not be refused either.
+		cp.warn = cp.warn || cp.publicIdentifier
+		cp.prepareASCIIFoldedRegexp()
 		s.dlpPatterns = append(s.dlpPatterns, cp)
+		s.keywordPatterns = s.keywordPatterns || keywords != nil
+	}
+
+	// The terminal shares the immutable core's compiled rules. Configured
+	// copies of the same rule do not create a second terminal producer.
+	terminalPatterns := append([]*compiledPattern(nil), s.dlpPatterns...)
+	for _, core := range s.core.dlpPatterns {
+		found := false
+		for i, pattern := range terminalPatterns {
+			if pattern.name == core.name && pattern.re.String() == core.re.String() {
+				terminalPatterns[i] = core
+				found = true
+			}
+		}
+		if !found {
+			terminalPatterns = append(terminalPatterns, core)
+		}
+	}
+	s.reassemblyPlan, err = newReassemblyPlan(terminalPatterns)
+	if err != nil {
+		return nil, fmt.Errorf("compile encoded-content terminal: %w", err)
 	}
 
 	// Build prefix pre-filter for fast DLP short-circuiting on clean input.
 	s.dlpPreFilter = newDLPPreFilter(s.dlpPatterns)
+	var windowLiterals []string
+	for _, group := range [][]*compiledPattern{s.core.dlpPatterns, s.dlpPatterns} {
+		for _, p := range group {
+			if p.regexpWindows != nil && p.withoutLeftBoundary == nil && !p.wifOverlapRetry && !p.xprvOverlapRetry {
+				windowLiterals = append(windowLiterals, p.regexpWindows.anchors...)
+			}
+		}
+	}
+	for _, pf := range []*dlpPreFilter{s.dlpPreFilter, s.core.dlpPreFilter} {
+		for _, prefix := range pf.prefixes {
+			windowLiterals = append(windowLiterals, prefix.text)
+		}
+	}
+	s.dlpMatchingLiterals = newMatchingLiterals(windowLiterals)
+	for id, pattern := range s.dlpPatterns {
+		if pattern.genericCard {
+			s.dlpCardPatternIndices = append(s.dlpCardPatternIndices, id)
+		}
+	}
 	windowBudget := newKnownValueWindowBudget(windowBudgetEntries)
 	canaryTokens, err := compileCanaryTokens(cfg.CanaryTokens, windowBudget)
 	if err != nil {
@@ -735,6 +967,7 @@ func newWithOptionsAndWindowBudget(cfg *config.Config, opts Options, windowBudge
 	}
 
 	// Set minimum env secret length from config (default 16)
+	s.cardBareAction = cfg.DLP.CardBareAction
 	s.minEnvSecretLen = cfg.DLP.MinEnvSecretLength
 	if s.minEnvSecretLen <= 0 {
 		s.minEnvSecretLen = 16
@@ -766,8 +999,11 @@ func newWithOptionsAndWindowBudget(cfg *config.Config, opts Options, windowBudge
 	}
 	s.knownSecretWindows = knownSecretWindows
 	s.knownSecretEncodings = buildKnownSecretEncodings(knownSecretEncodingBudgetBytes, s.envSecrets, s.fileSecrets)
+	s.dlpDelta = newDLPDeltaPlan(s.core, s.dlpPatterns, s.dlpPreFilter, s.envSecrets, s.fileSecrets, s.knownSecretEncodings)
 
 	s.injectionMode = cfg.PromptInjectionMode()
+	s.builtInLanguageMode = cfg.BuiltInLanguageMode()
+	s.operatorLanguageMode = cfg.OperatorLanguageMode()
 
 	// Declared core-floor observe exceptions are read OUTSIDE the
 	// response_scanning.enabled branch on purpose: the core response floor runs
@@ -782,7 +1018,7 @@ func newWithOptionsAndWindowBudget(cfg *config.Config, opts Options, windowBudge
 		s.responseEnabled = true
 		s.responseAction = cfg.ResponseScanning.Action
 		for _, p := range cfg.ResponseScanning.Patterns {
-			re, err := regexp.Compile(p.Regex)
+			re, err := compileScannerRegexp(p.Regex)
 			if err != nil {
 				return nil, fmt.Errorf("compile response pattern %q: %w", p.Name, err)
 			}
@@ -803,7 +1039,7 @@ func newWithOptionsAndWindowBudget(cfg *config.Config, opts Options, windowBudge
 			optRegex := strings.ReplaceAll(p.Regex, `\s+`, `\s*`)
 			optRegex = strings.ReplaceAll(optRegex, `[-,;:.\s]+`, `[-,;:.\s]*`)
 			if optRegex != p.Regex {
-				optRe, optErr := regexp.Compile(optRegex)
+				optRe, optErr := compileScannerRegexp(optRegex)
 				if optErr == nil {
 					s.responseOptSpacePatterns = append(s.responseOptSpacePatterns, &compiledPattern{
 						name:                p.Name,
@@ -843,7 +1079,7 @@ func newWithOptionsAndWindowBudget(cfg *config.Config, opts Options, windowBudge
 			}
 			vfRegex = vfPrefix + normalize.FoldVowels(vfRegex)
 			if vfRegex != p.Regex {
-				vfRe, vfErr := regexp.Compile(vfRegex)
+				vfRe, vfErr := compileScannerRegexp(vfRegex)
 				if vfErr == nil {
 					s.responseVowelFoldPatterns = append(s.responseVowelFoldPatterns, &compiledPattern{
 						name:                p.Name,
@@ -861,15 +1097,15 @@ func newWithOptionsAndWindowBudget(cfg *config.Config, opts Options, windowBudge
 	// Build response pre-filters for keyword-gated regex skipping.
 	// Each pattern set gets its own pre-filter because opt-space and
 	// vowel-fold transforms change which keywords appear in content.
-	if len(s.responsePatterns) > 0 {
-		s.responsePreFilter = newResponsePreFilter(s.responsePatterns)
-	}
-	if len(s.responseOptSpacePatterns) > 0 {
-		s.responseOptSpacePreFilter = newResponsePreFilter(s.responseOptSpacePatterns)
-	}
-	if len(s.responseVowelFoldPatterns) > 0 {
-		s.responseVowelFoldPreFilter = newResponsePreFilter(s.responseVowelFoldPatterns)
-	}
+	s.responsePreFilter, s.responseOptSpacePreFilter, s.responseVowelFoldPreFilter = buildResponseFilters(
+		s.responsePatterns, s.responseOptSpacePatterns, s.responseVowelFoldPatterns,
+		responseSyntaxPrimary, responseSyntaxOptionalSpace, responseSyntaxVowelFold,
+	)
+
+	s.responseMatchingLiterals = responseMatchingProgram(
+		s.core.responsePreFilter, s.core.responseOptSpacePreFilter, s.core.responseVowelFoldPreFilter,
+		s.responsePreFilter, s.responseOptSpacePreFilter, s.responseVowelFoldPreFilter,
+	)
 
 	// Build address protection checker if enabled.
 	if cfg.AddressProtection.Enabled {
@@ -885,7 +1121,9 @@ func newWithOptionsAndWindowBudget(cfg *config.Config, opts Options, windowBudge
 		s.addressChecker = addressprotect.NewChecker(&cfg.AddressProtection, agentAddrs)
 	}
 
+	s.prepareRegexpScreens()
 	s.responseVerdicts.revision = s.responsePatternRevision()
+	scannerRegexpCache.finishBuild(scannerRegexpIdleBuilds)
 	return s, nil
 }
 
@@ -1006,8 +1244,18 @@ func (s *Scanner) HostResolver() Resolver {
 // is the single chokepoint consulted by every allowlist site (core literal
 // floor, resolved SSRF, and the proxy dial guard), so hardening it here covers
 // all of them at once.
+//
+// A shell-execution scanner is the exception to that refusal, and only for
+// shellPrivateLiteralNets. Those ranges are not operator configuration.
+// Link-local addresses and metadata addresses outside the ranges stay refused.
 func (s *Scanner) IsIPAllowlisted(ip net.IP) bool {
-	if ip == nil || IsNonOverridableSSRFTarget(ip) {
+	if ip == nil {
+		return false
+	}
+	if s.shellPrivateExempt(ip) {
+		return true
+	}
+	if IsNonOverridableSSRFTarget(ip) {
 		return false
 	}
 	// When an IPv4 address is embedded in ip, every internal form must be
@@ -1032,6 +1280,74 @@ func (s *Scanner) IsIPAllowlisted(ip net.IP) bool {
 
 func (s *Scanner) rawIPAllowlisted(ip net.IP) bool {
 	for _, cidr := range s.ipAllowlistCIDRs {
+		if cidr.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+// shellPrivateLiteralNets are the literal ranges a shell command may name.
+// Loopback, RFC 1918, carrier-grade NAT, unique-local, and the unspecified
+// address are local services. 100.64.0.0/10 contains the Alibaba metadata
+// address and fc00::/7 contains the AWS IPv6 metadata address; the shell
+// decision refuses those literals before the scan. Link-local and multicast
+// are absent, so the core floor still blocks them.
+var shellPrivateLiteralNets = mustParseCIDRs([]string{
+	"127.0.0.0/8",
+	"::1/128",
+	"10.0.0.0/8",
+	"172.16.0.0/12",
+	"192.168.0.0/16",
+	"100.64.0.0/10",
+	"fc00::/7",
+	"0.0.0.0/32",
+	"::/128",
+})
+
+func mustParseCIDRs(cidrs []string) []*net.IPNet {
+	nets := make([]*net.IPNet, 0, len(cidrs))
+	for _, cidr := range cidrs {
+		_, network, err := net.ParseCIDR(cidr)
+		if err != nil {
+			panic("BUG: shell private CIDR " + cidr + ": " + err.Error())
+		}
+		nets = append(nets, network)
+	}
+	return nets
+}
+
+// shellPrivateExempt reports whether every core-blocked form of ip sits in
+// the shell literal ranges. One form outside those ranges keeps the refusal.
+func (s *Scanner) shellPrivateExempt(ip net.IP) bool {
+	if len(s.shellPrivateCIDRs) == 0 || ip == nil {
+		return false
+	}
+	// The ranges contain cloud-metadata addresses (100.100.100.200 in
+	// 100.64.0.0/10, fd00:ec2::254 in fc00::/7). Never exempt one, in any
+	// embedded form, so this option cannot admit metadata even for a caller
+	// that skips the shell decision's own metadata refusal.
+	if IsCloudMetadataIP(ip) {
+		return false
+	}
+	blocked := 0
+	for _, form := range destination.SSRFForms(ip) {
+		if form == nil || !s.isRawCoreCIDRBlocked(form) {
+			continue
+		}
+		blocked++
+		if !rawInCIDRs(s.shellPrivateCIDRs, form) {
+			return false
+		}
+	}
+	return blocked > 0
+}
+
+func rawInCIDRs(cidrs []*net.IPNet, ip net.IP) bool {
+	if v4 := ip.To4(); v4 != nil {
+		ip = v4
+	}
+	for _, cidr := range cidrs {
 		if cidr.Contains(ip) {
 			return true
 		}
@@ -1090,6 +1406,11 @@ func (s *Scanner) Close() {
 	}
 	s.closed = true
 	s.closeMu.Unlock()
+	// A retiring generation must not let an in-flight tunnel claim prepaid
+	// admission. Ordinary scans still use the limiter's normal atomic path.
+	if s.rateLimiter != nil {
+		s.rateLimiter.Close()
+	}
 
 	drainDone := make(chan struct{})
 	go func() {
@@ -1170,6 +1491,17 @@ func (s *Scanner) RecordRequest(hostname string, dataBytes int) {
 	}
 }
 
+// CheckDataBudget reports whether hostname still has data budget left. Scan
+// already checks the URL's own host; this is for a tunnel that is charged to a
+// second destination as well. It spends nothing.
+func (s *Scanner) CheckDataBudget(hostname string) Result {
+	result := s.checkDataBudget(hostname)
+	if !result.Allowed {
+		result.Hint = HintForBlock(&result)
+	}
+	return result
+}
+
 // HintForScanner returns the terse, agent-facing block reason for a scanner
 // label (the AgentReason from the central remediation table). It deliberately
 // carries NO config knob or containment-mechanism name: this value reaches the
@@ -1205,7 +1537,32 @@ func HintForBlock(r *Result) string {
 // reject is still progress and must register so a flood of cancelled-
 // context probes does not falsely trip the wedge detector.
 func (s *Scanner) Scan(ctx context.Context, rawURL string) Result {
-	return s.scanWithRateRecording(ctx, rawURL, true)
+	result, _ := s.scanWithRateRecording(ctx, rawURL, scanOptions{recordRate: true})
+	return result
+}
+
+// ScanConnect scans the CONNECT authority and, only when the complete scan is
+// allowed after recording an actual rate-limit debit, returns a one-use proof
+// for that exact committed slot. The proxy may pass it to one inner request.
+func (s *Scanner) ScanConnect(ctx context.Context, rawURL string) (Result, *RateReservation) {
+	return s.scanWithRateRecording(ctx, rawURL, scanOptions{recordRate: true, mintReservation: true})
+}
+
+// ScanWithReservation runs the ordinary URL pipeline while allowing one
+// eligible request to claim the supplied CONNECT debit at the rate gate.
+// Invalid, expired, consumed, retired, or mismatched reservations fall back to
+// ordinary atomic rate admission.
+func (s *Scanner) ScanWithReservation(ctx context.Context, rawURL string, reservation *RateReservation) Result {
+	result, _ := s.scanWithRateRecording(ctx, rawURL, scanOptions{recordRate: true, reservation: reservation})
+	return result
+}
+
+// ScanWebSocket runs the URL pipeline on the client-supplied ws/wss target.
+// The byte ceiling applies before the handshake scheme is mapped to HTTP(S),
+// so normalization cannot consume part of the configured URL allowance.
+func (s *Scanner) ScanWebSocket(ctx context.Context, rawURL string) Result {
+	result, _ := s.scanWithRateRecording(ctx, rawURL, scanOptions{recordRate: true, websocket: true})
+	return result
 }
 
 // ScanPreflight runs the same URL checks as Scan, including the current rate
@@ -1214,25 +1571,54 @@ func (s *Scanner) Scan(ctx context.Context, rawURL string) Result {
 // The actual request must still call Scan to atomically check and consume its
 // rate-limit slot; this result neither reserves a slot nor authorizes dispatch.
 func (s *Scanner) ScanPreflight(ctx context.Context, rawURL string) Result {
-	return s.scanWithRateRecording(ctx, rawURL, false)
+	result, _ := s.scanWithRateRecording(ctx, rawURL, scanOptions{})
+	return result
 }
 
-func (s *Scanner) scanWithRateRecording(ctx context.Context, rawURL string, recordRate bool) Result {
+// ScanMCPUpstream runs URL parsing, canonicalization, core and configured DLP,
+// and the cloud-metadata SSRF hard floor on an operator-configured MCP upstream
+// URL. Local and private MCP servers (loopback, RFC1918, non-metadata
+// link-local) are allowed, matching NewMetadataSafeDialContext, while cloud
+// metadata endpoints remain blocked and DLP inspection always runs.
+func (s *Scanner) ScanMCPUpstream(ctx context.Context, rawURL string) Result {
+	result, _ := s.scanWithRateRecording(ctx, rawURL, scanOptions{mcpUpstream: true})
+	return result
+}
+
+// ScanURLDLP runs URL parsing, canonicalization, and core plus configured DLP
+// on rawURL without agent-destination policy stages (allowlist, blocklist,
+// SSRF, entropy, rate limit, or data budget). It is used to obtain an honest
+// egress DLP observation when a separate upstream gate stopped before DLP ran.
+func (s *Scanner) ScanURLDLP(ctx context.Context, rawURL string) Result {
+	result, _ := s.scanWithRateRecording(ctx, rawURL, scanOptions{dlpOnly: true})
+	return result
+}
+
+type scanOptions struct {
+	recordRate      bool
+	websocket       bool
+	mcpUpstream     bool
+	dlpOnly         bool
+	reservation     *RateReservation
+	mintReservation bool
+}
+
+func (s *Scanner) scanWithRateRecording(ctx context.Context, rawURL string, options scanOptions) (result Result, reservation *RateReservation) {
 	defer func() {
 		if h := s.heartbeat.Load(); h != nil {
 			h.fn()
 		}
 	}()
 	if ctx == nil || ctx.Err() != nil {
-		return Result{
-			Allowed: false,
-			Reason:  "request context unavailable",
-			Scanner: ScannerContext,
-			Score:   1.0,
-			Hint:    HintForScanner(ScannerContext),
-		}
+		result.Decisions.valid = true
+		result.Decisions.checks[urlContext] = DecisionFired | DecisionBlocked
+		result.Scanner = ScannerContext
+		result.Reason = "request context unavailable"
+		result.Score = 1.0
+		result.Hint = HintForScanner(ScannerContext)
+		return result, nil
 	}
-	r := s.scan(ctx, rawURL, recordRate)
+	r := s.scan(ctx, rawURL, options, &reservation)
 	if !r.Allowed && r.Hint == "" {
 		if r.Scanner == ScannerLength {
 			// The length gate formats only byte counts into its reason. It
@@ -1242,26 +1628,59 @@ func (s *Scanner) scanWithRateRecording(ctx context.Context, rawURL string, reco
 			r.Hint = HintForBlock(&r)
 		}
 	}
-	return r
+	if !r.Allowed {
+		reservation = nil
+	}
+	return r, reservation
 }
 
 // scan checks a URL against all scanners and returns the result.
 // DLP runs on the hostname BEFORE DNS resolution to prevent secret exfiltration
 // via DNS queries (e.g., "sk-ant-xxx.evil.com" leaks the key during resolution).
-func (s *Scanner) scan(ctx context.Context, rawURL string, recordRate bool) (result Result) {
+func (s *Scanner) scan(ctx context.Context, rawURL string, options scanOptions, minted **RateReservation) (result Result) {
+	decisions := URLDecisions{valid: true}
+	decisions.checks[urlContext] = DecisionAllowed
+	var pathIDScope string
+	defer func() {
+		result.Decisions = decisions
+		result.PathIDScope = pathIDScope
+	}()
 	now := s.currentTime()
-	if s.maxURLLength > 0 && len(rawURL) > s.maxURLLength {
-		return Result{
-			Allowed: false,
-			Reason:  fmt.Sprintf("URL length %d exceeds maximum %d", len(rawURL), s.maxURLLength),
-			Scanner: ScannerLength,
-			Score:   0.8,
+	if !options.mcpUpstream && !options.dlpOnly {
+		decisions.checks[urlLength] = DecisionAllowed
+		if s.maxURLLength > 0 && len(rawURL) > s.maxURLLength {
+			decisions.checks[urlLength] = DecisionFired | DecisionBlocked
+			return Result{
+				Allowed: false,
+				Reason:  fmt.Sprintf("URL length %d exceeds maximum %d", len(rawURL), s.maxURLLength),
+				Scanner: ScannerLength,
+				Score:   0.8,
+			}
 		}
 	}
 
+	decisions.checks[urlParser] = DecisionAllowed
 	parsed, err := url.Parse(rawURL)
 	if err != nil {
+		decisions.checks[urlParser] = DecisionFired | DecisionBlocked
 		return Result{Allowed: false, Reason: "invalid URL", Scanner: ScannerParser, Score: 1.0}
+	}
+
+	decisions.checks[urlScheme] = DecisionAllowed
+	if options.websocket {
+		// RFC 6455 section 3 defines ws/wss handshakes over HTTP/HTTPS.
+		switch parsed.Scheme {
+		case "ws":
+			parsed.Scheme = "http"
+		case "wss":
+			parsed.Scheme = "https"
+		default:
+			decisions.checks[urlScheme] = DecisionFired | DecisionBlocked
+			return Result{Allowed: false, Reason: "invalid URL: must be ws or wss", Scanner: ScannerScheme, Score: 1.0}
+		}
+		if parsed.Path == "" {
+			parsed.Path = "/"
+		}
 	}
 
 	// Normalize hostname for consistent matching
@@ -1284,46 +1703,60 @@ func (s *Scanner) scan(ctx context.Context, rawURL string, recordRate bool) (res
 
 	// Scheme check -
 	if parsed.Scheme != "http" && parsed.Scheme != "https" {
+		decisions.checks[urlScheme] = DecisionFired | DecisionBlocked
 		return Result{
 			Allowed: false,
-			Reason:  fmt.Sprintf("scheme %q not allowed: only http and https", parsed.Scheme),
+			Reason:  schemeNotAllowedReason,
 			Scanner: ScannerScheme,
 			Score:   1.0,
 		}
 	}
 	dest, destinationOK := urlDestination(parsed, hostname)
 	if !destinationOK {
+		decisions.checks[urlParser] = DecisionFired | DecisionBlocked
 		return Result{Allowed: false, Reason: "invalid destination host or port", Scanner: ScannerParser, Score: 1.0}
 	}
 
-	// CRLF injection check - %0D%0A in URLs enables header injection.
-	// Runs early because CRLF is never legitimate in a URL.
-	if result := checkCRLF(rawURL); !result.Allowed {
-		return result
-	}
+	if !options.mcpUpstream && !options.dlpOnly {
+		// CRLF injection check - %0D%0A in URLs enables header injection.
+		// Runs early because CRLF is never legitimate in a URL.
+		result = checkCRLF(rawURL)
+		decisions.record(urlCRLF, result)
+		if !result.Allowed {
+			return result
+		}
 
-	// Path traversal check - /../ sequences are defense-in-depth.
-	if result := checkPathTraversal(parsed); !result.Allowed {
-		return result
-	}
+		// Path traversal check - /../ sequences are defense-in-depth.
+		result = checkPathTraversal(parsed)
+		decisions.record(urlTraversal, result)
+		if !result.Allowed {
+			return result
+		}
 
-	// Allowlist check - if configured, only allowlisted domains are permitted.
-	// Runs before DNS to reject disallowed domains without any network I/O.
-	if result := s.checkAllowlist(dest); !result.Allowed {
-		return result
-	}
+		// Allowlist check - if configured, only allowlisted domains are permitted.
+		// Runs before DNS to reject disallowed domains without any network I/O.
+		result = s.checkAllowlist(dest)
+		decisions.record(urlAllowlist, result)
+		if !result.Allowed {
+			return result
+		}
 
-	// Blocklist check - before DNS to avoid resolving known-bad domains.
-	if result := s.checkBlocklist(hostname); !result.Allowed {
-		return result
-	}
+		// Blocklist check - before DNS to avoid resolving known-bad domains.
+		result = s.checkBlocklist(hostname)
+		decisions.record(urlBlocklist, result)
+		if !result.Allowed {
+			return result
+		}
 
-	// Core SSRF literal - immutable safety floor for IP literals. Runs ALWAYS,
-	// even when cfg.Internal is nil (SSRF disabled). Blocks direct requests
-	// to private IPs (127.0.0.1, 169.254.169.254, 10.x, etc.). Respects
-	// ssrf.ip_allowlist for operator overrides.
-	if result := s.checkCoreSSRFLiteral(dest); !result.Allowed {
-		return result
+		// Core SSRF literal - immutable safety floor for IP literals. Runs ALWAYS,
+		// even when cfg.Internal is nil (SSRF disabled). Blocks direct requests
+		// to private IPs (127.0.0.1, 169.254.169.254, 10.x, etc.). Respects
+		// ssrf.ip_allowlist for operator overrides.
+		result = s.checkCoreSSRFLiteral(dest)
+		decisions.record(urlCoreSSRF, result)
+		if !result.Allowed {
+			return result
+		}
 	}
 
 	// SigV4 presigned URL carve-out. Detect once before content-scanning
@@ -1344,18 +1777,32 @@ func (s *Scanner) scan(ctx context.Context, rawURL string, recordRate bool) (res
 
 	// Core DLP - immutable safety floor. Runs BEFORE main DLP, BEFORE DNS.
 	// Core findings are FINAL; the main scanner cannot override a core block.
-	var decodes decodingMemo
-	if result := s.checkCoreDLPWithDecodes(scanURL, &decodes); !result.Allowed {
+	decodes := decodingMemo{urlAccounting: true, inbound: inboundDirection(ctx), scanCtx: ctx}
+	if decodes.inbound {
+		defer s.emitInboundURLCompressionWarning(ctx, &decodes)
+	}
+	result = s.checkCoreDLPWithDecodes(scanURL, &decodes)
+	decisions.record(urlCoreDLP, result)
+	if !result.Allowed {
 		return result
+	}
+
+	if s.hasDLPKeywords() {
+		decodes.keywordRawURL = rawURL
 	}
 
 	// DLP + entropy on hostname BEFORE DNS resolution.
 	// Prevents secret exfiltration via DNS queries for domains like
 	// "sk-ant-xxxx.evil.com" where the subdomain encodes a secret.
+	decodes.issuedQueryJoin, decodes.issuedPathSeam = issuerJoinedViewsIssued(ctx, parsed)
+	decodes.issuedNumericCardJoin, decodes.issuedNumericRawParts = issuerNumericCardJoinState(ctx, parsed)
 	dlpResult, dlpWarns := s.checkDLPWithDecodesAt(scanURL, &decodes, now)
 	dlpWarns = deduplicateWarnMatches(dlpWarns)
+	dlpResult.WarnMatches = dlpWarns
+	dlpResult.relief = len(dlpResult.CredentialAudienceAllows) > 0
+	decisions.record(urlDLP, dlpResult)
 	if !dlpResult.Allowed {
-		if note := s.queryGrantValidityNote(scanURL, now); note != "" {
+		if note := s.queryGrantValidityNoteWithMode(scanURL, now, decodes.inbound); note != "" {
 			dlpResult.Reason += "; " + note
 		}
 		dlpResult.WarnMatches = dlpWarns
@@ -1363,13 +1810,25 @@ func (s *Scanner) scan(ctx context.Context, rawURL string, recordRate bool) (res
 		return dlpResult
 	}
 	credentialAudienceAllows := dlpResult.CredentialAudienceAllows
+	dlpExemptions := dlpResult.Exemptions
+	actionsResultsGrant := false
+	for _, allow := range credentialAudienceAllows {
+		if allow.PatternName == "Azure SAS Token" && destination.MatchesDomainList(allow.Destination, githubActionsResultsHosts) {
+			actionsResultsGrant = true
+			break
+		}
+	}
 	// Attach DLP warn matches to whatever result is returned from here on.
 	// The defer fires on every return path, including blocks by later scanners.
-	// When SigV4 detection validated the URL, also mark the allow result as
-	// adaptive-neutral and attach a long-expiry warn for audit visibility.
+	// Valid SigV4 and Actions results grants are adaptive-neutral. SigV4
+	// also attaches a long-expiry warning for audit visibility.
 	defer func() {
 		result.CredentialAudienceAllows = append([]CredentialAudienceAllow(nil), credentialAudienceAllows...)
-		if sigV4.Valid && result.Allowed && result.Class == ClassThreat {
+		result.Exemptions = deduplicateDLPExemptions(append(result.Exemptions, dlpExemptions...))
+		if sigV4.Valid || actionsResultsGrant {
+			result.structuralExemption = true
+		}
+		if (sigV4.Valid || actionsResultsGrant) && result.Allowed && result.Class == ClassThreat {
 			result.Class = ClassStructuralExemption
 		}
 		if sigV4.Valid && result.Allowed && sigV4.Expires > sigV4LongExpiryThreshold {
@@ -1381,53 +1840,80 @@ func (s *Scanner) scan(ctx context.Context, rawURL string, recordRate bool) (res
 		result.WarnMatches = dlpWarns
 		s.emitDLPWarns(ctx, dlpWarns)
 	}()
-	if allowance := s.nativeOAuthAuthorization(ctx, scanURL, now); allowance != nil {
-		ctx = context.WithValue(ctx, oauthAuthorizationAllowanceKey{}, allowance)
-	}
-	if result := s.checkEntropyWithContextAt(ctx, scanURL, now); !result.Allowed {
-		return result
-	}
+	var ssrfResult Result
+	switch {
+	case options.dlpOnly:
+	case options.mcpUpstream:
+		ssrfResult = s.checkMCPUpstreamMetadataSSRF(ctx, dest)
+		decisions.record(urlSSRF, ssrfResult)
+		if !ssrfResult.Allowed {
+			return ssrfResult
+		}
+	default:
+		if allowance := s.nativeOAuthAuthorization(ctx, scanURL, now); allowance != nil {
+			ctx = context.WithValue(ctx, oauthAuthorizationAllowanceKey{}, allowance)
+		}
+		result = s.checkEntropyWithContextAt(ctx, scanURL, now)
+		pathIDScope = result.PathIDScope
+		decisions.record(urlEntropy, result)
+		if !result.Allowed {
+			return result
+		}
 
-	// Subdomain entropy check - catches base64/hex encoded data in subdomains
-	// (e.g., "aGVsbG8.evil.com" exfiltrating data via DNS queries).
-	if result := s.checkSubdomainEntropy(hostname); !result.Allowed {
-		return result
-	}
+		// Subdomain entropy check - catches base64/hex encoded data in subdomains
+		// (e.g., "aGVsbG8.evil.com" exfiltrating data via DNS queries).
+		result = s.checkSubdomainEntropyWithContext(ctx, hostname)
+		decisions.record(urlSubdomainEntropy, result)
+		if !result.Allowed {
+			return result
+		}
 
-	// Nested URL destinations in query parameters. Deliberately placed AFTER the
-	// no-I/O content scanners (core DLP, DLP, entropy) and immediately before
-	// DNS-based SSRF on the outer host. An earlier revision ran this before DLP,
-	// which let a request carrying both a credential and several slow nested
-	// hostnames return a nested-resolution timeout before DLP ever ran: the
-	// secret was still refused, but the DLP finding never reached audit and the
-	// timeout is adaptive-neutral, so nothing was recorded. Content findings that
-	// need no network must be established before any check that can time out.
-	if result := s.checkNestedURLs(ctx, parsed); !result.Allowed {
-		return result
-	}
+		// Nested URL destinations in query parameters. Deliberately placed AFTER the
+		// no-I/O content scanners (core DLP, DLP, entropy) and immediately before
+		// DNS-based SSRF on the outer host. An earlier revision ran this before DLP,
+		// which let a request carrying both a credential and several slow nested
+		// hostnames return a nested-resolution timeout before DLP ever ran: the
+		// secret was still refused, but the DLP finding never reached audit and the
+		// timeout is adaptive-neutral, so nothing was recorded. Content findings that
+		// need no network must be established before any check that can time out.
+		result = s.checkNestedURLsWithDecodes(ctx, parsed, &decodes)
+		decisions.record(urlNested, result)
+		if !result.Allowed {
+			return result
+		}
 
-	// SSRF protection - DNS resolution happens here, safe after DLP.
-	// When active, core CIDRs are always included via mergedSSRFCIDRs()
-	// so private ranges (10.x, 172.16.x, 192.168.x, loopback, link-local)
-	// cannot be removed from the check set via config alone.
-	ssrfResult := s.checkSSRF(ctx, dest)
-	if !ssrfResult.Allowed {
-		return ssrfResult
-	}
+		// SSRF protection - DNS resolution happens here, safe after DLP.
+		// When active, core CIDRs are always included via mergedSSRFCIDRs()
+		// so private ranges (10.x, 172.16.x, 192.168.x, loopback, link-local)
+		// cannot be removed from the check set via config alone.
+		ssrfResult = s.checkSSRF(ctx, dest)
+		decisions.record(urlSSRF, ssrfResult)
+		if !ssrfResult.Allowed {
+			return ssrfResult
+		}
 
-	// Rate limit check (per-domain)
-	if result := s.checkRateLimit(hostname, recordRate); !result.Allowed {
-		return result
-	}
+		// Rate limit check (per-domain)
+		result, reservation := s.checkRateLimitWithReservation(hostname, options.recordRate, options.reservation, options.mintReservation)
+		if reservation != nil && minted != nil {
+			*minted = reservation
+		}
+		decisions.record(urlRateLimit, result)
+		if !result.Allowed {
+			return result
+		}
 
-	// Data budget check (per-domain sliding window)
-	if result := s.checkDataBudget(hostname); !result.Allowed {
-		return result
+		// Data budget check (per-domain sliding window)
+		result = s.checkDataBudget(hostname)
+		decisions.record(urlDataBudget, result)
+		if !result.Allowed {
+			return result
+		}
 	}
 
 	// Final context check: catch cancellations that arrived during in-memory
 	// scanning (blocklist, DLP, entropy) before returning an allow verdict.
 	if ctx.Err() != nil {
+		decisions.checks[urlContext] = DecisionFired | DecisionBlocked
 		return Result{
 			Allowed: false,
 			Reason:  "request context cancelled",
@@ -1467,6 +1953,74 @@ func IsCloudMetadataIP(ip net.IP) bool {
 
 func isCloudMetadataIP(ip net.IP) bool {
 	return IsCloudMetadataIP(ip)
+}
+
+// checkMCPUpstreamMetadataSSRF enforces only the cloud-metadata hard floor for
+// operator-configured MCP upstreams. Local and private servers are allowed,
+// matching NewMetadataSafeDialContext, while literal and resolved cloud
+// metadata endpoints remain blocked even when ssrf.ip_allowlist covers them.
+func (s *Scanner) checkMCPUpstreamMetadataSSRF(ctx context.Context, dest destination.Destination) Result {
+	hostname := dest.Host
+	if ctx.Err() != nil {
+		return Result{
+			Allowed: false,
+			Reason:  "request context cancelled",
+			Scanner: ScannerContext,
+			Score:   1.0,
+			Hint:    HintForScanner(ScannerContext),
+		}
+	}
+	// Refuse the published name before lookup. A resolver miss on this path
+	// is allowed for ordinary hosts, so the name cannot wait for DNS.
+	if destination.IsCloudMetadataHost(hostname) {
+		return Result{
+			Allowed: false,
+			Reason:  fmt.Sprintf("SSRF blocked: %s is a cloud metadata endpoint", hostname),
+			Scanner: ScannerSSRFMetadata,
+			Score:   1.0,
+		}
+	}
+	if literalIP := ParseIPLiteral(hostname); literalIP != nil {
+		if isCloudMetadataIP(literalIP) {
+			return Result{
+				Allowed: false,
+				Reason:  fmt.Sprintf("SSRF blocked: %s is a cloud metadata endpoint", hostname),
+				Scanner: ScannerSSRFMetadata,
+				Score:   1.0,
+			}
+		}
+		return Result{Allowed: true}
+	}
+	dnsCtx, dnsCancel := context.WithTimeout(ctx, ssrfLookupCeiling)
+	defer dnsCancel()
+	ips, err := s.resolver.LookupHost(dnsCtx, hostname)
+	if err != nil {
+		if ctx.Err() != nil {
+			return Result{
+				Allowed: false,
+				Reason:  "request context cancelled",
+				Scanner: ScannerContext,
+				Score:   1.0,
+				Hint:    HintForScanner(ScannerContext),
+			}
+		}
+		// Dial-time NewMetadataSafeDialContext resolves and enforces the cloud
+		// metadata floor fail-closed before opening any socket. Do not turn a
+		// non-metadata resolver miss on a configured upstream into an
+		// unverified egress DLP failure.
+		return Result{Allowed: true}
+	}
+	for _, a := range destination.ParseResolved(ips) {
+		if isCloudMetadataIP(a.IP) {
+			return Result{
+				Allowed: false,
+				Reason:  fmt.Sprintf("SSRF blocked: %s resolves to cloud metadata endpoint %s", hostname, a.Display),
+				Scanner: ScannerSSRFMetadata,
+				Score:   1.0,
+			}
+		}
+	}
+	return Result{Allowed: true}
 }
 
 // checkSSRF blocks requests to internal/private IP ranges.
@@ -1718,13 +2272,52 @@ const ssrfLookupCeiling = 5 * time.Second
 // would race every other test in the package.
 const defaultNestedURLResolveBudget = ssrfLookupCeiling
 
-const nestedURLReasonPrefix = "nested URL in query parameter"
+const (
+	nestedURLReasonPrefix        = "nested URL in query parameter"
+	databaseURIQueryReasonPrefix = "database URI query value points to "
+)
 
-// nestedURLCandidate is one query component text that may be a nested URL, with
-// the parameter key it came from for the block reason.
+// URLAuditQueryReason describes a query-destination refusal without the
+// destination text. It reports whether the reason came from a query value.
+func URLAuditQueryReason(reason string) (string, bool) {
+	if inner, ok := stripNestedURLPositionPrefix(reason); ok {
+		return strings.TrimSuffix(reason, inner) + "destination check refused the address", true
+	}
+	if strings.HasPrefix(reason, databaseURIQueryReasonPrefix) {
+		return databaseURIQueryReasonPrefix + "a restricted destination", true
+	}
+	return "", false
+}
+
+// URLQueryDestinationOrigin reports whether reason describes a URL destination
+// found in a query parameter. For nested URLs (current positional format and
+// older quoted-key logs) it returns the safe parameter description without any
+// caller-chosen key or destination text. For database URI query values it
+// returns databaseURIQueryReasonPrefix with databaseURI=true.
+func URLQueryDestinationOrigin(reason string) (string, bool, bool) {
+	if inner, ok := stripNestedURLPositionPrefix(reason); ok {
+		return strings.TrimSuffix(strings.TrimSuffix(reason, inner), ": "), false, true
+	}
+	if stripNestedURLReasonPrefix(reason) != reason {
+		return nestedURLReasonPrefix, false, true
+	}
+	if strings.HasPrefix(reason, databaseURIQueryReasonPrefix) {
+		return databaseURIQueryReasonPrefix, true, true
+	}
+	return "", false, false
+}
+
+// schemeNotAllowedReason is the block text for a URL whose scheme is neither
+// http nor https. The scheme is not included: it is caller-controlled and this
+// string is copied into receipts and block responses.
+const schemeNotAllowedReason = "scheme not allowed: only http and https"
+
+// nestedURLCandidate is one query component text that may be a nested URL.
+// position is the 1-based index of its raw query pair. The parameter name is
+// not kept: block reasons are copied into receipts and responses.
 type nestedURLCandidate struct {
-	key  string
-	text string
+	position int
+	text     string
 }
 
 // nestedURLCandidates enumerates every query component that could hide a nested
@@ -1734,9 +2327,16 @@ type nestedURLCandidate struct {
 // candidates, in raw form, iteratively percent-decoded, and through the same
 // hex/base64/base32 layers DLP applies. A scheme-relative "//host/..." is
 // completed with https so the host is evaluated like any other destination.
-func nestedURLCandidates(rawQuery string, maxLen int) []nestedURLCandidate {
+// complete is false when a recovered encoding exceeds the decoder bounds.
+func nestedURLCandidates(rawQuery string, maxLen int) (out []nestedURLCandidate, complete bool) {
+	var decodes decodingMemo
+	out = nestedURLCandidatesWithDecodes(rawQuery, maxLen, &decodes)
+	return out, !decodes.inspectionIncomplete()
+}
+
+func nestedURLCandidatesWithDecodes(rawQuery string, maxLen int, decodes *decodingMemo) []nestedURLCandidate {
 	var out []nestedURLCandidate
-	add := func(key, text string) {
+	add := func(position int, text string) {
 		text = strings.TrimSpace(text)
 		if text == "" || (maxLen > 0 && len(text) > maxLen) {
 			return
@@ -1752,22 +2352,20 @@ func nestedURLCandidates(rawQuery string, maxLen int) []nestedURLCandidate {
 			// allow gate, and an invented shape rule for one is a bypass.
 			text = "https:" + text
 		}
-		out = append(out, nestedURLCandidate{key: key, text: text})
+		out = append(out, nestedURLCandidate{position: position, text: text})
 	}
-	for _, pair := range rawQuerySecurityPairs(rawQuery) {
+	for i, pair := range rawQuerySecurityPairs(rawQuery) {
 		key, value := pair.key, pair.value
-		decodedKey := IterativeDecode(key)
+		position := i + 1
 		for _, component := range []string{key, value} {
 			if component == "" {
 				continue
 			}
-			add(decodedKey, component)
-			decoded := IterativeDecode(component)
-			if decoded != component {
-				add(decodedKey, decoded)
-			}
-			for _, d := range decodeEncodingsRecursive(decoded) {
-				add(decodedKey, d.text)
+			add(position, component)
+			// RFC 3986 section 2.1 escapes can appear after another encoding
+			// is recovered. Keep them in the same bounded decoding walk.
+			for _, d := range decodes.decode(component, true) {
+				add(position, d.text)
 			}
 		}
 	}
@@ -1780,10 +2378,30 @@ func nestedURLCandidates(rawQuery string, maxLen int) []nestedURLCandidate {
 // itself carries a nested URL is not expanded. Non-URL text, relative paths, and
 // non-http(s) schemes are ignored. All nested DNS lookups share one deadline.
 func (s *Scanner) checkNestedURLs(ctx context.Context, parsed *url.URL) Result {
+	return s.checkNestedURLsWithDecodes(ctx, parsed, nil)
+}
+
+func (s *Scanner) checkNestedURLsWithDecodes(ctx context.Context, parsed *url.URL, prior *decodingMemo) Result {
 	if !s.scanNestedURLs || parsed == nil || parsed.RawQuery == "" {
 		return Result{Allowed: true}
 	}
-	candidates := nestedURLCandidates(nativeOAuthNestedTarget(ctx, parsed).RawQuery, s.maxURLLength)
+	decodes := decodingMemo{urlAccounting: true, inbound: inboundDirection(ctx), scanCtx: ctx}
+	// This is the last decode pass of the URL scan. Move the request-local
+	// store with its retention accounting, leaving the nested pass its own
+	// completion and compression state. Hits replay recordDecode just like
+	// fresh walks. Keyword decodes also carry source ancestry, so keep those
+	// separate.
+	if prior != nil && !prior.keywordMode {
+		decodes.views, decodes.normalized, decodes.retainedBytes = prior.views, prior.normalized, prior.retainedBytes
+		prior.views, prior.normalized, prior.retainedBytes = nil, nil, 0
+	}
+	if decodes.inbound {
+		defer s.emitInboundURLCompressionWarning(ctx, &decodes)
+	}
+	candidates := nestedURLCandidatesWithDecodes(nativeOAuthNestedTarget(ctx, parsed).RawQuery, s.maxURLLength, &decodes)
+	if !decodes.inbound && decodes.inspectionIncomplete() {
+		return urlInspectionLimitResult(decodes.compressionIssue)
+	}
 	if len(candidates) == 0 {
 		return Result{Allowed: true}
 	}
@@ -1795,7 +2413,7 @@ func (s *Scanner) checkNestedURLs(ctx context.Context, parsed *url.URL) Result {
 	// destination and must cost one resolution, not one per occurrence.
 	seen := make(map[string]struct{}, len(candidates))
 	for _, c := range candidates {
-		result := s.checkNestedURLValue(nestedCtx, c.key, c.text, runDNSSSRF, seen)
+		result := s.checkNestedURLValue(nestedCtx, c.position, c.text, runDNSSSRF, seen)
 		if result.Allowed {
 			continue
 		}
@@ -1820,7 +2438,7 @@ func (s *Scanner) checkNestedURLs(ctx context.Context, parsed *url.URL) Result {
 	return Result{Allowed: true}
 }
 
-func (s *Scanner) checkNestedURLValue(ctx context.Context, key, text string, runDNSSSRF bool, seen map[string]struct{}) Result {
+func (s *Scanner) checkNestedURLValue(ctx context.Context, position int, text string, runDNSSSRF bool, seen map[string]struct{}) Result {
 	nestedParsed, err := url.Parse(text)
 	if err != nil {
 		return Result{Allowed: true}
@@ -1833,6 +2451,9 @@ func (s *Scanner) checkNestedURLValue(ctx context.Context, key, text string, run
 	if nestedHost == "" {
 		return Result{Allowed: true}
 	}
+	// The other checks trim the name themselves. The blocklist must see it the
+	// same way, or a no-break space around a blocked name hides it.
+	nestedHost = strings.TrimSpace(nestedHost)
 	// Canonicalize alternative IPv4 forms the same way scan does for the outer host.
 	if altIP := destination.ParseIPLiteral(nestedHost); altIP != nil && altIP.To4() != nil && net.ParseIP(nestedHost) == nil {
 		nestedHost = altIP.String()
@@ -1858,24 +2479,24 @@ func (s *Scanner) checkNestedURLValue(ctx context.Context, key, text string, run
 		seen[dedupKey] = struct{}{}
 	}
 	if result := s.checkAllowlist(nestedDest); !result.Allowed {
-		return prefixNestedURLResult(key, result)
+		return prefixNestedURLResult(position, result)
 	}
 	if result := s.checkBlocklist(nestedHost); !result.Allowed {
-		return prefixNestedURLResult(key, result)
+		return prefixNestedURLResult(position, result)
 	}
 	if result := s.checkCoreSSRFLiteral(nestedDest); !result.Allowed {
-		return prefixNestedURLResult(key, result)
+		return prefixNestedURLResult(position, result)
 	}
 	if runDNSSSRF {
 		if result := s.checkSSRF(ctx, nestedDest); !result.Allowed {
-			return prefixNestedURLResult(key, result)
+			return prefixNestedURLResult(position, result)
 		}
 	}
 	return Result{Allowed: true}
 }
 
-func prefixNestedURLResult(key string, result Result) Result {
-	result.Reason = fmt.Sprintf(nestedURLReasonPrefix+" %q: %s", key, result.Reason)
+func prefixNestedURLResult(position int, result Result) Result {
+	result.Reason = fmt.Sprintf("%s at position %d: %s", nestedURLReasonPrefix, position, result.Reason)
 	return result
 }
 
@@ -2003,14 +2624,20 @@ func checkPathTraversal(parsed *url.URL) Result {
 // Uses baseDomain normalization to prevent subdomain rotation bypass
 // (e.g., a.evil.com, b.evil.com each getting separate rate limit windows).
 func (s *Scanner) checkRateLimit(hostname string, recordRate bool) Result {
+	result, _ := s.checkRateLimitWithReservation(hostname, recordRate, nil, false)
+	return result
+}
+
+func (s *Scanner) checkRateLimitWithReservation(hostname string, recordRate bool, reservation *RateReservation, mint bool) (Result, *RateReservation) {
 	if s.rateLimiter == nil {
-		return Result{Allowed: true}
+		return Result{Allowed: true}, nil
 	}
 
 	domain := baseDomain(hostname)
 	var allowed bool
+	var minted *RateReservation
 	if recordRate {
-		allowed = s.rateLimiter.CheckAndRecord(domain)
+		allowed, minted = s.rateLimiter.checkAndRecord(domain, reservation, mint)
 	} else {
 		allowed = s.rateLimiter.IsAllowed(domain)
 	}
@@ -2021,10 +2648,10 @@ func (s *Scanner) checkRateLimit(hostname string, recordRate bool) Result {
 			Scanner: ScannerRateLimit,
 			Score:   0.7,
 			Class:   ClassProtective,
-		}
+		}, nil
 	}
 
-	return Result{Allowed: true}
+	return Result{Allowed: true}, minted
 }
 
 // maxDecodeRounds is a safety ceiling for iterative URL decoding.
@@ -2047,6 +2674,36 @@ func IterativeDecode(s string) string {
 		s = decoded
 	}
 	return s
+}
+
+// iterativePercentDecode is IterativeDecode for URL components other than a
+// form-encoded query. RFC 3986 percent-encoding keeps '+' as data; only
+// application/x-www-form-urlencoded maps it to a space. Malformed escapes stay
+// verbatim, as in partial query unescaping. No published replay operation
+// has these semantics yet, so this view claims none.
+func iterativePercentDecode(s string) string {
+	for range maxDecodeRounds {
+		decoded := normalize.PercentUnescapePartial(s)
+		if decoded == s {
+			break
+		}
+		s = decoded
+	}
+	return s
+}
+
+// urlComponentDecodes returns the form and RFC 3986 decodings of a path or
+// fragment, each empty when it adds nothing. The form view preserves existing
+// coverage for applications that read the component like a query; the
+// percent view keeps '+' as data.
+func urlComponentDecodes(s string) (form, percent string) {
+	if form = IterativeDecode(s); form == s {
+		form = ""
+	}
+	if percent = iterativePercentDecode(s); percent == s || percent == form {
+		percent = ""
+	}
+	return form, percent
 }
 
 // stripURLNoise removes every byte that cannot legitimately appear as DATA in
@@ -2151,6 +2808,66 @@ func removeHostnameDots(value string) string {
 	return strings.ReplaceAll(value, ".", "")
 }
 
+// appendHostnameDLPTargets retains the full hostname views and decodes the
+// dot-collapsed prefix before its registrable domain. RFC 1035 section 2.3.4
+// limits DNS labels to 63 octets; label boundaries need not align with the
+// RFC 4648 hex, base32 or base64url encoding groups. The suffix is routing
+// structure, not encoded data. Use the same PSL boundary as subdomain entropy.
+func appendHostnameDLPTargets(targets []dlpTarget, hostname string, decodes *decodingMemo) []dlpTarget {
+	if !strings.Contains(hostname, ".") {
+		return targets
+	}
+	collapsed := removeHostnameDots(hostname)
+	decodes.registerKeywordTransform(hostname, collapsed, "projection")
+	targets = append(targets, dlpTarget{collapsed, dlpViewLabel("subdomain"), hostname})
+	for _, d := range decodes.decode(hostname, true) {
+		targets = append(targets, dlpTarget{d.text, dlpViewLabel(d.encoding), ""})
+	}
+	return appendHostnamePrefixDecodes(targets, hostname, decodes)
+}
+
+// appendHostnamePrefixDecodes adds the decodings of the dot-collapsed prefix
+// before the registrable domain. Regex DLP and seed phrase detection share it
+// so a carrier split across DNS labels reaches both before resolution.
+func appendHostnamePrefixDecodes(targets []dlpTarget, hostname string, decodes *decodingMemo) []dlpTarget {
+	source, ok := hostnameEncodedPrefix(hostname)
+	if !ok {
+		return targets
+	}
+	prefix := removeHostnameDots(source)
+	decodes.registerKeywordTransform(source, prefix, "projection")
+	for _, d := range decodes.decode(prefix, true) {
+		targets = append(targets, dlpTarget{d.text, dlpViewLabel(d.encoding), ""})
+	}
+	return targets
+}
+
+// hostnameEncodedPrefix returns the original labels before the
+// registrable domain, or false for IP literals and hosts without one.
+func hostnameEncodedPrefix(hostname string) (string, bool) {
+	host := strings.TrimSuffix(hostname, ".")
+	if !strings.Contains(host, ".") || net.ParseIP(host) != nil {
+		return "", false
+	}
+	// PSL lookup is case-insensitive; retain the original prefix bytes because
+	// base64url is case-sensitive. The shared decoder folds base32 itself.
+	regDomain, err := publicsuffix.EffectiveTLDPlusOne(strings.ToLower(host))
+	if err != nil {
+		return "", false
+	}
+	// Count suffix labels rather than bytes: Unicode case folding can change
+	// the suffix byte length without changing its DNS label boundaries.
+	prefix := host
+	for range strings.Count(regDomain, ".") + 1 {
+		end := strings.LastIndexByte(prefix, '.')
+		if end < 0 {
+			return "", false
+		}
+		prefix = prefix[:end]
+	}
+	return prefix, true
+}
+
 // orderedQueryConcat concatenates all query parameter values in their original URL
 // order and returns the result. Catches secrets split across multiple query params
 // (e.g., "?part1=sk-ant-api03-&part2=AAAA..." → "sk-ant-api03-AAAA...").
@@ -2180,15 +2897,23 @@ type dlpTarget struct {
 // looked at, which is the failure this concatenation exists to prevent.
 //
 //pipelock:provenance-transform ordered_query_concat
-func appendQueryConcatTargets(targets []dlpTarget, path, rawQuery string) []dlpTarget {
-	targets = appendPathQueryConcatTargets(targets, path, rawQuery)
+func appendQueryConcatTargets(targets []dlpTarget, path, rawQuery string, decodes *decodingMemo) []dlpTarget {
+	if decodes == nil || !decodes.issuedPathSeam {
+		targets = appendPathQueryConcatTargets(targets, path, rawQuery, decodes)
+	}
+	if decodes != nil && decodes.issuedQueryJoin {
+		return targets
+	}
 	if rawQuery == "" || !strings.Contains(rawQuery, "&") {
 		return targets
 	}
-	concat := orderedQueryConcat(rawQuery)
-	proseSource := orderedQueryProseSource(rawQuery)
+	concat, proseSource := orderedQueryConcatAndProse(rawQuery)
+	if decodes.keywordsActive() {
+		decodes.registerKeywordTransform(config.DLPKeywordContext(proseSource), concat, "projection")
+		decodes.registerKeywordTransform(config.DLPKeywordContext(rawQuery), concat, keywordQueryValues)
+	}
 	targets = append(targets, dlpTarget{concat, dlpViewLabel("query_concat"), proseSource})
-	for _, d := range decodeEncodingsRecursive(concat) {
+	for _, d := range decodeEncodingsRecursiveWithDecodes(concat, decodes) {
 		targets = append(targets, dlpTarget{d.text, dlpViewLabel(d.encoding), proseSource})
 	}
 	if stripped := stripURLNoise(concat); stripped != concat {
@@ -2220,7 +2945,7 @@ func appendQueryConcatTargets(targets []dlpTarget, path, rawQuery string) []dlpT
 // Composes two transforms that are already registered in the provenance profile
 // (url_noise_strip and ordered_query_concat), so it introduces no new operation
 // kind and needs no profile version bump.
-func appendPathQueryConcatTargets(targets []dlpTarget, path, rawQuery string) []dlpTarget {
+func appendPathQueryConcatTargets(targets []dlpTarget, path, rawQuery string, decodes *decodingMemo) []dlpTarget {
 	if path == "" || path == "/" || rawQuery == "" {
 		return targets
 	}
@@ -2234,41 +2959,38 @@ func appendPathQueryConcatTargets(targets []dlpTarget, path, rawQuery string) []
 	// asymmetry rather than special-casing one more encoding depth.
 	decodedPath := IterativeDecode(path)
 
-	queryConcat := orderedQueryConcat(rawQuery)
+	queryConcat, queryProse := orderedQueryConcatAndProse(rawQuery)
 
 	// Both path views are kept. The raw one preserves the previous behavior for
 	// a path whose escapes are meaningful, and the decoded one covers the
 	// multi-escaped case; they are identical for an ordinary URL and the second
 	// is then skipped.
-	seen := make(map[string]struct{}, 2)
-	for _, p := range []string{path, decodedPath} {
-		concat := stripURLNoise(p) + queryConcat
-		if concat == "" {
-			continue
+	firstConcat := stripURLNoise(path) + queryConcat
+	if firstConcat != "" {
+		targets = appendPathQueryConcatViews(targets, firstConcat, path+"\x00"+queryProse, decodes)
+	}
+	if decodedPath != path {
+		secondConcat := stripURLNoise(decodedPath) + queryConcat
+		if secondConcat != "" && secondConcat != firstConcat {
+			targets = appendPathQueryConcatViews(targets, secondConcat, decodedPath+"\x00"+queryProse, decodes)
 		}
-		if _, dup := seen[concat]; dup {
-			continue
-		}
-		seen[concat] = struct{}{}
-		targets = appendPathQueryConcatViews(targets, concat, p+"\x00"+orderedQueryProseSource(rawQuery))
 	}
 	return targets
 }
 
 // appendPathQueryConcatViews adds one seam concatenation and its derived views.
 //
-// Derived views are skipped for an oversized concatenation. The recursive
-// decoder already refuses an input past maxDecodeTotalBytes, so this only makes
-// the same ceiling explicit one step earlier and keeps the strip views from
-// allocating another copy of a very large URL. The plain concatenation is still
-// scanned, so the bound trims amplification without creating a length above
-// which detection quietly stops.
-func appendPathQueryConcatViews(targets []dlpTarget, concat, proseSource string) []dlpTarget {
+// Outbound concatenations use the same recursive budget as other decode
+// roots. Inbound callers retain their previous size shortcut.
+func appendPathQueryConcatViews(targets []dlpTarget, concat, proseSource string, decodes *decodingMemo) []dlpTarget {
+	if decodes.keywordsActive() {
+		decodes.registerKeywordTransform(config.DLPKeywordContext(proseSource), concat, "projection")
+	}
 	targets = append(targets, dlpTarget{concat, dlpViewLabel("path_query_concat"), proseSource})
-	if len(concat) > maxDecodeTotalBytes {
+	if len(concat) > maxDecodeTotalBytes && decodes != nil && decodes.inbound {
 		return targets
 	}
-	for _, d := range decodeEncodingsRecursive(concat) {
+	for _, d := range decodeEncodingsRecursiveWithDecodes(concat, decodes) {
 		targets = append(targets, dlpTarget{d.text, dlpViewLabel("path_query_concat_" + d.encoding), proseSource})
 	}
 	if stripped := stripToAlphanumeric(concat); stripped != concat {
@@ -2285,9 +3007,43 @@ func orderedQueryProseSource(rawQuery string) string {
 	return orderedQueryJoin(rawQuery, "\x00")
 }
 
+func orderedQueryConcatAndProse(rawQuery string) (concat, prose string) {
+	if !strings.Contains(rawQuery, "&") {
+		_, value, _ := strings.Cut(rawQuery, "=")
+		if value == "" {
+			return "", ""
+		}
+		v := IterativeDecode(value)
+		return v, v
+	}
+	var cb, pb strings.Builder
+	cb.Grow(len(rawQuery))
+	pb.Grow(len(rawQuery))
+	rest := rawQuery
+	for {
+		pair, next, hasMore := strings.Cut(rest, "&")
+		_, value, _ := strings.Cut(pair, "=")
+		if value != "" {
+			decoded := IterativeDecode(value)
+			if pb.Len() > 0 {
+				pb.WriteByte('\x00')
+			}
+			cb.WriteString(decoded)
+			pb.WriteString(decoded)
+		}
+		if !hasMore {
+			break
+		}
+		rest = next
+	}
+	return cb.String(), pb.String()
+}
+
 func orderedQueryJoin(rawQuery, separator string) string {
 	var b strings.Builder
-	for _, pair := range strings.Split(rawQuery, "&") {
+	rest := rawQuery
+	for {
+		pair, next, hasMore := strings.Cut(rest, "&")
 		_, value, _ := strings.Cut(pair, "=")
 		if value != "" {
 			if separator != "" && b.Len() > 0 {
@@ -2295,6 +3051,10 @@ func orderedQueryJoin(rawQuery, separator string) string {
 			}
 			b.WriteString(IterativeDecode(value))
 		}
+		if !hasMore {
+			break
+		}
+		rest = next
 	}
 	return b.String()
 }
@@ -2303,30 +3063,30 @@ func orderedQueryJoin(rawQuery, separator string) string {
 type decodedResult struct {
 	text     string
 	encoding string
+	source   *keywordDecodeSource
 }
 
 // Encoding labels for decoded results.
 const (
-	encodingHex         = "hex"
-	encodingBase64      = "base64"
-	encodingBase32      = "base32"
-	encodingURL         = "url"
-	encodingHTML        = "html_entity"
-	encodingDecimal     = "decimal_character_codes"
-	encodingJSONUnicode = "json_unicode"
+	encodingUnicodeTags     = "unicode_tags"
+	encodingHex             = "hex"
+	encodingBase64          = "base64"
+	encodingBase32          = "base32"
+	encodingURL             = "url"
+	encodingHTML            = "html_entity"
+	encodingDecimal         = "decimal_character_codes"
+	encodingJSONUnicode     = "json_unicode"
+	encodingOctal           = "octal_character_codes"
+	encodingBinary          = "binary_character_codes"
+	encodingQuotedPrintable = "quoted_printable"
 )
 
 const (
 	maxDecodeCandidates = 4096
-	// maxDecodeTotalBytes bounds the SUM of decoded-candidate bytes processed in
-	// one fixpoint walk. It is the real work ceiling (decode + DLP match cost),
-	// and it replaces a per-candidate ceiling: a low per-candidate cap is itself
-	// a bypass, because an attacker can pad a stacked-encoded secret past it. The
-	// budget sits above the 5MB request-body scan limit so a secret encoded
-	// inside a large body is still fully decoded, while a bushy decode tree
-	// cannot amplify into unbounded CPU/memory. Standard decodes (base64, hex,
-	// base32, URL) only shrink their input, so no single candidate exceeds the
-	// entry size, which is itself bounded by this budget.
+	// maxDecodeTotalBytes bounds recursive expansion beyond the first decode
+	// layer in each walk. Terminal views are inspected without charging their
+	// size again. Request/transport limits bound the original input; this bound
+	// limits additional nested work without refusing a large single-layer upload.
 	maxDecodeTotalBytes = 8 * 1024 * 1024
 )
 
@@ -2339,8 +3099,9 @@ const (
 // this is prose, not a split secret.
 //
 // Tradeoff, stated rather than hidden: a secret deliberately split across an
-// alphabet run longer than this evades THIS view. It remains subject to every
-// other pass, including the raw and contiguous-decode passes.
+// alphabet run longer than this evades THIS view, and the raw and
+// contiguous-decode passes do not reconstruct a separator-interleaved token.
+// Bounding the candidate window instead of the whole run is open design work.
 const maxReassembledTokenLen = 4096
 
 // Package-level to avoid repeated construction on every normalizeHex call.
@@ -2451,14 +3212,31 @@ const (
 	encodedTokenBase64Std encodedTokenKind = iota
 	encodedTokenBase64URL
 	encodedTokenBase32
+	// encodedTokenBase32Hex is the RFC 4648 section 7 extended-hex alphabet,
+	// 0-9 and A-V, applied to already uppercased input.
+	encodedTokenBase32Hex
+	encodedTokenKinds
 )
+
+// encodedTokenBytes tabulates isEncodedTokenByte for every kind and byte, and
+// foldedEncodedTokenBytes the same answer after ASCII uppercase folding. The
+// tables are built from the function, so they cannot disagree with it.
+var encodedTokenBytes, foldedEncodedTokenBytes = func() (table, folded [encodedTokenKinds][256]bool) {
+	for kind := range encodedTokenKinds {
+		for c := range 256 {
+			table[kind][c] = isEncodedTokenByte(byte(c), kind)
+			folded[kind][c] = isEncodedTokenByte(asciiUpperByte(byte(c)), kind)
+		}
+	}
+	return table, folded
+}()
 
 func isEncodedTokenByte(c byte, kind encodedTokenKind) bool {
 	switch {
 	case c >= 'A' && c <= 'Z':
-		return true
+		return kind != encodedTokenBase32Hex || c <= 'V'
 	case c >= 'a' && c <= 'z':
-		return kind != encodedTokenBase32
+		return kind != encodedTokenBase32 && kind != encodedTokenBase32Hex
 	case c >= '0' && c <= '9':
 		return kind != encodedTokenBase32 || c == '2' || c == '3' || c == '4' || c == '5' || c == '6' || c == '7'
 	case c == '=':
@@ -2508,27 +3286,35 @@ func normalizeEncodedToken(s string, kind encodedTokenKind) string {
 	if len(s) < 4 {
 		return ""
 	}
+	table := &encodedTokenBytes[kind]
 	first := 0
-	for first < len(s) && isEncodedTokenByte(s[first], kind) {
+	for first < len(s) && table[s[first]] {
 		first++
 	}
 	if first == len(s) {
 		return ""
 	}
+	// Count the kept bytes first: most inputs keep too few or too many to
+	// return, and those need no copy.
+	kept := first
+	for i := first + 1; i < len(s); i++ {
+		if table[s[i]] {
+			kept++
+		}
+	}
+	if kept < 4 || kept > maxReassembledTokenLen {
+		return ""
+	}
 	var b strings.Builder
-	b.Grow(len(s))
+	b.Grow(kept)
 	b.WriteString(s[:first])
 	for i := first + 1; i < len(s); i++ {
 		c := s[i]
-		if isEncodedTokenByte(c, kind) {
+		if table[c] {
 			b.WriteByte(c)
 		}
 	}
-	out := b.String()
-	if len(out) < 4 || len(out) > maxReassembledTokenLen {
-		return ""
-	}
-	return out
+	return b.String()
 }
 
 // hexByteSep formats a contiguous hex string with a separator between each byte
@@ -2574,67 +3360,521 @@ func hexBytePrefix(hexStr, prefix string) string {
 //pipelock:provenance-transform base32_decode_liberal
 //pipelock:provenance-transform base64_decode_liberal
 func decodeEncodings(s string) []decodedResult {
-	var out []decodedResult
-	if decoded, err := hex.DecodeString(s); err == nil && len(decoded) > 0 {
-		out = append(out, decodedResult{string(decoded), encodingHex})
-	} else if normalized := normalizeHex(s); normalized != "" {
-		// Delimiter-separated hex (e.g., 73:6b:2d, \x73\x6b, 0x736b).
-		if decoded, err := hex.DecodeString(normalized); err == nil && len(decoded) > 0 {
-			out = append(out, decodedResult{string(decoded), encodingHex})
+	return decodeEncodingsMode(s, 0)
+}
+
+// A positive minPrefix retains decoded bytes preceding a trailing decode
+// error. Known-value matching can verify those bytes without trusting the rest
+// of the carrier; ordinary pattern decoding keeps its existing semantics.
+func decodeEncodingsMode(s string, minPrefix int) []decodedResult {
+	return decodeEncodingsByClass(nil, s, minPrefix, decoderClasses(s))
+}
+
+func decodeEncodingsByClass(out []decodedResult, s string, minPrefix int, classes decoderClass) []decodedResult {
+	return decodeEncodingsByClassProbed(out, s, minPrefix, classes, nil)
+}
+
+func decodeEncodingsByClassProbed(out []decodedResult, s string, minPrefix int, classes decoderClass, probe *knownPrefixProbe) []decodedResult {
+	return decodeEncodingsByClassProbedWithArena(out, s, minPrefix, classes, probe, nil)
+}
+
+// hasInteriorEqForBase64 checks for padding followed by a symbol retained
+// by both Base64 alphabets. Base32 needs the full decoder because it can
+// finish a padded group without consuming the remaining input.
+func hasInteriorEqForBase64(s string) bool {
+	eq := strings.IndexByte(s, '=')
+	if eq < 0 {
+		return false
+	}
+	for i := eq + 1; i < len(s); i++ {
+		c := s[i]
+		if (c >= '2' && c <= '7') || (c >= 'A' && c <= 'V') || (c >= 'a' && c <= 'v') {
+			return true
 		}
 	}
-	// Every base64 variant below is no longer than s. One raw-size scratch
-	// buffer therefore covers all attempts without retaining mutable output.
+	return false
+}
+
+func decodeEncodingsByClassProbedWithArena(out []decodedResult, s string, minPrefix int, classes decoderClass, probe *knownPrefixProbe, arenaWin *arenaWindowBinding) []decodedResult {
+	useArena := arenaWin != nil && arenaWin.live() && !arenaWin.arena.failed && arenaWin.text == s
+	skipStrippedBase64 := !useArena && minPrefix == 0 && probe == nil && len(s) >= 64 && hasInteriorEqForBase64(s)
+	var preparedBuf preparedTokens
+	var prepared *preparedTokens
+	if !useArena && !skipStrippedBase64 {
+		prepared = prepareTokensInto(&preparedBuf, s, classes, minPrefix != 0)
+	}
+	if !useArena || arenaWin.arena.HasTagLead(arenaWin.rawL, arenaWin.rawR) {
+		if decoded := normalize.DecodeTags(s); decoded != s && decoded != "" {
+			out = append(out, decodedResult{text: decoded, encoding: encodingUnicodeTags})
+			if probe != nil {
+				// The known-value pass compares tag views before and after DLP
+				// normalization, and tag segments have their own extra roots.
+				probe.unsupported = true
+			}
+		}
+	}
+	if !useArena || arenaWin.arena.HasDigit(arenaWin.rawL, arenaWin.rawR) || arenaWin.arena.eqCount(arenaWin.rawL, arenaWin.rawR) > 0 {
+		out = appendTextEncodingViews(out, s)
+	}
+	if (!useArena || arenaWin.arena.HasTagLead(arenaWin.rawL, arenaWin.rawR)) && normalize.ContainsTags(s) {
+		// Retain soft line breaks when tags separate a textual carrier.
+		out = appendTextEncodingViews(out, normalize.StripZeroWidth(s))
+	}
+	if classes&decoderHex != 0 {
+		if useArena && minPrefix == 0 && len(s) >= 2*binaryDeltaMinBytes && hexDecodes(s) {
+			if decoded, ok := arenaWin.arena.ArenaHexDecode(s, arenaWin.rawL, arenaWin.rawR, arenaWin.shared); ok {
+				out = append(out, decodedResult{text: decoded, encoding: encodingHex})
+			} else {
+				out = appendHexDecodes(out, s, minPrefix, probe)
+			}
+		} else {
+			before := len(out)
+			out = appendHexDecodes(out, s, minPrefix, probe)
+			if useArena && minPrefix == 0 {
+				for i := before; i < len(out); i++ {
+					if len(out[i].text) >= binaryDeltaMinBytes {
+						arenaWin.arena.RegisterRawLaneView(0, arenaWin.rawL, arenaWin.rawR, out[i].text, arenaWin.shared)
+					}
+				}
+			}
+		}
+		probe.finishCodec(decoderHex)
+	}
+	if classes&decoderBase64 != 0 {
+		if useArena {
+			out = appendBase64WithArena(out, s, minPrefix, probe, arenaWin)
+		} else if skipStrippedBase64 {
+			out = appendBase64RawOnly(out, s)
+		} else {
+			out = prepared.appendBase64(out, s, minPrefix, probe)
+		}
+		probe.finishCodec(decoderBase64)
+	}
+	// Preserve the base32 modes and variant order. The class screen only
+	// proves when neither alphabet has enough input for one decoded byte.
+	if classes&decoderBase32 != 0 {
+		if minPrefix != 0 {
+			if useArena {
+				out = appendKnownBase32WithArena(out, s, minPrefix, arenaWin)
+			} else {
+				out = prepared.appendKnownBase32(out, s, minPrefix)
+			}
+		} else {
+			if useArena {
+				out = appendBase32WithArena(out, s, probe, arenaWin)
+			} else {
+				out = prepared.appendBase32(out, s, probe)
+			}
+			probe.finishCodec(decoderBase32)
+			if probe != nil {
+				if useArena {
+					m4 := arenaWin.arena.CodecSymCount(4, arenaWin.rawL, arenaWin.rawR)
+					kept4 := m4 + arenaWin.arena.eqCount(arenaWin.rawL, arenaWin.rawR)
+					probe.extraHex = kept4 != len(s) && kept4 >= 4 && kept4 <= maxReassembledTokenLen && m4 >= rawBase32Hex.EncodedLen(probe.minimum)
+				} else {
+					probe.extraHex = strippedBase32HexMayFit(s, probe.minimum)
+				}
+			}
+		}
+	}
+	if !useArena || arenaWin.arena.HasBackslash(arenaWin.rawL, arenaWin.rawR) {
+		if decoded := normalize.DecodeJSONUnicodeEscapes(s); decoded != s && decoded != "" {
+			out = append(out, decodedResult{text: decoded, encoding: encodingJSONUnicode})
+		}
+	}
+	return out
+}
+
+func appendBase64RawOnly(out []decodedResult, s string) []decodedResult {
+	first := 0
+	for first < len(s) && (s[first] == '\r' || s[first] == '\n') {
+		first++
+	}
+	if first == len(s) || (!encodedTokenBytes[encodedTokenBase64Std][s[first]] && !encodedTokenBytes[encodedTokenBase64URL][s[first]]) {
+		return out
+	}
+	var smallBuf [256]byte
+	rawEnd := len(s)
+	for i := first; i < len(s); i++ {
+		c := s[i]
+		if isBase64DataByte(c) || c == '=' || c == '\r' || c == '\n' {
+			continue
+		}
+		rawEnd = i + 4
+		break
+	}
+	decodedSize := base64.RawStdEncoding.DecodedLen(min(len(s), rawEnd))
+	buf := smallBuf[:]
+	if decodedSize > len(buf) {
+		buf = make([]byte, decodedSize)
+	} else {
+		buf = buf[:decodedSize]
+	}
+	standard := decodeBase64PaddingVariantsProbed(s, base64.StdEncoding, base64.RawStdEncoding, buf, 0, nil)
+	urlSafe := standard
+	if strings.ContainsAny(s, "+/-_") {
+		urlSafe = decodeBase64PaddingVariantsProbed(s, base64.URLEncoding, base64.RawURLEncoding, buf, 0, nil)
+	}
+	for i := range standard {
+		out = appendBase64View(out, standard[i])
+		out = appendBase64View(out, urlSafe[i])
+	}
+	return out
+}
+
+func appendBase64WithArena(out []decodedResult, s string, minPrefix int, probe *knownPrefixProbe, arenaWin *arenaWindowBinding) []decodedResult {
+	paddedStd, rawStd, _, probeStd, ok := arenaWin.arena.ArenaStrippedCarrierDecodesFull(1, arenaWin.rawL, arenaWin.rawR, minPrefix, arenaWin.shared)
+	if !ok {
+		return (*preparedTokens)(nil).appendBase64(out, s, minPrefix, probe)
+	}
+	// Size scratch only for raw leading-carrier decodes; stripped decodes come
+	// directly from the arena without needing a 3 KiB heap allocation.
 	var smallBase64Buffer [256]byte
-	decodedSize := base64.RawStdEncoding.DecodedLen(len(s))
+	rawPrefixLen := 0
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if isBase64DataByte(c) || c == '=' || c == '\r' || c == '\n' {
+			continue
+		}
+		rawPrefixLen = i + 4
+		break
+	}
+	if rawPrefixLen == 0 {
+		rawPrefixLen = len(s)
+	}
+	decodedSize := base64.RawStdEncoding.DecodedLen(min(len(s), rawPrefixLen))
 	base64Buffer := smallBase64Buffer[:]
 	if decodedSize > len(base64Buffer) {
 		base64Buffer = make([]byte, decodedSize)
 	} else {
 		base64Buffer = base64Buffer[:decodedSize]
 	}
-	standard := decodeBase64PaddingVariants(s, base64.StdEncoding, base64.RawStdEncoding, base64Buffer)
+	standard := decodeBase64PaddingVariantsProbed(s, base64.StdEncoding, base64.RawStdEncoding, base64Buffer, minPrefix, probe)
+	urlSafe := standard
+	hasPlusSlash := strings.ContainsAny(s, "+/")
+	hasDashUnder := strings.ContainsAny(s, "-_")
+	sharedBase64Alphabet := !hasPlusSlash && !hasDashUnder
+	if !sharedBase64Alphabet {
+		urlSafe = decodeBase64PaddingVariantsProbed(s, base64.URLEncoding, base64.RawURLEncoding, base64Buffer, minPrefix, probe)
+	}
+	for i := range standard {
+		if len(standard[i]) >= binaryDeltaMinBytes {
+			arenaWin.arena.RegisterRawLaneView(1, arenaWin.rawL, arenaWin.rawR, standard[i], arenaWin.shared)
+		}
+		if !sharedBase64Alphabet && len(urlSafe[i]) >= binaryDeltaMinBytes && urlSafe[i] != standard[i] {
+			arenaWin.arena.RegisterRawLaneView(2, arenaWin.rawL, arenaWin.rawR, urlSafe[i], arenaWin.shared)
+		}
+		out = appendBase64View(out, standard[i])
+		out = appendBase64View(out, urlSafe[i])
+	}
+	out = appendBase64View(out, paddedStd)
+	out = appendBase64View(out, rawStd)
+	if minPrefix == 0 && probe != nil && !probe.possible && probeStd > 0 && probeStd*6/8 >= probe.minimum {
+		probe.possible = true
+	}
+	if sharedBase64Alphabet {
+		out = appendBase64View(out, paddedStd)
+		out = appendBase64View(out, rawStd)
+	} else {
+		paddedURL, rawURL, _, probeURL, okURL := arenaWin.arena.ArenaStrippedCarrierDecodesFull(2, arenaWin.rawL, arenaWin.rawR, minPrefix, arenaWin.shared)
+		if !okURL {
+			if normalizedURL := normalizeEncodedToken(s, encodedTokenBase64URL); normalizedURL != "" {
+				need := base64.RawStdEncoding.DecodedLen(len(normalizedURL))
+				if need > cap(base64Buffer) {
+					base64Buffer = make([]byte, need)
+				} else {
+					base64Buffer = base64Buffer[:need]
+				}
+				for _, decoded := range decodeBase64PaddingVariantsProbed(normalizedURL, base64.URLEncoding, base64.RawURLEncoding, base64Buffer, minPrefix, probe) {
+					out = appendBase64View(out, decoded)
+				}
+			}
+		} else {
+			out = appendBase64View(out, paddedURL)
+			out = appendBase64View(out, rawURL)
+			if minPrefix == 0 && probe != nil && !probe.possible && probeURL > 0 && probeURL*6/8 >= probe.minimum {
+				probe.possible = true
+			}
+		}
+	}
+	if hasPlusSlash && hasDashUnder {
+		mixedSize := base64DecodeScratchLen(s)
+		if mixedSize > cap(base64Buffer) {
+			base64Buffer = make([]byte, mixedSize)
+		} else {
+			base64Buffer = base64Buffer[:mixedSize]
+		}
+		out = (*preparedTokens)(nil).appendMixedBase64(out, s, base64Buffer, minPrefix, probe)
+	}
+	return out
+}
+
+func appendBase32HexOnStdToken(out []decodedResult, s string, minPrefix int, probe *knownPrefixProbe) []decodedResult {
+	var buf [maxReassembledTokenLen]byte
+	n := 0
+	for i := range len(s) {
+		c := s[i]
+		if !foldedEncodedTokenBytes[encodedTokenBase32][c] {
+			continue
+		}
+		u := asciiUpperByte(c)
+		if u >= 'W' && u <= 'Z' {
+			// First byte outside Base32Hex inside the Base32Std-stripped token.
+			if minPrefix == 0 {
+				if probe != nil && !probe.possible && n*5/8 >= probe.minimum {
+					probe.possible = true
+				}
+				return out
+			}
+			if n < rawBase32Hex.EncodedLen(minPrefix) {
+				return out
+			}
+			buf[n] = u
+			return appendBase32AlphabetDecodes(out, string(buf[:n+1]), minPrefix, base32HexAlphabet, nil)
+		}
+		buf[n] = u
+		n++
+	}
+	return appendBase32AlphabetDecodes(out, string(buf[:n]), minPrefix, base32HexAlphabet, probe)
+}
+
+func appendBase32WithArena(out []decodedResult, s string, probe *knownPrefixProbe, arenaWin *arenaWindowBinding) []decodedResult {
+	padded32, raw32, m32, probe32, ok := arenaWin.arena.ArenaStrippedCarrierDecodesFull(3, arenaWin.rawL, arenaWin.rawR, 0, arenaWin.shared)
+	if !ok {
+		return (*preparedTokens)(nil).appendBase32(out, s, probe)
+	}
+	if base32FoldedDecodePossible(s) {
+		before := len(out)
+		out = appendBase32AlphabetDecodes(out, normalize.ASCIIUpper(s), 0, base32Alphabets, probe)
+		for i := before; i < len(out); i++ {
+			if len(out[i].text) >= binaryDeltaMinBytes {
+				if !arenaWin.arena.RegisterRawLaneView(3, arenaWin.rawL, arenaWin.rawR, out[i].text, arenaWin.shared) {
+					arenaWin.arena.RegisterRawLaneView(4, arenaWin.rawL, arenaWin.rawR, out[i].text, arenaWin.shared)
+				}
+			}
+		}
+	} else if probe != nil && !probe.possible && len(s)*5/8 >= probe.minimum {
+		for _, alphabet := range base32Alphabets {
+			probe.noteRecovery(foldedBase32DecodeInput(s, alphabet.hex), alphabet.kind(), 5)
+		}
+	}
+	eqCnt := arenaWin.arena.eqCount(arenaWin.rawL, arenaWin.rawR)
+	kept32 := m32 + eqCnt
+	if kept32 == len(s) || kept32 < 4 || kept32 > maxReassembledTokenLen {
+		return out
+	}
+	if padded32 != "" {
+		out = append(out, decodedResult{text: padded32, encoding: encodingBase32})
+	}
+	if raw32 != "" {
+		out = append(out, decodedResult{text: raw32, encoding: encodingBase32})
+	}
+	if probe != nil && !probe.possible && probe32 > 0 && probe32*5/8 >= probe.minimum {
+		probe.possible = true
+	}
+	if probe == nil {
+		if paddedHex, rawHex, ok := arenaWin.arena.ArenaStdBase32AsHexDecodes(arenaWin.rawL, arenaWin.rawR, arenaWin.shared); ok {
+			if paddedHex != "" {
+				out = append(out, decodedResult{text: paddedHex, encoding: encodingBase32})
+			}
+			if rawHex != "" {
+				out = append(out, decodedResult{text: rawHex, encoding: encodingBase32})
+			}
+			return out
+		}
+	}
+	return appendBase32HexOnStdToken(out, s, 0, probe)
+}
+
+func appendKnownBase32WithArena(out []decodedResult, s string, minPrefix int, arenaWin *arenaWindowBinding) []decodedResult {
+	padded32, raw32, m32, _, ok3 := arenaWin.arena.ArenaStrippedCarrierDecodesFull(3, arenaWin.rawL, arenaWin.rawR, minPrefix, arenaWin.shared)
+	paddedHex, rawHex, _, _, ok4 := arenaWin.arena.ArenaStrippedCarrierDecodesFull(4, arenaWin.rawL, arenaWin.rawR, minPrefix, arenaWin.shared)
+	if !ok3 || !ok4 {
+		return (*preparedTokens)(nil).appendKnownBase32(out, s, minPrefix)
+	}
+	for i, alphabet := range base32Alphabets {
+		out = appendBase32AlphabetDecodes(out, foldedBase32DecodeInput(s, alphabet.hex), minPrefix, base32Alphabets[i:i+1], nil)
+	}
+	eqCnt := arenaWin.arena.eqCount(arenaWin.rawL, arenaWin.rawR)
+	kept32 := m32 + eqCnt
+	if kept32 != len(s) && kept32 >= 4 && kept32 <= maxReassembledTokenLen {
+		if padded32 != "" {
+			out = append(out, decodedResult{text: padded32, encoding: encodingBase32})
+		}
+		if raw32 != "" {
+			out = append(out, decodedResult{text: raw32, encoding: encodingBase32})
+		}
+		if eqCnt == 0 {
+			out = appendBase32HexOnStdToken(out, s, minPrefix, nil)
+		}
+	}
+	if paddedHex != "" {
+		out = append(out, decodedResult{text: paddedHex, encoding: encodingBase32})
+	}
+	if rawHex != "" {
+		out = append(out, decodedResult{text: rawHex, encoding: encodingBase32})
+	}
+	return out
+}
+
+func appendHexDecodes(out []decodedResult, s string, minPrefix int, probe *knownPrefixProbe) []decodedResult {
+	var decodedHex []byte
+	var hexErr error
+	if minPrefix == 0 && !hexDecodes(s) {
+		// Without prefix recovery only a complete decode is used, and this
+		// input cannot be one. Skip the decoder's allocation.
+		hexErr = hex.ErrLength
+		if probe != nil && !probe.possible && len(s) >= 2*probe.minimum {
+			// Count complete leading pairs, excluding the invalid byte.
+			probe.possible = hexDecodes(s[:2*probe.minimum])
+		}
+	} else {
+		// A decode stops at the first non-hex byte, so bytes after it never
+		// reach the output. Hand the decoder only what it can consume.
+		decodedHex, hexErr = hex.DecodeString(s[:hexDecodeEnd(s)])
+	}
+	if (hexErr == nil || minPrefix > 0) && len(decodedHex) >= max(minPrefix, 1) {
+		out = append(out, decodedResult{text: string(decodedHex), encoding: encodingHex})
+	}
+	if hexErr != nil || len(decodedHex) == 0 {
+		// Retain the normalized view even when a raw prefix was recovered.
+		if normalized := normalizeHex(s); normalized != "" {
+			decoded, err := hex.DecodeString(normalized)
+			if err != nil && probe != nil && len(decoded) >= probe.minimum {
+				probe.possible = true
+			}
+			if (err == nil || minPrefix > 0) && len(decoded) >= max(minPrefix, 1) {
+				out = append(out, decodedResult{text: string(decoded), encoding: encodingHex})
+			}
+		}
+	}
+	return out
+}
+
+func appendBase64Decodes(out []decodedResult, s string, minPrefix int, probe *knownPrefixProbe) []decodedResult {
+	return (*preparedTokens)(nil).appendBase64(out, s, minPrefix, probe)
+}
+
+func (p *preparedTokens) appendBase64(out []decodedResult, s string, minPrefix int, probe *knownPrefixProbe) []decodedResult {
+	// Raw variants stop at the first byte outside both RFC 4648 alphabets;
+	// separator-stripped variants already have a bounded carrier length.
+	// Keep the short-input frame small (256 B) and use a 3 KiB stack helper for
+	// medium carriers up to 4096 bytes so short strings avoid zeroing 3 KiB.
+	decodedSize := base64DecodeScratchLen(s)
+	if decodedSize <= 256 {
+		var tinyBuf [256]byte
+		return p.appendBase64WithBuf(out, s, minPrefix, probe, tinyBuf[:decodedSize])
+	}
+	if decodedSize <= 3072 {
+		return p.appendBase64Medium(out, s, minPrefix, probe, decodedSize)
+	}
+	return p.appendBase64WithBuf(out, s, minPrefix, probe, make([]byte, decodedSize))
+}
+
+//go:noinline
+func (p *preparedTokens) appendBase64Medium(out []decodedResult, s string, minPrefix int, probe *knownPrefixProbe, decodedSize int) []decodedResult {
+	var smallBase64Buffer [3072]byte
+	return p.appendBase64WithBuf(out, s, minPrefix, probe, smallBase64Buffer[:decodedSize])
+}
+
+func (p *preparedTokens) appendBase64WithBuf(out []decodedResult, s string, minPrefix int, probe *knownPrefixProbe, base64Buffer []byte) []decodedResult {
+	standard := decodeBase64PaddingVariantsProbed(s, base64.StdEncoding, base64.RawStdEncoding, base64Buffer, minPrefix, probe)
 	urlSafe := standard
 	sharedBase64Alphabet := !strings.ContainsAny(s, "+/-_")
 	if !sharedBase64Alphabet {
-		urlSafe = decodeBase64PaddingVariants(s, base64.URLEncoding, base64.RawURLEncoding, base64Buffer)
+		urlSafe = decodeBase64PaddingVariantsProbed(s, base64.URLEncoding, base64.RawURLEncoding, base64Buffer, minPrefix, probe)
 	}
 	// Preserve every view and its position, including duplicate decodings.
 	for i := range standard {
 		out = appendBase64View(out, standard[i])
 		out = appendBase64View(out, urlSafe[i])
 	}
-	normalizedStandard := normalizeEncodedToken(s, encodedTokenBase64Std)
+	normalizedStandard := p.token(s, encodedTokenBase64Std)
 	normalizedURL := normalizedStandard
 	if !sharedBase64Alphabet {
-		normalizedURL = normalizeEncodedToken(s, encodedTokenBase64URL)
+		normalizedURL = p.token(s, encodedTokenBase64URL)
 	}
 	var normalizedViews [2]string
 	if normalizedStandard != "" {
-		normalizedViews = decodeBase64PaddingVariants(normalizedStandard, base64.StdEncoding, base64.RawStdEncoding, base64Buffer)
+		normalizedViews = decodeBase64PaddingVariantsProbed(normalizedStandard, base64.StdEncoding, base64.RawStdEncoding, base64Buffer, minPrefix, probe)
 		for _, decoded := range normalizedViews {
 			out = appendBase64View(out, decoded)
 		}
 	}
 	if normalizedURL != "" {
 		if normalizedURL != normalizedStandard {
-			normalizedViews = decodeBase64PaddingVariants(normalizedURL, base64.URLEncoding, base64.RawURLEncoding, base64Buffer)
+			normalizedViews = decodeBase64PaddingVariantsProbed(normalizedURL, base64.URLEncoding, base64.RawURLEncoding, base64Buffer, minPrefix, probe)
 		}
 		for _, decoded := range normalizedViews {
 			out = appendBase64View(out, decoded)
 		}
 	}
-	// RFC 4648 base32 and base32hex are case-insensitive. Folding to ASCII
-	// uppercase before decode accepts lower and mixed case without treating
-	// that fold as a separate base32 alphabet. Canonical recipe replay keeps
-	// the fold as its own operation so older profiles stay case-sensitive.
-	foldedBase32 := normalize.ASCIIUpper(s)
-	out = appendBase32Decodes(out, foldedBase32)
-	if normalized := normalizeEncodedToken(foldedBase32, encodedTokenBase32); normalized != "" && normalized != foldedBase32 {
-		out = appendBase32Decodes(out, normalized)
+	// Keep the existing standard/URL-safe views and append the mixed view;
+	// a new carrier must not replace an older liberal normalization result.
+	out = p.appendMixedBase64(out, s, base64Buffer, minPrefix, probe)
+	return out
+}
+
+func appendBase32Views(out []decodedResult, s string, probe *knownPrefixProbe) []decodedResult {
+	return (*preparedTokens)(nil).appendBase32(out, s, probe)
+}
+
+func (p *preparedTokens) appendBase32(out []decodedResult, s string, probe *knownPrefixProbe) []decodedResult {
+	if base32FoldedDecodePossible(s) {
+		out = appendBase32AlphabetDecodes(out, normalize.ASCIIUpper(s), 0, base32Alphabets, probe)
+	} else if probe != nil && !probe.possible && len(s)*5/8 >= probe.minimum {
+		// The base walk skipped these failed raw variants. The known walk
+		// can still recover their leading groups from the folded prefix.
+		for _, alphabet := range base32Alphabets {
+			probe.noteRecovery(foldedBase32DecodeInput(s, alphabet.hex), alphabet.kind(), 5)
+		}
 	}
-	if decoded := normalize.DecodeJSONUnicodeEscapes(s); decoded != s && decoded != "" {
-		out = append(out, decodedResult{decoded, encodingJSONUnicode})
+	normalized := p.token(s, encodedTokenBase32)
+	if normalized != "" {
+		out = appendBase32AlphabetDecodes(out, normalized, 0, base32Alphabets, probe)
+	}
+	return out
+}
+
+func strippedBase32HexMayFit(s string, minimum int) bool {
+	if len(s) < rawBase32Hex.EncodedLen(minimum) {
+		return false
+	}
+	table := &foldedEncodedTokenBytes[encodedTokenBase32Hex]
+	kept, data := 0, 0
+	for i := range len(s) {
+		if table[s[i]] {
+			kept++
+			if s[i] != '=' {
+				data++
+			}
+		}
+	}
+	return kept != len(s) && kept >= 4 && kept <= maxReassembledTokenLen && data >= rawBase32Hex.EncodedLen(minimum)
+}
+
+// appendKnownBase32Views is the known-prefix base32 pass of
+// decodeEncodingsModeInto: the ASCII-uppercase fold of s under each alphabet,
+// then the separator-stripped views. Each alphabet reads only the folded bytes
+// its decoder can consume, so a long carrier of other text is not folded in
+// full. The stripped views read s directly for the same reason.
+func appendKnownBase32Views(out []decodedResult, s string, minPrefix int) []decodedResult {
+	return (*preparedTokens)(nil).appendKnownBase32(out, s, minPrefix)
+}
+
+func (p *preparedTokens) appendKnownBase32(out []decodedResult, s string, minPrefix int) []decodedResult {
+	for i, alphabet := range base32Alphabets {
+		out = appendBase32AlphabetDecodes(out, foldedBase32DecodeInput(s, alphabet.hex), minPrefix, base32Alphabets[i:i+1], nil)
+	}
+	if normalized := p.token(s, encodedTokenBase32); normalized != "" {
+		out = appendBase32DecodesMode(out, normalized, minPrefix)
+	}
+	// The standard-alphabet view above deletes extended-hex digits, so glue
+	// around a base32hex value needs its own stripped view. Known values match
+	// exact bytes, so this extra view cannot widen patterns. The standard
+	// alphabet already has its own stripped view.
+	if normalized := p.token(s, encodedTokenBase32Hex); normalized != "" {
+		out = appendBase32AlphabetDecodes(out, normalized, minPrefix, base32HexAlphabet, nil)
 	}
 	return out
 }
@@ -2644,26 +3884,187 @@ func decodeEncodings(s string) []decodedResult {
 // decode. Reuse that immutable string; ambiguous inputs still use both decoders.
 // buffer must hold the raw decoded length of value; callers size it from the
 // original input, which is at least as long as every normalized variant.
-func decodeBase64PaddingVariants(value string, padded, raw *base64.Encoding, buffer []byte) [2]string {
-	var out [2]string
-	// Reuse only scratch storage: successful results are copied to strings
-	// before another decoding attempt can overwrite the buffer.
-	if n, err := padded.Decode(buffer, []byte(value)); err == nil && n > 0 {
-		out[0] = string(buffer[:n])
-		if !strings.Contains(value, "=") {
-			out[1] = out[0]
-			return out
+func decodeBase64PaddingVariants(value string, padded, raw *base64.Encoding, buffer []byte, minPrefix int) [2]string {
+	return decodeBase64PaddingVariantsProbed(value, padded, raw, buffer, minPrefix, nil)
+}
+
+func base64DecodeEnd(value string, kind encodedTokenKind) (int, bool) {
+	for i := range len(value) {
+		c := value[i]
+		if c == '\r' || c == '\n' {
+			continue
+		}
+		if c == '=' {
+			j := i + 1
+			for j < len(value) && (value[j] == '=' || value[j] == '\r' || value[j] == '\n') {
+				j++
+			}
+			if j < len(value) {
+				// Interior '=' followed by a non-padding byte: both padded and
+				// raw decoders stop with CorruptInputError at or before j.
+				return min(len(value), j+4), true
+			}
+			return len(value), false
+		}
+		if !encodedTokenBytes[kind][c] {
+			return i + 1, false
 		}
 	}
-	if n, err := raw.Decode(buffer, []byte(value)); err == nil && n > 0 {
-		out[1] = string(buffer[:n])
+	return len(value), false
+}
+
+func decodeBase64PaddingVariantsProbed(value string, padded, raw *base64.Encoding, buffer []byte, minPrefix int, probe *knownPrefixProbe) [2]string {
+	var out [2]string
+	kind := encodedTokenBase64Std
+	if raw == base64.RawURLEncoding {
+		kind = encodedTokenBase64URL
+	}
+	first := 0
+	for first < len(value) && (value[first] == '\r' || value[first] == '\n') {
+		first++
+	}
+	if first == len(value) || !encodedTokenBytes[kind][value[first]] {
+		return out
+	}
+	end, interiorPad := base64DecodeEnd(value, kind)
+	value = value[:end]
+	if minPrefix == 0 && interiorPad {
+		probe.noteRecovery(value, kind, 6)
+		return out
+	}
+	if minPrefix > 0 && (strings.IndexByte(value, '\r') >= 0 || strings.IndexByte(value, '\n') >= 0) {
+		// Decode skips these bytes but reports error offsets that count
+		// them. Prefix recovery needs one coordinate space, as for base32.
+		value = strings.ReplaceAll(strings.ReplaceAll(value, "\r", ""), "\n", "")
+	}
+	var smallSrc [4096]byte
+	var src []byte
+	if len(value) <= len(smallSrc) {
+		src = smallSrc[:len(value)]
+		copy(src, value)
+	} else {
+		src = []byte(value)
+	}
+	// Copy each result before reusing scratch storage.
+	n, err := padded.Decode(buffer, src)
+	switch {
+	case err == nil:
+		if n >= max(minPrefix, 1) {
+			out[0] = string(buffer[:n])
+			if !strings.Contains(value, "=") {
+				out[1] = out[0]
+				return out
+			}
+		}
+	case minPrefix > 0:
+		out[0] = recoverKnownValuePrefixInto(value, buffer[:n], minPrefix, 4, 3, err, padded, nil, nil)
+	default:
+		probe.noteRecovery(value, kind, 6)
+	}
+	n, err = raw.Decode(buffer, src)
+	switch {
+	case err == nil:
+		if n >= max(minPrefix, 1) {
+			out[1] = string(buffer[:n])
+		}
+	case minPrefix > 0:
+		out[1] = recoverKnownValuePrefixInto(value, buffer[:n], minPrefix, 4, 3, err, raw, nil, nil)
+	default:
+		probe.noteRecovery(value, kind, 6)
 	}
 	return out
 }
 
+func recoverKnownValuePrefix(value string, complete []byte, minimum, quantum, groupBytes int, decodeErr error, decode func(string) ([]byte, error)) string {
+	return recoverKnownValuePrefixInto(value, complete, minimum, quantum, groupBytes, decodeErr, nil, nil, decode)
+}
+
+// recoverKnownValuePrefixInto returns the longest decoded prefix of at least
+// minimum bytes, or "" when none qualifies. complete holds what the decoder
+// wrote before it stopped; value contains no bytes the decoder skips.
+// RFC 4648 sections 4 and 6 define groups of four base64 or eight base32
+// symbols, each yielding three or five bytes. A decoder may discard the group
+// it stopped in, so try ends at most one group on either side of the reported
+// offset, including the group silently dropped at EOF.
+//
+// Each full group in complete was decoded from a full group of value with no
+// padding, and decoding restarts at every group boundary. Decoding value[:end]
+// therefore equals that clean prefix of complete followed by decoding the
+// rest from the boundary. Each try reads at most three groups instead of
+// re-decoding the whole carrier, so the work per graph edge stays constant.
+func recoverKnownValuePrefixInto(value string, complete []byte, minimum, quantum, groupBytes int, decodeErr error, b64 *base64.Encoding, b32 *base32.Encoding, custom func(string) ([]byte, error)) string {
+	best := 0
+	if len(complete) >= minimum {
+		best = len(complete)
+	}
+	var offset int
+	switch decodeErr {
+	case nil:
+		// Raw base32 can return success after silently dropping an
+		// incomplete final group. Its recovery boundary is EOF.
+		offset = len(value)
+	default:
+		if corrupt64, ok := errors.AsType[base64.CorruptInputError](decodeErr); ok {
+			offset = int(corrupt64)
+		} else if corrupt32, ok := errors.AsType[base32.CorruptInputError](decodeErr); ok {
+			offset = int(corrupt32)
+		} else {
+			return string(complete[:best])
+		}
+	}
+	low := max(minimum, offset-quantum+1)
+	groups := min(low/quantum, len(complete)/groupBytes)
+	start, base := groups*quantum, groups*groupBytes
+	var tailBuf [32]byte
+	var srcBuf [32]byte
+	var dstBuf [32]byte
+	tailLen := 0
+	recovered := false
+	for end := min(len(value)-1, offset+quantum-1); end >= low; end-- {
+		segLen := end - start
+		if segLen <= 0 || segLen > len(srcBuf) {
+			continue
+		}
+		// Upper bound on bytes produced by segLen symbols.
+		if base+(segLen*groupBytes)/quantum <= best {
+			break
+		}
+		var n int
+		var err error
+		switch {
+		case b64 != nil:
+			copy(srcBuf[:segLen], value[start:end])
+			n, err = b64.Decode(dstBuf[:], srcBuf[:segLen])
+		case b32 != nil:
+			copy(srcBuf[:segLen], value[start:end])
+			n, err = b32.Decode(dstBuf[:], srcBuf[:segLen])
+		default:
+			var suffix []byte
+			suffix, err = custom(value[start:end])
+			if err == nil {
+				n = copy(dstBuf[:], suffix)
+			}
+		}
+		if err == nil && base+n >= minimum && base+n > best {
+			best = base + n
+			copy(tailBuf[:n], dstBuf[:n])
+			tailLen = n
+			recovered = true
+		}
+	}
+	if !recovered {
+		return string(complete[:best])
+	}
+	var b strings.Builder
+	b.Grow(best)
+	b.Write(complete[:base])
+	b.Write(tailBuf[:tailLen])
+	return b.String()
+}
+
 func appendBase64View(out []decodedResult, text string) []decodedResult {
 	if text != "" {
-		out = append(out, decodedResult{text, encodingBase64})
+		out = append(out, decodedResult{text: text, encoding: encodingBase64})
 	}
 	return out
 }
@@ -2688,28 +4089,132 @@ func decodeBase32Strings(s string) []string {
 // value. value is already ASCII-uppercased. Padding and no-padding are both
 // retained, including equal results from the two padding modes.
 func appendBase32Decodes(out []decodedResult, value string) []decodedResult {
-	for _, alphabet := range []struct {
-		padded *base32.Encoding
-		raw    *base32.Encoding
-		hex    bool
-	}{
+	return appendBase32DecodesMode(out, value, 0)
+}
+
+type base32Alphabet struct {
+	padded *base32.Encoding
+	raw    *base32.Encoding
+	hex    bool
+}
+
+var (
+	base32Alphabets = []base32Alphabet{
 		{base32.StdEncoding, rawBase32Standard, false},
 		{base32.HexEncoding, rawBase32Hex, true},
-	} {
-		if !base32PrefixPossible(value, alphabet.hex) {
+	}
+	base32HexAlphabet = base32Alphabets[1:]
+)
+
+func appendBase32DecodesMode(out []decodedResult, value string, minPrefix int) []decodedResult {
+	return appendBase32AlphabetDecodes(out, value, minPrefix, base32Alphabets, nil)
+}
+
+func (a base32Alphabet) kind() encodedTokenKind {
+	if a.hex {
+		return encodedTokenBase32Hex
+	}
+	return encodedTokenBase32
+}
+
+func appendBase32AlphabetDecodes(out []decodedResult, value string, minPrefix int, alphabets []base32Alphabet, probe *knownPrefixProbe) []decodedResult {
+	if minPrefix > 0 && (strings.IndexByte(value, '\r') >= 0 || strings.IndexByte(value, '\n') >= 0) {
+		// DecodeString ignores these bytes before reporting an error offset.
+		// Keep prefix recovery in that same input coordinate space.
+		value = strings.ReplaceAll(strings.ReplaceAll(value, "\r", ""), "\n", "")
+	}
+	if len(value) <= 256 {
+		var tinyDst [168]byte
+		var tinySrc [256]byte
+		return appendBase32AlphabetDecodesWithBuf(out, value, minPrefix, alphabets, probe, tinyDst[:], tinySrc[:])
+	}
+	return appendBase32AlphabetDecodesLarge(out, value, minPrefix, alphabets, probe)
+}
+
+//go:noinline
+func appendBase32AlphabetDecodesLarge(out []decodedResult, value string, minPrefix int, alphabets []base32Alphabet, probe *knownPrefixProbe) []decodedResult {
+	var smallDst [2600]byte
+	var smallSrc [4096]byte
+	return appendBase32AlphabetDecodesWithBuf(out, value, minPrefix, alphabets, probe, smallDst[:], smallSrc[:])
+}
+
+func appendBase32AlphabetDecodesWithBuf(out []decodedResult, value string, minPrefix int, alphabets []base32Alphabet, probe *knownPrefixProbe, smallDst, smallSrc []byte) []decodedResult {
+	var dstBuf []byte
+	var srcBuf []byte
+	for _, alphabet := range alphabets {
+		prefix := value
+		if minPrefix > 0 {
+			// RFC 4648 needs this many symbols to produce the minimum
+			// matchable byte count. Reject impossible prefixes before allocation.
+			prefix = value[:min(len(value), alphabet.raw.EncodedLen(minPrefix))]
+		}
+		if !base32PrefixPossible(prefix, alphabet.hex) {
+			probe.noteRecovery(value, alphabet.kind(), 5)
 			continue
 		}
-		paddedText := ""
-		if decoded, err := alphabet.padded.DecodeString(value); err == nil && len(decoded) > 0 {
-			paddedText = string(decoded)
-			out = append(out, decodedResult{paddedText, encodingBase32})
+		// Both decoders stop at the first plain invalid byte, with the same
+		// count and error offset, before reading anything after it.
+		sub := value[:base32DecodeEnd(value, alphabet.hex, false)]
+		hasPad := strings.IndexByte(sub, '=') >= 0
+		hasFF := strings.IndexByte(sub, 0xff) >= 0
+		needDst := alphabet.raw.DecodedLen(len(sub))
+		if needDst <= len(smallDst) {
+			dstBuf = smallDst[:needDst]
+		} else if cap(dstBuf) < needDst {
+			dstBuf = make([]byte, needDst)
+		} else {
+			dstBuf = dstBuf[:needDst]
 		}
-		if paddedText != "" && strings.IndexByte(value, '=') < 0 && strings.IndexByte(value, 0xff) < 0 {
-			// A complete padded decode with neither padding sentinel is
-			// also the same raw decode. Retain its duplicate view in order.
-			out = append(out, decodedResult{paddedText, encodingBase32})
-		} else if decoded, err := alphabet.raw.DecodeString(value); err == nil && len(decoded) > 0 {
-			out = append(out, decodedResult{string(decoded), encodingBase32})
+		if len(sub) <= len(smallSrc) {
+			srcBuf = smallSrc[:len(sub)]
+		} else if cap(srcBuf) < len(sub) {
+			srcBuf = make([]byte, len(sub))
+		} else {
+			srcBuf = srcBuf[:len(sub)]
+		}
+		copy(srcBuf, sub)
+		paddedText := ""
+		paddedComplete := false
+		if minPrefix > 0 || hasPad || len(sub)%8 == 0 || strings.IndexByte(sub, '\r') >= 0 || strings.IndexByte(sub, '\n') >= 0 {
+			n, err := alphabet.padded.Decode(dstBuf, srcBuf)
+			paddedComplete = err == nil
+			switch {
+			case err == nil:
+				if n >= max(minPrefix, 1) {
+					paddedText = string(dstBuf[:n])
+				}
+			case minPrefix > 0:
+				paddedText = recoverKnownValuePrefixInto(sub, dstBuf[:n], minPrefix, 8, 5, err, nil, alphabet.padded, nil)
+			default:
+				probe.noteRecovery(sub, alphabet.kind(), 5)
+			}
+		} else {
+			probe.noteRecovery(sub, alphabet.kind(), 5)
+		}
+		if paddedText != "" {
+			out = append(out, decodedResult{text: paddedText, encoding: encodingBase32})
+		}
+		if paddedComplete && paddedText != "" && !hasPad && !hasFF {
+			out = append(out, decodedResult{text: paddedText, encoding: encodingBase32})
+			continue
+		}
+		if minPrefix == 0 && hasPad && !hasFF {
+			probe.noteRecovery(sub, alphabet.kind(), 5)
+			continue
+		}
+		rawText := ""
+		n, err := alphabet.raw.Decode(dstBuf, srcBuf)
+		if probe != nil && (err != nil || n < alphabet.raw.DecodedLen(len(sub))) {
+			probe.noteRecovery(sub, alphabet.kind(), 5)
+		}
+		switch {
+		case minPrefix > 0 && (err != nil || n < alphabet.raw.DecodedLen(len(sub))):
+			rawText = recoverKnownValuePrefixInto(sub, dstBuf[:n], minPrefix, 8, 5, err, nil, alphabet.raw, nil)
+		case err == nil && n >= max(minPrefix, 1):
+			rawText = string(dstBuf[:n])
+		}
+		if rawText != "" {
+			out = append(out, decodedResult{text: rawText, encoding: encodingBase32})
 		}
 	}
 	return out
@@ -2732,11 +4237,7 @@ func base32PrefixPossible(value string, hexAlphabet bool) bool {
 		if c == '\r' || c == '\n' {
 			continue
 		}
-		if hexAlphabet {
-			if c >= '0' && c <= '9' || c >= 'A' && c <= 'V' {
-				continue
-			}
-		} else if c >= 'A' && c <= 'Z' || c >= '2' && c <= '7' {
+		if base32AlphabetByte(c, hexAlphabet) {
 			continue
 		}
 		return false
@@ -2744,49 +4245,276 @@ func base32PrefixPossible(value string, hexAlphabet bool) bool {
 	return true
 }
 
-// decodeEncodingsRecursive returns all bounded fixpoint decoding candidates for
-// a possibly stacked-encoded string.
-func decodeEncodingsRecursive(s string) []decodedResult {
-	return decodeEncodingsFixpoint(s, false)
+// base32AlphabetByte reports whether c is a data symbol of RFC 4648 section 6
+// (A-Z, 2-7) or section 7 (0-9, A-V). Both tables are uppercase.
+func base32AlphabetByte(c byte, hexAlphabet bool) bool {
+	if hexAlphabet {
+		return c >= '0' && c <= '9' || c >= 'A' && c <= 'V'
+	}
+	return c >= 'A' && c <= 'Z' || c >= '2' && c <= '7'
+}
+
+// base32DecodeEnd returns how much of value a base32 decoder can consume. The
+// decoder ignores CR and LF, accepts data symbols, and stops with an error at
+// the first other byte, having written exactly the groups before it. That byte
+// is included so the error and its offset are unchanged. A padding byte ('='
+// or Go's raw-mode 0xff sentinel) before it makes the decoder look at the
+// bytes that follow and count how many remain, so the whole value is used.
+// With fold, bytes are read as normalize.ASCIIUpper writes them: every byte
+// of 0x80 or more becomes bytes of 0x80 or more and never 0xff or '=', so it
+// is a plain invalid byte at the same offset.
+func base32DecodeEnd(value string, hexAlphabet, fold bool) int {
+	for i := 0; i < len(value); i++ {
+		c := value[i]
+		if fold {
+			if c >= utf8.RuneSelf {
+				return i + 1
+			}
+			c = asciiUpperByte(c)
+		}
+		if c == '\r' || c == '\n' || base32AlphabetByte(c, hexAlphabet) {
+			continue
+		}
+		if c == '=' || c == 0xff {
+			return len(value)
+		}
+		return i + 1
+	}
+	return len(value)
+}
+
+// foldedBase32DecodeInput is normalize.ASCIIUpper(s) cut where base32DecodeEnd
+// says the decoder stops, so only those bytes are copied. The data prefix is
+// ASCII, with identical folding and offsets. A final non-ASCII byte may be
+// repaired when cut from its rune; both spellings fail at that same byte.
+func foldedBase32DecodeInput(s string, hexAlphabet bool) string {
+	return normalize.ASCIIUpper(s[:base32DecodeEnd(s, hexAlphabet, true)])
+}
+
+// hexDecodeEnd returns how much of s hex.Decode can consume: it writes the
+// pairs before the first non-hex byte and reports that byte, or reports an odd
+// length only when no byte is invalid. The invalid byte is included.
+func hexDecodeEnd(s string) int {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') && (c < 'A' || c > 'F') {
+			return i + 1
+		}
+	}
+	return len(s)
+}
+
+// decodeEncodingsRecursiveWithDecodes decodes reconstructed URL targets through
+// the scan memo. Joining components, or decoding another encoding, can expose
+// percent escapes absent from every original component.
+func decodeEncodingsRecursiveWithDecodes(s string, decodes *decodingMemo) []decodedResult {
+	return decodes.decode(s, true)
 }
 
 func decodeEncodingsFixpoint(s string, includeURL bool) []decodedResult {
-	if s == "" || len(s) > maxDecodeTotalBytes {
-		return nil
-	}
-
-	seen := map[string]struct{}{s: {}}
-	var out []decodedResult
-	queue := []string{s}
-	consumed := 0
-	for head := 0; head < len(queue) && len(out) < maxDecodeCandidates && consumed < maxDecodeTotalBytes; head++ {
-		text := queue[head]
-		for _, d := range decodeEncodingsOnce(text, includeURL) {
-			if d.text == "" {
-				continue
-			}
-			if _, ok := seen[d.text]; ok {
-				continue
-			}
-			seen[d.text] = struct{}{}
-			out = append(out, d)
-			consumed += len(d.text)
-			if len(out) >= maxDecodeCandidates || consumed >= maxDecodeTotalBytes {
-				return out
-			}
-			queue = append(queue, d.text)
-		}
-	}
+	out, _ := decodeEncodingsFixpointMode(s, includeURL, 0)
 	return out
 }
 
-func decodeEncodingsOnce(s string, includeURL bool) []decodedResult {
-	out := decodeEncodings(s)
-	if !includeURL {
-		return out
+// decodeEncodingsFixpointMode walks the decode graph breadth first. complete
+// is false when a depth or work bound leaves a new view uninspected.
+// Callers refuse incomplete outbound content.
+//
+// The walk runs in two parts so the HTML entity layer only adds views. The
+// first part is the hex, base64, base32, JSON-escape and URL graph, with its
+// own byte and candidate budget. The second part starts from the entity
+// decoding of the input and of every view the first part produced, and walks
+// the graph with the entity layer included under a separate budget. An entity
+// view that copies most of a large input therefore cannot spend the budget
+// the other views had.
+//
+// The first decode layer is covered by the input's transport size limit.
+// Recursive expansions that reveal new views share the byte budget; terminal
+// probes and duplicate views don't spend it. The candidate cap bounds all
+// distinct retained views, including the HTML roots.
+func decodeEncodingsFixpointMode(s string, includeURL bool, minPrefix int) (out []decodedResult, complete bool) {
+	return decodeEncodingsBudgetMode(s, includeURL, minPrefix, false)
+}
+
+// Inbound scans retain their existing work accounting and partial-view policy.
+func decodeEncodingsBudgetMode(s string, includeURL bool, minPrefix int, inbound bool) ([]decodedResult, bool) {
+	return decodeEncodingsForScan(s, includeURL, minPrefix, decodeBudgetMode{inbound: inbound, reportWorkLimits: inbound}, nil)
+}
+
+// decodeBudgetMode keeps view accounting separate from warning policy. An
+// outbound card-only pass uses inbound accounting without gaining new refusals.
+type decodeBudgetMode struct {
+	compressionSource     *compressionSourceRef
+	compressionSourceUsed *bool
+	compressionTouched    *bool
+	ctx                   context.Context
+	issue                 *compressionIssue
+	compression           *compressionWalk
+	knownCredit           int
+	knownResumed          *bool
+	knownProbe            *knownPrefixProbe
+	arenaWin              *arenaWindowBinding
+	arenaShared           *sharedDecodes
+	inbound               bool
+	reportWorkLimits      bool
+	skipCompression       bool
+}
+
+func decodeEncodingsForScan(s string, includeURL bool, minPrefix int, mode decodeBudgetMode, sources *keywordDecodeSources) ([]decodedResult, bool) {
+	if s == "" {
+		return nil, true
 	}
-	if decoded := IterativeDecode(s); decoded != s && decoded != "" {
-		out = append(out, decodedResult{decoded, encodingURL})
+	if mode.inbound && len(s) > maxDecodeTotalBytes {
+		// Keep the size shortcut and the outbound card-only pass policy.
+		return nil, !mode.reportWorkLimits
+	}
+	if mode.ctx == nil {
+		mode.ctx = context.Background()
+	}
+	if !mode.skipCompression {
+		compression := compressionWalk{ctx: mode.ctx, source: mode.compressionSource}
+		mode.compression = &compression
+		if mode.issue != nil {
+			defer func() { *mode.issue = compression.issue }()
+		}
+		if mode.compressionSourceUsed != nil {
+			defer func() { *mode.compressionSourceUsed = compression.sourceSensitive }()
+		}
+		if mode.compressionTouched != nil {
+			defer func() { *mode.compressionTouched = compression.touched }()
+		}
+	}
+	if !mode.inbound && minPrefix > 0 && mode.knownCredit > 0 && sources == nil {
+		return decodeKnownEncodingsForScan(s, includeURL, minPrefix, mode)
+	}
+	var seen decodeSeen
+	seen.add(s)
+	var queue [8]string
+	// Views collect on the stack and are copied once at their final size.
+	var views [32]decodedResult
+	collected, complete := runDecodeWalk(mode, append(queue[:0], s), nil, &seen, includeURL, minPrefix, false, views[:0], sources)
+	collected, phasesComplete := finishDecodePhases(s, collected, &seen, decodePhaseOptions{includeURL: includeURL, minPrefix: minPrefix, mode: mode, sources: sources})
+	if len(collected) == 0 {
+		return nil, complete && phasesComplete
+	}
+	// This is the ownership copy from scratch storage, made only on a
+	// fresh walk. The memo publishes the result as an immutable slice.
+	return slices.Clone(collected), complete && phasesComplete
+}
+
+// finishDecodePhases is shared by ordinary and resumable outbound walks. Keeping
+// saved continuation state outside this function lets ordinary scratch stay local.
+type decodePhaseOptions struct {
+	mode       decodeBudgetMode
+	includeURL bool
+	minPrefix  int
+	sources    *keywordDecodeSources
+}
+
+func finishDecodePhases(s string, collected []decodedResult, seen *decodeSeen, opts decodePhaseOptions) ([]decodedResult, bool) {
+	phasesComplete := true
+
+	// Entity roots: the input and every first-part view whose entity decoding
+	// differs. The first part already expanded those texts' other layers.
+	var roots []decodedResult
+	for i := -1; i < len(collected); i++ {
+		text := s
+		if i >= 0 {
+			text = collected[i].text
+		}
+		if strings.IndexByte(text, '&') < 0 {
+			continue
+		}
+		decoded, converged := decodeHTMLEntitiesChecked(text)
+		phasesComplete = phasesComplete && converged
+		if decoded != text && decoded != "" {
+			root := decodedResult{text: decoded, encoding: encodingHTML}
+			if opts.sources != nil {
+				root.source = opts.sources.add(text, decoded, encodingHTML)
+			}
+			roots = append(roots, root)
+		}
+	}
+	if len(roots) > 0 {
+		if opts.mode.knownProbe != nil {
+			// Entity decoding has separate roots and can expand short views.
+			opts.mode.knownProbe.unsupported = true
+		}
+		htmlViews, htmlComplete := runDecodeWalk(opts.mode, nil, roots, seen, opts.includeURL, opts.minPrefix, true, nil, opts.sources)
+		collected = append(collected, htmlViews...)
+		phasesComplete = phasesComplete && htmlComplete
+	}
+	// Existing decode results retain their admission order and budget. Tag
+	// segments expand afterward under the same ceilings, so extra views cannot
+	// displace a finding from the original graph.
+	tagViews, tagComplete := decodeTagSegmentViews(s, collected, seen, opts)
+	collected = append(collected, tagViews...)
+	phasesComplete = phasesComplete && tagComplete
+	return collected, phasesComplete
+}
+
+// runDecodeWalk calls the walk for the scan direction directly, so a caller's
+// stack-held set and queue need not move to the heap.
+func runDecodeWalk(mode decodeBudgetMode, queue []string, start []decodedResult, seen *decodeSeen, includeURL bool, minPrefix int, withHTML bool, out []decodedResult, sources *keywordDecodeSources) ([]decodedResult, bool) {
+	var rootArena *arenaWindowBinding
+	var arenaShared *sharedDecodes
+	if !withHTML {
+		rootArena = mode.arenaWin
+		arenaShared = mode.arenaShared
+	}
+	if mode.inbound {
+		return decodeEncodingsInboundWalkTracked(out, queue, start, seen, inboundDecodeWalkOptions{includeURL: includeURL, minPrefix: minPrefix, withHTML: withHTML, sources: sources, reportWorkLimits: mode.reportWorkLimits, compression: mode.compression, probe: mode.knownProbe, arenaWin: rootArena, arenaShared: arenaShared})
+	}
+	return decodeOutboundWalk(out, queue, start, seen, outboundDecodeOptions{includeURL: includeURL, minPrefix: minPrefix, withHTML: withHTML, sources: sources, compression: mode.compression, probe: mode.knownProbe, arenaWin: rootArena, arenaShared: arenaShared})
+}
+
+// decodeEncodingsOnceInto appends one decode step's views of s to out. A walk
+// copies each view it admits, so it reuses one scratch slice for every step.
+type decodeStepOptions struct {
+	includeURL  bool
+	minPrefix   int
+	withHTML    bool
+	compression *compressionWalk
+	probe       *knownPrefixProbe
+	arenaWin    *arenaWindowBinding
+	spent       int
+	usedSlots   int
+}
+
+func decodeEncodingsOnceInto(out []decodedResult, s string, opts decodeStepOptions) ([]decodedResult, bool) {
+	minPrefix, withHTML, includeURL := opts.minPrefix, opts.withHTML, opts.includeURL
+	useArena := opts.arenaWin != nil && opts.arenaWin.live() && !opts.arenaWin.arena.failed && opts.arenaWin.text == s
+	out = decodeEncodingsByClassProbedWithArena(out, s, minPrefix, decoderClasses(s), opts.probe, opts.arenaWin)
+	complete := true
+	if withHTML && (!useArena || opts.arenaWin.arena.HasAmp(opts.arenaWin.rawL, opts.arenaWin.rawR)) && strings.IndexByte(s, '&') >= 0 {
+		decoded, converged := decodeHTMLEntitiesChecked(s)
+		complete = converged
+		if decoded != s && decoded != "" {
+			out = append(out, decodedResult{text: decoded, encoding: encodingHTML})
+		}
+	}
+	if !includeURL {
+		return expandCompressionProbed(out, s, opts), complete
+	}
+	if !useArena || opts.arenaWin.arena.HasPctPlus(opts.arenaWin.rawL, opts.arenaWin.rawR) {
+		if decoded := IterativeDecode(s); decoded != s && decoded != "" {
+			if normalize.QueryUnescapePartial(decoded) != decoded {
+				return expandCompressionProbed(out, s, opts), false
+			}
+			out = append(out, decodedResult{text: decoded, encoding: encodingURL})
+		}
+	}
+	return expandCompressionProbed(out, s, opts), complete
+}
+
+// expandCompressionProbed appends compressed-content views. The known-prefix
+// delta does not model those views, so any added view refuses delta reuse and
+// the decode keeps the canonical walk.
+func expandCompressionProbed(out []decodedResult, s string, opts decodeStepOptions) []decodedResult {
+	before := len(out)
+	out = opts.compression.expandDLP(out, s, opts.spent, opts.usedSlots)
+	if opts.probe != nil && len(out) != before {
+		opts.probe.unsupported = true
 	}
 	return out
 }
@@ -2795,6 +4523,82 @@ func decodeEncodingsOnce(s string, includeURL bool) []decodedResult {
 // Scanning the full URL catches secrets encoded in subdomains (e.g., sk-proj-xxx.evil.com)
 // and secrets split across query parameters. Iterative URL decoding
 // prevents multi-layer encoding bypass.
+// urlPathDecodeSegments returns the path segments tried by the encoded-value
+// decoders. A request target has no fragment component (RFC 9112 section
+// 3.2), so a raw '#' (RFC 3986 section 3.5) stays in the parsed path and is
+// forwarded. The pieces around it are added beside the whole segment: no
+// decoder alphabet contains '#', and keeping the whole segment preserves
+// every view the slash split already produced.
+func urlPathDecodeSegments(path, escapedPath string) []string {
+	segments := strings.Split(path, "/")
+	// Keep mixed prose's encoding segments without duplicating the ordinary
+	// slash-only path views. The delimiter contract is shared with text DLP.
+	if strings.ContainsFunc(path, func(r rune) bool { return r != '/' && isTextDLPEncodingDelimiter(r) }) {
+		segments = append(segments, textDLPSegments(path)...)
+	}
+	// RFC 3986 section 2.2: an escaped slash can be segment data. Retain
+	// escaped segments before decoding, so an encoding's '/' is not treated
+	// only as a path separator after URL parsing.
+	if escapedPath != path {
+		segments = append(segments, strings.Split(escapedPath, "/")...)
+	}
+	form, percent := urlComponentDecodes(path)
+	for _, decoded := range []string{form, percent} {
+		if decoded != "" {
+			segments = append(segments, strings.Split(decoded, "/")...)
+		}
+	}
+	for _, segment := range segments {
+		if strings.Contains(segment, "#") {
+			segments = append(segments, strings.FieldsFunc(segment, func(r rune) bool { return r == '#' })...)
+		}
+	}
+	return segments
+}
+
+// urlFragmentDLPTargets keeps client-side URL content in the same DLP path
+// as other components before a destination can enter an audit record.
+// Labels describe the returned bytes. Pattern callers add their normalization
+// stage; seed detection indexes these raw or decoded views directly.
+func urlFragmentDLPTargets(parsed *url.URL, decodes *decodingMemo) []dlpTarget {
+	if parsed.Fragment == "" {
+		return nil
+	}
+	texts := []dlpTarget{{parsed.Fragment, "url_fragment", ""}}
+	form, percent := urlComponentDecodes(parsed.Fragment)
+	if form != "" {
+		texts = append(texts, dlpTarget{form, spanViewLabel("url_decoded", "url_fragment"), ""})
+	}
+	if percent != "" {
+		texts = append(texts, dlpTarget{percent, spanViewLabel("percent_decoded", "url_fragment"), ""})
+	}
+	if decodes.keywordsActive() {
+		var segments []string
+		for _, source := range texts {
+			segments = append(segments, source.text)
+			segments = append(segments, textDLPSegments(source.text)...)
+		}
+		decodes.registerKeywordURLSegments(parsed.EscapedFragment(), segments)
+	}
+	var targets []dlpTarget
+	for _, source := range texts {
+		targets = append(targets, source)
+		// Preserve the whole fragment alongside its independently encoded pieces.
+		segments := []string{source.text}
+		for _, segment := range textDLPSegments(source.text) {
+			if segment != source.text {
+				segments = append(segments, segment)
+			}
+		}
+		for _, segment := range segments {
+			for _, decoded := range decodes.decode(segment, true) {
+				targets = append(targets, dlpTarget{decoded.text, spanViewLabel(decoded.encoding+"_decoded", source.viewLabel), ""})
+			}
+		}
+	}
+	return targets
+}
+
 func (s *Scanner) checkDLP(parsed *url.URL) (result Result, warnMatches []WarnMatch) {
 	var decodes decodingMemo
 	return s.checkDLPWithDecodes(parsed, &decodes)
@@ -2805,116 +4609,58 @@ func (s *Scanner) checkDLPWithDecodes(parsed *url.URL, decodes *decodingMemo) (R
 }
 
 func (s *Scanner) checkDLPWithDecodesAt(parsed *url.URL, decodes *decodingMemo, now time.Time) (result Result, warnMatches []WarnMatch) {
-	queryLessMemo := queryLessDLPMemo{now: now, nowSet: true}
+	if decodes == nil && s.hasDLPKeywords() {
+		decodes = &decodingMemo{}
+	}
+	if decodes != nil {
+		priorKeywordUnit, priorKeywordInput, priorKeywordURL := decodes.keywordUnit, decodes.keywordInput, decodes.keywordURL
+		defer func() {
+			decodes.keywordUnit, decodes.keywordInput, decodes.keywordURL = priorKeywordUnit, priorKeywordInput, priorKeywordURL
+		}()
+	}
+	if s.hasDLPKeywords() {
+		decodes.keywordMode = true
+		decodes.keywordUnit = config.DLPKeywordContext(parsed.String())
+		decodes.keywordInput = ""
+	}
+	queryLessMemo := queryLessDLPMemo{now: now, nowSet: true, inbound: decodes != nil && decodes.inbound}
 	// Canary check is deferred to after DLP pattern evaluation (below).
 	// DLP patterns provide more specific attribution ("aws_access_key" vs
 	// "Canary Token"). Canary is the safety net for synthetic tokens that
 	// DLP patterns don't cover. Both are evaluated - DLP wins if it matches.
 
 	var credentialAudienceAllows []CredentialAudienceAllow
+	var dlpExemptions []DLPExemption
 	defer func() {
+		// A known-value helper can return a later deny before ordinary URL
+		// finalization. Preserve warnings from the prefix views it inspected.
+		prefix, warnings := s.knownPrefixPatternResult(parsed, decodes)
+		credentialAudienceAllows = append(credentialAudienceAllows, prefix.CredentialAudienceAllows...)
+		dlpExemptions = append(dlpExemptions, prefix.Exemptions...)
+		if len(warnings) > 0 {
+			warnMatches = deduplicateWarnMatches(append(warnMatches, warnings...))
+		}
 		result.CredentialAudienceAllows = deduplicateCredentialAudienceAllows(credentialAudienceAllows)
+		result.Exemptions = deduplicateDLPExemptions(dlpExemptions)
 	}()
 
-	// parsed.Path is already URL-decoded by Go's url.Parse.
-	// For query strings, iteratively decode to catch multi-layer encoding.
-	decodedQuery := IterativeDecode(parsed.RawQuery)
+	targets := urlDLPTargets(parsed, decodes)
 
-	targets := []dlpTarget{
-		{parsed.Path, dlpViewLabel("url_path"), ""},
-		{decodedQuery, dlpViewLabel("url_query"), ""},
-	}
-
-	// Also check decoded query keys and values individually.
-	// Noise-strip each value to catch dot-separated keys (e.g. "s.k.-.a.n.t.-..." → "sk-ant-...").
-	// Try hex/base64/base32 decoding to catch encoded secrets
-	// (e.g. ?key=736b2d616e742d... is hex-encoded sk-ant-...).
-	for _, pair := range rawQuerySecurityPairs(parsed.RawQuery) {
-		key := pair.key
-		decodedKey := IterativeDecode(key)
-		onceKey := normalize.QueryUnescapePartial(key)
-		targets = append(targets, dlpTarget{onceKey, dlpViewLabel("url_query_key"), ""})
-		targets = append(targets, queryValueDecodedTargetsWithDecodes(onceKey, decodes)...)
-		if decodedKey != key {
-			targets = append(targets, queryValueDecodedTargetsWithDecodes(key, decodes)...)
+	if decodes.keywordsActive() {
+		// Keep exact windowing where source mapping succeeds. Only an
+		// unavailable mapping consults this URL-wide set of existing views.
+		contexts := targets
+		if decodes.keywordRawURL != "" {
+			contexts = append(contexts, dlpTarget{text: decodes.keywordRawURL})
 		}
-		targets = append(targets, dlpTarget{decodedKey, dlpViewLabel("url_query_key"), ""})
-		targets = append(targets, queryValueDecodedTargetsWithDecodes(decodedKey, decodes)...)
-		if stripped := stripURLNoise(decodedKey); stripped != decodedKey {
-			targets = append(targets, dlpTarget{stripped, dlpViewLabel("url_noise_stripped"), decodedKey})
-		}
-		{
-			v := pair.value
-			once := normalize.QueryUnescapePartial(v)
-			targets = append(targets, dlpTarget{once, dlpViewLabel("url_query_value"), ""})
-			targets = append(targets, queryValueDecodedTargetsWithDecodes(once, decodes)...)
-			decoded := IterativeDecode(v)
-			if decoded != v {
-				targets = append(targets, queryValueDecodedTargetsWithDecodes(v, decodes)...)
-			}
-			targets = append(targets, dlpTarget{decoded, dlpViewLabel("url_query_value"), ""})
-			targets = append(targets, queryValueDecodedTargetsWithDecodes(decoded, decodes)...)
-			if stripped := stripURLNoise(decoded); stripped != decoded {
-				targets = append(targets, dlpTarget{stripped, dlpViewLabel("url_noise_stripped"), decoded})
-			}
-		}
+		decodes.keywordURL = &urlKeywordContext{targets: contexts}
 	}
 
-	// Also apply iterative decode to the escaped path for double-encoded path segments.
-	rawPath := parsed.RawPath
-	if rawPath == "" {
-		rawPath = parsed.EscapedPath()
+	// A configured content finding must not hide an exhausted outbound walk
+	// from callers that release ordinary findings under warn or audit policy.
+	if decodes != nil && !decodes.inbound && decodes.inspectionIncomplete() {
+		return urlInspectionLimitResult(decodes.compressionIssue), warnMatches
 	}
-	decodedPath := IterativeDecode(rawPath)
-	if decodedPath != "" && decodedPath != parsed.Path {
-		targets = append(targets, dlpTarget{decodedPath, dlpViewLabel("url_path_decoded"), ""})
-	}
-
-	// Try hex/base64/base32 decoding on path segments to catch encoded secrets
-	// in URL paths (e.g. /73732d616e742d... is hex-encoded sk-ant-...).
-	// Path is already URL-decoded by Go's url.Parse, so we decode the segments directly.
-	for _, segment := range strings.Split(parsed.Path, "/") {
-		if len(segment) >= 10 { // minimum viable encoded secret length
-			for _, d := range decodes.decode(segment, false) {
-				targets = append(targets, dlpTarget{d.text, dlpViewLabel(d.encoding), ""})
-			}
-		}
-	}
-
-	// Dot-collapse the hostname to catch secrets split across DNS subdomains
-	// (e.g. "sk-ant-api03-.AABBCCDD.EEFFGGHH.evil.com" → "sk-ant-api03-AABBCCDDEEFFGGHHevilcom").
-	// Dots break regex character classes, so individual labels pass DLP checks.
-	if hostname := parsed.Hostname(); strings.Contains(hostname, ".") {
-		targets = append(targets, dlpTarget{removeHostnameDots(hostname), dlpViewLabel("subdomain"), hostname})
-		for _, d := range decodes.decode(hostname, false) {
-			targets = append(targets, dlpTarget{d.text, dlpViewLabel(d.encoding), ""})
-		}
-	}
-
-	// Strip URL noise from path to catch secrets split by dots, slashes, and
-	// other separators (e.g., "/sk-ant-api03-AAAA.AAAA/AAAA" → "sk-ant-api03-AAAAAAAAAAAA").
-	// Covers both dot-split and encoded-slash attacks (%2f splitting path segments).
-	if stripped := stripURLNoise(parsed.Path); stripped != parsed.Path {
-		targets = append(targets, dlpTarget{stripped, dlpViewLabel("url_noise_stripped"), parsed.Path})
-	}
-
-	// Concatenate all query values in URL order to catch secrets split across
-	// query parameters (e.g. "?part1=sk-ant-api03-&part2=AAAA..." → "sk-ant-api03-AAAA...").
-	// Uses RawQuery to preserve parameter order (url.Values is a map with random iteration).
-	// Also noise-strip the concatenation to defeat inserted garbage params
-	// (e.g., "?part1=sk-ant-&mid=%20&part2=AAAA" → "sk-ant-AAAA...").
-	targets = appendQueryConcatTargets(targets, parsed.Path, parsed.RawQuery)
-	for _, text := range dnsQueryDLPTexts(parsed.RawQuery) {
-		targets = append(targets, dlpTarget{text, dlpViewLabel("doh"), ""})
-		for _, d := range decodes.decode(text, false) {
-			targets = append(targets, dlpTarget{d.text, dlpViewLabel(d.encoding), ""})
-		}
-	}
-
-	// Coarse full-URL fallback runs after component targets so path/query spans
-	// keep their more precise view labels when both views match.
-	targets = append(targets, dlpTarget{parsed.String(), dlpViewLabel("url"), ""})
-
 	for _, target := range targets {
 		if target.text == "" {
 			continue
@@ -2930,7 +4676,27 @@ func (s *Scanner) checkDLPWithDecodesAt(parsed *url.URL, decodes *decodingMemo, 
 		}
 		for _, idx := range s.dlpPreFilter.patternsToCheck(cleaned) {
 			p := s.dlpPatterns[idx]
-			if start, end, ok := p.matchSpanInView(cleaned, proseSource); ok {
+			var skipSpan func(start, end int) bool
+			if decodes != nil && decodes.issuedNumericCardJoin != nil {
+				switch target.viewLabel {
+				case dlpViewLabel("query_concat"):
+					skipSpan = numericCardJoinSkipSpan(p, decodes.issuedNumericRawParts, cleaned, parsed.Hostname(), decodes)
+				case dlpViewLabel("path_query_concat"):
+					skipSpan = numericCardJoinPathQuerySkipSpan(p, decodes.issuedNumericRawParts, parsed.RawQuery, target.text, cleaned, parsed.Hostname(), decodes)
+				}
+			}
+			var example textByteSpan
+			pattern := p.withPublicExamples(cleaned, &example)
+			if p.genericCard {
+				copyPattern := *pattern
+				copyPattern.cardURL = true
+				pattern = &copyPattern
+			}
+			start, end, ok := pattern.matchSpanWithDecodesFiltered(cleaned, proseSource, decodes, skipSpan)
+			if example.end > 0 {
+				warnMatches = append(warnMatches, WarnMatch{PatternName: p.name, Severity: p.severity, span: newMatchSpan(example.start, example.end, target.viewLabel, p.name, p.bundle, p.bundleVersion)})
+			}
+			if ok {
 				if allow, allowed := s.credentialAudienceAllowsAt(p, parsed.String(), s.urlDLPAudienceSurface(p, parsed, &queryLessMemo), now); allowed {
 					credentialAudienceAllows = append(credentialAudienceAllows, allow)
 					continue
@@ -2941,6 +4707,7 @@ func (s *Scanner) checkDLPWithDecodesAt(parsed *url.URL, decodes *decodingMemo, 
 				// matching the body and response filters, so a custom pattern
 				// cannot exempt a core credential class by reusing its name.
 				if p.exemptsHost(parsed.Hostname()) {
+					dlpExemptions = append(dlpExemptions, DLPExemption{PatternName: p.name, Kind: "exempt_domains", BuiltIn: p.compiled})
 					continue
 				}
 				span := newMatchSpan(start, end, target.viewLabel, p.name, p.bundle, p.bundleVersion)
@@ -2971,11 +4738,14 @@ func (s *Scanner) checkDLPWithDecodesAt(parsed *url.URL, decodes *decodingMemo, 
 	// to catch secrets split across params with junk values interleaved.
 	// E.g., "?a=sk-&x=junk&b=ant-&y=junk&c=api03-&z=junk&d=AAAA..." -
 	// combination (0,2,4,6) reconstructs "sk-ant-api03-AAAA...".
-	subResult, subWarns := s.querySubsequenceDLP(parsed.RawQuery, parsed.Hostname(), parsed.String(), &queryLessMemo)
-	warnMatches = append(warnMatches, subWarns...)
-	credentialAudienceAllows = append(credentialAudienceAllows, subResult.CredentialAudienceAllows...)
-	if !subResult.Allowed {
-		return subResult, warnMatches
+	if decodes == nil || !decodes.issuedQueryJoin {
+		subResult, subWarns := s.querySubsequenceDLP(parsed.RawQuery, parsed.Hostname(), parsed.String(), &queryLessMemo, decodes)
+		warnMatches = append(warnMatches, subWarns...)
+		credentialAudienceAllows = append(credentialAudienceAllows, subResult.CredentialAudienceAllows...)
+		dlpExemptions = append(dlpExemptions, subResult.Exemptions...)
+		if !subResult.Allowed {
+			return subResult, warnMatches
+		}
 	}
 
 	// Seed phrase detection on seed-safe candidates only.
@@ -2984,6 +4754,12 @@ func (s *Scanner) checkDLPWithDecodesAt(parsed *url.URL, decodes *decodingMemo, 
 	if s.seedEnabled {
 		seedTargets := []dlpTarget{
 			{parsed.Path, "url_path", ""},
+		}
+		seedTargets = append(seedTargets, urlFragmentDLPTargets(parsed, decodes)...)
+		for _, target := range urlUserinfoDLPTargets(parsed, decodes) {
+			if target.proseSource == "" {
+				seedTargets = append(seedTargets, target)
+			}
 		}
 		// Individual query values: raw decoded + encoding variants (base64/hex/base32).
 		for _, pair := range rawQuerySecurityPairs(parsed.RawQuery) {
@@ -2996,7 +4772,7 @@ func (s *Scanner) checkDLPWithDecodesAt(parsed *url.URL, decodes *decodingMemo, 
 		// The whole decoded query follows the per-value targets. "=" and "&"
 		// are seed separators, so a phrase inside one value also matches here;
 		// trying values first reports the narrower value-level span.
-		seedTargets = append(seedTargets, dlpTarget{decodedQuery, spanViewLabel("url_decoded", "url_query"), ""})
+		seedTargets = append(seedTargets, dlpTarget{IterativeDecode(parsed.RawQuery), spanViewLabel("url_decoded", "url_query"), ""})
 		// Ordered query-value concatenation with spaces: catches seed phrases
 		// split across params (e.g., ?w1=abandon&w2=abandon&...&w12=about).
 		// orderedQueryConcat joins without separators (for regex DLP), so we
@@ -3015,11 +4791,11 @@ func (s *Scanner) checkDLPWithDecodesAt(parsed *url.URL, decodes *decodingMemo, 
 			seedTargets = append(seedTargets, dlpTarget{seedConcat.String(), "query_concat:url_decoded", ""})
 		}
 		// Decoded path segments: base64/hex/base32 encoded seed phrases in path.
-		for _, seg := range strings.Split(parsed.Path, "/") {
+		for _, seg := range urlPathDecodeSegments(parsed.Path, parsed.EscapedPath()) {
 			if len(seg) < 20 {
 				continue
 			}
-			for _, d := range decodes.decode(IterativeDecode(seg), false) {
+			for _, d := range decodes.decode(IterativeDecode(seg), true) {
 				seedTargets = append(seedTargets, dlpTarget{d.text, spanViewLabel(d.encoding+"_decoded", "url_path_segment"), ""})
 			}
 		}
@@ -3030,6 +4806,10 @@ func (s *Scanner) checkDLPWithDecodesAt(parsed *url.URL, decodes *decodingMemo, 
 		if strings.Contains(hostname, ".") {
 			seedTargets = append(seedTargets, dlpTarget{strings.ReplaceAll(hostname, ".", " "), "hostname_labels_joined", ""})
 		}
+		// Decoded hostname prefix: an encoded phrase split across short DNS
+		// labels. Decoding restores its own separators, so the collapsed
+		// prefix does not create the synthetic word runs noted above.
+		seedTargets = appendHostnamePrefixDecodes(seedTargets, hostname, decodes)
 		// Path segments: catch seed words as path components
 		// (e.g., "/abandon/abandon/abandon/.../about").
 		if strings.Contains(parsed.Path, "/") {
@@ -3055,22 +4835,35 @@ func (s *Scanner) checkDLPWithDecodesAt(parsed *url.URL, decodes *decodingMemo, 
 		}
 	}
 
+	// Share outbound incompleteness with the URL floor. Inbound URL secret
+	// checks historically had independent memos and unreported partial views.
+	secretDecodes := decodes
+	if decodes != nil && decodes.inbound {
+		secretDecodes = &decodingMemo{urlAccounting: true, inbound: true}
+	}
 	// Check for environment variable leaks
-	if result := s.checkSecretsInURL(s.envSecrets, parsed, "environment variable leak detected"); !result.Allowed {
+	if result := s.checkSecretsInURLWithDecodes(s.envSecrets, parsed, "environment variable leak detected", secretDecodes); !result.Allowed {
 		return result, warnMatches
 	}
 
 	// Check for known file secret leaks
-	if result := s.checkSecretsInURL(s.fileSecrets, parsed, "known secret leak detected"); !result.Allowed {
+	if result := s.checkSecretsInURLWithDecodes(s.fileSecrets, parsed, "known secret leak detected", secretDecodes); !result.Allowed {
 		return result, warnMatches
 	}
 	// Both helpers return early for an empty secret list. Configured canaries
 	// must still run in a hermetic process with no ambient/file secrets. Keep
 	// the existing helper calls above so their attribution priority is unchanged.
 	if len(s.envSecrets) == 0 && len(s.fileSecrets) == 0 {
-		if result := s.checkCanaryInURL(parsed); !result.Allowed {
+		if result := s.checkCanaryInURLWithDecodes(parsed, secretDecodes); !result.Allowed {
 			return result, warnMatches
 		}
+	}
+
+	// The core floor refuses an incompletely decoded URL before this stage
+	// runs. Views first decoded here (configured-pattern targets, query
+	// subsequences) can still reach a bound, and are refused the same way.
+	if decodes.inspectionIncomplete() {
+		return urlInspectionLimitResult(decodes.compressionIssue), warnMatches
 	}
 
 	return Result{Allowed: true}, deduplicateWarnMatches(warnMatches)
@@ -3102,7 +4895,7 @@ func (s *Scanner) checkDLPWithDecodesAt(parsed *url.URL, decodes *decodingMemo, 
 // for the specific case this still cannot close).
 //
 //pipelock:provenance-transform query_subsequence
-func (s *Scanner) querySubsequenceDLP(rawQuery, hostname, target string, memo *queryLessDLPMemo) (result Result, warnMatches []WarnMatch) {
+func (s *Scanner) querySubsequenceDLP(rawQuery, hostname, target string, memo *queryLessDLPMemo, decodes *decodingMemo) (result Result, warnMatches []WarnMatch) {
 	if rawQuery == "" || !strings.Contains(rawQuery, "&") {
 		return Result{Allowed: true}, nil
 	}
@@ -3112,16 +4905,30 @@ func (s *Scanner) querySubsequenceDLP(rawQuery, hostname, target string, memo *q
 	if n < 3 {
 		return Result{Allowed: true}, nil
 	}
+	passes, ok := querySubsequencePasses(n)
+	if !ok {
+		// The core floor refuses this query first; keep the configured stage
+		// fail closed on its own as well.
+		return querySubsequenceLimitResult(), nil
+	}
+	if s.queryProof(rawQuery, values, decodes, false) {
+		return Result{Allowed: true}, nil
+	}
 	var credentialAudienceAllows []CredentialAudienceAllow
+	var dlpExemptions []DLPExemption
 	defer func() {
 		result.CredentialAudienceAllows = deduplicateCredentialAudienceAllows(credentialAudienceAllows)
+		result.Exemptions = deduplicateDLPExemptions(dlpExemptions)
 	}()
-	for size := 2; size <= SubsequenceMaxSize && size <= n; size++ {
-		result, warns := s.checkDLPCombinations(values, n, size, hostname, target, memo)
-		warnMatches = append(warnMatches, warns...)
-		credentialAudienceAllows = append(credentialAudienceAllows, result.CredentialAudienceAllows...)
-		if !result.Allowed {
-			return result, warnMatches
+	for _, pass := range passes {
+		for size := 2; size <= pass.maxSize && size <= pass.values; size++ {
+			result, warns := s.checkDLPCombinations(values[:pass.values], pass.values, size, hostname, target, memo, decodes)
+			warnMatches = append(warnMatches, warns...)
+			credentialAudienceAllows = append(credentialAudienceAllows, result.CredentialAudienceAllows...)
+			dlpExemptions = append(dlpExemptions, result.Exemptions...)
+			if !result.Allowed {
+				return result, warnMatches
+			}
 		}
 	}
 
@@ -3129,17 +4936,96 @@ func (s *Scanner) querySubsequenceDLP(rawQuery, hostname, target string, memo *q
 }
 
 // SubsequenceMaxParts and SubsequenceMaxSize bound the ordered subsequence
-// search on the request path: at most this many parts are combined, in
-// ordered combinations of 2..SubsequenceMaxSize, and further values are
-// truncated. The receipt content boundary uses the same combination order.
-// Within SubsequenceMaxParts it runs the same sizes. A wider receipt degrades
-// to a complete smaller search or refuses, which
-// docs/guides/receipt-verification.md describes. The request path does not
-// refuse when the part cap is exceeded.
+// search on the request path. The first SubsequenceMaxParts non-empty values
+// are always searched in ordered combinations of 2..SubsequenceMaxSize. A
+// wider query is also searched over every value at the largest size in
+// {3, 2} whose combination count stays within that 20-value search, and
+// refused when even every pair does not fit. Later values are no longer
+// dropped: a cap that ignored them let a credential split around filler
+// values pass. The receipt content boundary applies the same widest-complete
+// rule to wide receipts (internal/receiptcontent, scanFragments), which
+// docs/guides/receipt-verification.md describes.
 const (
 	SubsequenceMaxParts = 20
 	SubsequenceMaxSize  = 4
 )
+
+// querySubsequenceMaxCombinations is the combination count of the full
+// 20-value search, the work budget a wider query is held to.
+var querySubsequenceMaxCombinations = subsequenceCombinations(SubsequenceMaxParts, SubsequenceMaxSize)
+
+// querySubsequencePass searches ordered combinations of sizes 2..maxSize
+// drawn from the first values query values.
+type querySubsequencePass struct {
+	values  int
+	maxSize int
+}
+
+// querySubsequencePasses plans the split-credential search for n values. The
+// first pass is the 20-value search, run over the first SubsequenceMaxParts
+// values whatever the width, so adding values never removes a combination
+// that search covers. A wider query adds a second pass over every value at
+// the largest complete size within the same combination budget. It returns
+// false when even every pair does not fit.
+func querySubsequencePasses(n int) ([]querySubsequencePass, bool) {
+	if n <= SubsequenceMaxParts {
+		return []querySubsequencePass{{values: n, maxSize: SubsequenceMaxSize}}, true
+	}
+	size, ok := querySubsequenceSearchSize(n)
+	if !ok {
+		return nil, false
+	}
+	return []querySubsequencePass{
+		{values: SubsequenceMaxParts, maxSize: SubsequenceMaxSize},
+		{values: n, maxSize: size},
+	}, true
+}
+
+// querySubsequenceSearchSize returns the largest combination size searched
+// completely over all n values, or false when even every pair exceeds the
+// budget.
+func querySubsequenceSearchSize(n int) (int, bool) {
+	if n <= SubsequenceMaxParts {
+		return SubsequenceMaxSize, true
+	}
+	for size := 3; size >= 2; size-- {
+		if subsequenceCombinations(n, size) <= querySubsequenceMaxCombinations {
+			return size, true
+		}
+	}
+	return 0, false
+}
+
+// subsequenceCombinations counts ordered combinations of sizes 2..maxSize
+// drawn from n values, saturating instead of overflowing.
+func subsequenceCombinations(n, maxSize int) int {
+	total := 0
+	for k := 2; k <= maxSize && k <= n; k++ {
+		ways := 1
+		for i := 0; i < k; i++ {
+			ways = ways * (n - i) / (i + 1)
+			if ways > 1<<40 {
+				return 1 << 40
+			}
+		}
+		total += ways
+	}
+	return total
+}
+
+// querySubsequenceLimitReason names a query whose value count exceeds the
+// complete pair search. It is a core-floor refusal, like the other
+// inspection limits.
+const querySubsequenceLimitReason = "core DLP inspection limit: too many query values to search for a split credential"
+
+func querySubsequenceLimitResult() Result {
+	return Result{
+		Allowed: false,
+		Reason:  querySubsequenceLimitReason,
+		Scanner: ScannerCoreDLP,
+		Score:   1.0,
+	}
+}
 
 // NextSubsequence advances indices to the next ordered combination of n
 // parts, in the same lexicographic order the query-subsequence detector uses.
@@ -3149,29 +5035,49 @@ func NextSubsequence(indices []int, n int) bool {
 }
 
 // querySubsequenceValues extracts the production query-value view shared by
-// core DLP, configured DLP, and the provenance parity test.
+// core DLP, configured DLP, and the provenance parity test. Empty values are
+// skipped; every non-empty value is kept.
 func querySubsequenceValues(rawQuery string) []string {
-	const maxValues = SubsequenceMaxParts
-	values := make([]string, 0, maxValues)
+	var values []string
 	for _, pair := range strings.Split(rawQuery, "&") {
 		_, value, _ := strings.Cut(pair, "=")
 		if value == "" {
 			continue
 		}
 		values = append(values, IterativeDecode(value))
-		if len(values) == maxValues {
-			break
-		}
 	}
 	return values
 }
 
+// joinQuerySubsequence builds the matching view or the source spelling with
+// field boundaries preserved for joined-prose and keyword context checks.
+func joinQuerySubsequence(values []string, indices []int, separate bool) string {
+	var length int
+	for _, idx := range indices {
+		length += len(values[idx])
+	}
+	if separate && len(indices) > 1 {
+		length += len(indices) - 1
+	}
+	var joined strings.Builder
+	joined.Grow(length)
+	for i, idx := range indices {
+		if separate && i > 0 {
+			joined.WriteByte(0)
+		}
+		joined.WriteString(values[idx])
+	}
+	return joined.String()
+}
+
 // checkDLPCombinations generates all ordered combinations of the given size
 // from the values slice and checks each concatenation against DLP patterns.
-func (s *Scanner) checkDLPCombinations(values []string, n, size int, hostname, target string, memo *queryLessDLPMemo) (result Result, warnMatches []WarnMatch) {
+func (s *Scanner) checkDLPCombinations(values []string, n, size int, hostname, target string, memo *queryLessDLPMemo, decodes *decodingMemo) (result Result, warnMatches []WarnMatch) {
 	var credentialAudienceAllows []CredentialAudienceAllow
+	var dlpExemptions []DLPExemption
 	defer func() {
 		result.CredentialAudienceAllows = deduplicateCredentialAudienceAllows(credentialAudienceAllows)
+		result.Exemptions = deduplicateDLPExemptions(dlpExemptions)
 	}()
 	indices := make([]int, size)
 	for i := range indices {
@@ -3179,31 +5085,51 @@ func (s *Scanner) checkDLPCombinations(values []string, n, size int, hostname, t
 	}
 
 	for {
-		var b strings.Builder
-		var proseSource strings.Builder
-		for i, idx := range indices {
-			b.WriteString(values[idx])
-			if i > 0 {
-				proseSource.WriteByte(0)
+		concat := joinQuerySubsequence(values, indices, false)
+		candidates := []dlpTarget{{concat, dlpViewLabel("query_subsequence"), ""}}
+		for _, d := range decodeEncodingsRecursiveWithDecodes(concat, decodes) {
+			candidates = append(candidates, dlpTarget{d.text, dlpViewLabel(d.encoding), ""})
+		}
+
+		var source string
+		if decodes != nil && decodes.keywordURL != nil {
+			source = joinQuerySubsequence(values, indices, true)
+			for i := range candidates {
+				candidates[i].proseSource = source
 			}
-			proseSource.WriteString(values[idx])
-		}
-		concat := b.String()
-		source := proseSource.String()
-
-		candidates := []dlpTarget{
-			{concat, dlpViewLabel("query_subsequence"), source},
-		}
-		for _, d := range decodeEncodingsRecursive(concat) {
-			candidates = append(candidates, dlpTarget{d.text, dlpViewLabel(d.encoding), source})
+			decodes.keywordURL.targets = append(decodes.keywordURL.targets, candidates...)
 		}
 
-		for _, candidate := range candidates {
+		for candIdx, candidate := range candidates {
 			cleaned := normalize.ForDLP(candidate.text)
 
 			for _, idx := range s.dlpPreFilter.patternsToCheck(cleaned) {
+				if source == "" {
+					source = joinQuerySubsequence(values, indices, true)
+				}
 				p := s.dlpPatterns[idx]
-				if start, end, ok := p.matchSpanInView(cleaned, candidate.proseSource); ok {
+				var skipSpan func(start, end int) bool
+				if candIdx == 0 && candidate.viewLabel == dlpViewLabel("query_subsequence") &&
+					decodes != nil && decodes.issuedNumericCardJoin != nil && len(decodes.issuedNumericRawParts) >= n &&
+					p.builtInCreditCard && p.keywords == nil && !p.exemptsHost(hostname) {
+					subRawParts := make([]string, len(indices))
+					for i, partIdx := range indices {
+						subRawParts[i] = decodes.issuedNumericRawParts[partIdx]
+					}
+					skipSpan = numericCardJoinSkipSpan(p, subRawParts, cleaned, hostname, decodes)
+				}
+				var example textByteSpan
+				pattern := p.withPublicExamples(cleaned, &example)
+				if p.genericCard {
+					copyPattern := *pattern
+					copyPattern.cardURL = true
+					pattern = &copyPattern
+				}
+				start, end, ok := pattern.matchSpanWithDecodesFiltered(cleaned, source, decodes, skipSpan)
+				if example.end > 0 {
+					warnMatches = append(warnMatches, WarnMatch{PatternName: p.name, Severity: p.severity, span: newMatchSpan(example.start, example.end, candidate.viewLabel, p.name, p.bundle, p.bundleVersion)})
+				}
+				if ok {
 					// The reassembled candidate is a token the URL-wide check never
 					// saw, so it must itself be a grant for this host.
 					surface := s.urlDLPAudienceSurfaceForTarget(p, target, memo)
@@ -3216,6 +5142,7 @@ func (s *Scanner) checkDLPCombinations(values []string, n, size int, hostname, t
 					}
 					mismatch, audienceMismatch := s.credentialAudienceMismatch(p, target, "url")
 					if p.exemptsHost(hostname) {
+						dlpExemptions = append(dlpExemptions, DLPExemption{PatternName: p.name, Kind: "exempt_domains", BuiltIn: p.compiled})
 						continue
 					}
 					span := newMatchSpan(start, end, candidate.viewLabel, p.name, p.bundle, p.bundleVersion)
@@ -3276,10 +5203,13 @@ func (s *Scanner) emitDLPWarns(ctx context.Context, matches []WarnMatch) {
 		return
 	}
 	if wc := DLPWarnContextFromCtx(ctx); wc.PromptInjectionMode == "" {
-		wc.PromptInjectionMode = s.PromptInjectionMode()
+		wc.PromptInjectionMode = s.OperatorLanguageMode()
 		ctx = WithDLPWarnContext(ctx, wc)
 	}
 	for _, m := range matches {
+		if bufferDLPWarning(ctx, hook, m) {
+			continue
+		}
 		hook(ctx, m.PatternName, m.Severity)
 	}
 }
@@ -3300,9 +5230,87 @@ func deduplicateWarnMatches(matches []WarnMatch) []WarnMatch {
 	return out
 }
 
+// URLDLPEvidence reports the DLP matches in rawURL that policy lets through:
+// exemptions, credential audience allows and warnings. It uses the same content
+// views as Scan. It is for evidence only: it makes no DNS lookup, uses no rate
+// limit or data budget, and emits no warnings. ok is false if the URL is too long, the inspection didn't finish or
+// the content would be blocked, because the list can then be missing entries.
+func (s *Scanner) URLDLPEvidence(ctx context.Context, rawURL string) (result Result, ok bool) {
+	if s.maxURLLength > 0 && len(rawURL) > s.maxURLLength {
+		return Result{}, false
+	}
+	parsed, err := url.Parse(rawURL)
+	if err != nil {
+		return Result{}, false
+	}
+	if sigV4 := detectValidSigV4(parsed); sigV4.Valid {
+		parsed = scrubSigV4Credential(parsed, sigV4.KeyID)
+	}
+	decodes := decodingMemo{urlAccounting: true, scanCtx: ctx}
+	if !s.checkCoreDLPWithDecodes(parsed, &decodes).Allowed {
+		return Result{}, false
+	}
+	if s.hasDLPKeywords() {
+		decodes.keywordRawURL = rawURL
+	}
+	result, warns := s.checkDLPWithDecodes(parsed, &decodes)
+	if !result.Allowed || decodes.inspectionIncomplete() || ctx.Err() != nil {
+		return Result{}, false
+	}
+	result.WarnMatches = deduplicateWarnMatches(warns)
+	return result, true
+}
+
+// TextRuleMatchesPast reports whether a DLP rule matches seen+added at a span
+// that ends inside added. It reads the normalized text as one view, so it finds
+// a repeat that a scan naming one value per rule can't show. It doesn't look
+// inside encoded text, and it is for evidence only.
+func (s *Scanner) TextRuleMatchesPast(match TextDLPMatch, seen, added string) bool {
+	var decodes decodingMemo
+	before, view := decodes.normalize(seen), decodes.normalize(seen+added)
+	if !strings.HasPrefix(view, before) {
+		return false
+	}
+	if s.hasDLPKeywords() {
+		decodes.keywordMode = true
+		decodes.keywordUnit = config.DLPKeywordContext(seen + added)
+	}
+	earlier := func(_, end int) bool { return end <= len(before) }
+	for _, p := range s.dlpPatterns {
+		if p.name != match.PatternName || p.bundle != match.Bundle || p.bundleVersion != match.BundleVersion {
+			continue
+		}
+		if _, _, ok := p.matchSpanWithDecodesFiltered(view, view, &decodes, earlier); ok {
+			return true
+		}
+	}
+	return false
+}
+
+func deduplicateDLPExemptions(exemptions []DLPExemption) []DLPExemption {
+	if len(exemptions) <= 1 {
+		return exemptions
+	}
+	seen := make(map[DLPExemption]struct{}, len(exemptions))
+	out := make([]DLPExemption, 0, len(exemptions))
+	for _, exemption := range exemptions {
+		if _, ok := seen[exemption]; ok {
+			continue
+		}
+		seen[exemption] = struct{}{}
+		out = append(out, exemption)
+	}
+	return out
+}
+
 // checkSecretsInURL scans a URL for leaked secrets (env vars or file-based).
 // It URL-decodes, strips control chars, and checks all encoded forms of each secret.
 func (s *Scanner) checkSecretsInURL(secrets []string, parsed *url.URL, reasonPrefix string) Result {
+	var decodes decodingMemo
+	return s.checkSecretsInURLWithDecodes(secrets, parsed, reasonPrefix, &decodes)
+}
+
+func (s *Scanner) checkSecretsInURLWithDecodes(secrets []string, parsed *url.URL, reasonPrefix string, decodes *decodingMemo) Result {
 	if len(secrets) == 0 {
 		return Result{Allowed: true}
 	}
@@ -3317,13 +5325,54 @@ func (s *Scanner) checkSecretsInURL(secrets []string, parsed *url.URL, reasonPre
 		{text: strings.ToLower(fullURL), viewLabel: lowerViewLabel("control_stripped_url")},
 		{text: strings.ToLower(decodedURL), viewLabel: lowerViewLabel("control_stripped_url:url_decoded")},
 	}
+	// Form decoding turns an escaped '+' into a space; the RFC 3986 view keeps
+	// a known value that contains '+' whole.
+	percentURL := normalize.StripControlChars(iterativePercentDecode(fullURL))
+	if percentURL != fullURL && percentURL != decodedURL {
+		texts = append(texts, spanTextView{text: percentURL, viewLabel: "control_stripped_url:percent_decoded"})
+		lowerTexts = append(lowerTexts, spanTextView{text: strings.ToLower(percentURL), viewLabel: lowerViewLabel("control_stripped_url:percent_decoded")})
+	}
+
+	var decodedViews []spanTextView
+	decodedBuilt := false
+	buildDecodedViews := func() []spanTextView {
+		if decodedBuilt {
+			return decodedViews
+		}
+		decodedBuilt = true
+		decodedViews = s.decodedKnownSecretViews(decodedURL, decodes)
+		for _, target := range urlUserinfoDLPTargets(parsed, decodes) {
+			decodedViews = append(decodedViews, spanTextView{text: target.text, viewLabel: target.viewLabel})
+		}
+		// Form decoding turns a '+' into a space, so a nested carrier
+		// whose encoding holds '+' as data decodes only from the raw or
+		// the RFC 3986 percent-decoded URL.
+		decodedViews = append(decodedViews, relabelKnownSecretViews(s.decodedKnownSecretViews(fullURL, decodes), "control_stripped_url")...)
+		if percentURL != fullURL && percentURL != decodedURL {
+			decodedViews = append(decodedViews, relabelKnownSecretViews(s.decodedKnownSecretViews(percentURL, decodes), "percent_decoded")...)
+		}
+		return decodedViews
+	}
+	// An early match must not hide a work bound that a skipped walk would
+	// reach: before an outbound match returns, finish the decoded known-value
+	// views and the canary walk for the budget signal only.
+	skippedWalkIncomplete := func() bool {
+		if decodes == nil || decodes.inbound {
+			return false
+		}
+		buildDecodedViews()
+		_ = s.scanCanaryTextWithDecodes(parsed.String(), decodes)
+		return decodes.inspectionIncomplete()
+	}
 
 	for phase := range 2 {
 		if phase == 1 {
-			var decodes decodingMemo
-			texts = s.decodedKnownSecretViews(decodedURL, &decodes)
+			texts = buildDecodedViews()
 		}
 
+		if decodes != nil && !decodes.inbound && decodes.inspectionIncomplete() {
+			return urlInspectionLimitResult(decodes.compressionIssue)
+		}
 		hits := newKnownValueWindowHits(texts)
 		for _, secret := range secrets {
 			var match knownSecretMatch
@@ -3336,6 +5385,9 @@ func (s *Scanner) checkSecretsInURL(secrets []string, parsed *url.URL, reasonPre
 				match, start, end, viewLabel, matched = matchDecodedKnownSecret(secret, s.knownSecretWindows[secret], texts, hits)
 			}
 			if matched {
+				if skippedWalkIncomplete() {
+					return urlInspectionLimitResult()
+				}
 				reason := reasonPrefix
 				if match.partialLen > 0 {
 					reason += fmt.Sprintf(" (partial %d)", match.partialLen)
@@ -3354,13 +5406,66 @@ func (s *Scanner) checkSecretsInURL(secrets []string, parsed *url.URL, reasonPre
 			}
 		}
 	}
-	return s.checkCanaryInURL(parsed)
+	if result, _ := s.knownPrefixPatternResult(parsed, decodes); !result.Allowed {
+		return result
+	}
+	return s.checkCanaryInURLWithDecodes(parsed, decodes)
+}
+
+// knownPrefixPatternResult applies URL policy to findings on recovered views.
+// The matchers retain each pattern's warning and audience metadata; domain
+// exemptions still come from that pattern's compiled configuration.
+func (s *Scanner) knownPrefixPatternResult(parsed *url.URL, decodes *decodingMemo) (Result, []WarnMatch) {
+	result := Result{Allowed: true}
+	if decodes == nil {
+		return result, nil
+	}
+	var warnings []WarnMatch
+	for _, match := range decodes.knownPrefixFindings {
+		exempt := false
+		builtIn := false
+		for _, pattern := range s.dlpPatterns {
+			if pattern.name == match.PatternName && pattern.bundle == match.Bundle && pattern.bundleVersion == match.BundleVersion && pattern.exemptsHost(parsed.Hostname()) {
+				exempt = true
+				builtIn = pattern.compiled
+				break
+			}
+		}
+		if exempt {
+			result.Exemptions = append(result.Exemptions, DLPExemption{PatternName: match.PatternName, Kind: "exempt_domains", BuiltIn: builtIn})
+			continue
+		}
+		kept, allows := s.FilterTextDLPMatchesForDestination([]TextDLPMatch{match}, parsed.String(), "url")
+		result.CredentialAudienceAllows = append(result.CredentialAudienceAllows, allows...)
+		if len(kept) == 0 {
+			continue
+		}
+		if match.Warn {
+			warnings = append(warnings, WarnMatch{PatternName: match.PatternName, Severity: match.Severity, span: match.Span()})
+			continue
+		}
+		result.Allowed = false
+		result.Reason = fmt.Sprintf("DLP match: %s (%s)", match.PatternName, match.Severity)
+		if match.Encoded != "" {
+			result.Reason += " [" + match.Encoded + "]"
+		}
+		result.Scanner = ScannerDLP
+		result.Score = 1.0
+		result.spans = []MatchSpan{match.Span()}
+		result.CredentialAudienceMismatches = TextDLPCredentialAudienceMismatches(kept, parsed.String(), "url")
+		return result, warnings
+	}
+	return result, warnings
 }
 
 // checkCanaryInURL uses the shared canary views and preserves their span labels.
 // Callers keep the existing DLP and known-secret attribution order.
-func (s *Scanner) checkCanaryInURL(parsed *url.URL) Result {
-	if matches := s.scanCanaryText(parsed.String()); len(matches) > 0 {
+func (s *Scanner) checkCanaryInURLWithDecodes(parsed *url.URL, decodes *decodingMemo) Result {
+	matches := s.scanCanaryTextWithDecodes(parsed.String(), decodes)
+	if decodes != nil && !decodes.inbound && decodes.inspectionIncomplete() {
+		return urlInspectionLimitResult(decodes.compressionIssue)
+	}
+	if len(matches) > 0 {
 		m := matches[0]
 		reason := fmt.Sprintf("DLP match: %s (%s)", m.PatternName, m.Severity)
 		if m.Encoded != "" {
@@ -3920,12 +6025,13 @@ func indexKnownValueSubstring(value string, windows knownValueWindowIndex, views
 // each hit differs. Scanning the views once serves every value's partial
 // match instead of repeating the walk and its lookups per value.
 type knownValueWindowHits struct {
-	views    []spanTextView
-	windows  []knownValueWindowCandidate
-	prefixes *knownValueWindowPrefixes
-	built    bool
-	overflow bool
-	hits     []knownValueWindowHit
+	projection *knownTextProjection
+	views      []spanTextView
+	windows    []knownValueWindowCandidate
+	prefixes   *knownValueWindowPrefixes
+	built      bool
+	overflow   bool
+	hits       []knownValueWindowHit
 }
 
 // maxKnownValueWindowHits bounds the memo. Past it the memo is dropped and
@@ -3977,6 +6083,18 @@ func (h *knownValueWindowHits) forIndex(index knownValueWindowIndex, views []spa
 		}
 	}
 	return h.hits, true
+}
+
+// A whole match contains every indexed window of that secret. Once the
+// partial matcher has proved the shared index has no hit in these views,
+// another whole-value search for a secret with a window cannot succeed.
+func (h *knownValueWindowHits) indexWhole(secret string, index knownValueWindowIndex, views []spanTextView) (int, int, string, bool) {
+	if h != nil && h.built && len(h.hits) == 0 && index.len() > 0 {
+		if _, ok := h.forIndex(index, views); ok {
+			return 0, 0, "", false
+		}
+	}
+	return indexAnyView(secret, views)
 }
 
 func sameSpanTextViews(a, b []spanTextView) bool {
@@ -4066,7 +6184,11 @@ func indexEncodedTokenView(needle string, views []spanTextView, kind encodedToke
 		text := view.text
 		for start := 0; start < len(text); start++ {
 			if text[start] != needle[0] {
-				continue
+				off := strings.IndexByte(text[start+1:], needle[0])
+				if off < 0 {
+					break
+				}
+				start += off + 1
 			}
 			textIdx := start
 			needleIdx := 0
@@ -4118,7 +6240,11 @@ func indexHexTokenView(needle string, views []spanTextView) (int, int, string, b
 		text := view.text
 		for start := 0; start < len(text); start++ {
 			if text[start] != needle[0] {
-				continue
+				off := strings.IndexByte(text[start+1:], needle[0])
+				if off < 0 {
+					break
+				}
+				start += off + 1
 			}
 			textIdx := start
 			needleIdx := 0
@@ -4165,7 +6291,7 @@ func matchSecretEncodingSpan(secret string, windows knownValueWindowIndex, encod
 // scans directly.
 func matchSecretEncodingSpanWithHits(secret string, windows knownValueWindowIndex, encodings *knownSecretEncodings, texts, lowerTexts []spanTextView, hits *knownValueWindowHits) (knownSecretMatch, int, int, string, bool) {
 	// Raw match.
-	if start, end, viewLabel, ok := indexAnyView(secret, texts); ok {
+	if start, end, viewLabel, ok := hits.indexWhole(secret, windows, texts); ok {
 		return knownSecretMatch{}, start, end, viewLabel, true
 	}
 	if start, end, length, viewLabel, ok := indexKnownValueSubstringWithHits(secret, windows, texts, hits); ok {
@@ -4183,6 +6309,10 @@ func matchSecretEncodingSpanWithHits(secret string, windows knownValueWindowInde
 	}
 	if encodings == nil {
 		encodings = newKnownSecretEncodings(secret)
+	}
+
+	if hits != nil && hits.projection != nil && !hits.projection.possible(encodings) {
+		return knownSecretMatch{}, 0, 0, "", false
 	}
 
 	// Base64 standard (padded + unpadded).
@@ -4294,8 +6424,12 @@ var nonSecretEnvNames = map[string]struct{}{
 	// Shell and terminal
 	"SHELL": {}, "SHLVL": {}, "TERM": {}, "TERM_PROGRAM": {},
 	"COLORTERM": {}, "COLORFGBG": {},
-	// Locale
-	"LANG": {}, "LANGUAGE": {},
+	// Locale and time zone. A TZ name such as an IANA zone ID clears the
+	// length and entropy floors but is public configuration.
+	"LANG": {}, "LANGUAGE": {}, "TZ": {},
+	// Proxy bypass lists hold host names and CIDRs, never credentials. The
+	// proxy URL variables themselves can carry userinfo and stay scanned.
+	"NO_PROXY": {}, "NPM_CONFIG_NOPROXY": {},
 	// Display
 	"DISPLAY": {}, "WAYLAND_DISPLAY": {},
 	// Editor
@@ -4659,6 +6793,37 @@ const (
 	queryEntropyParamReasonPrefix = "high entropy query param "
 )
 
+// queryParamPosition is the 1-based index of the first non-empty raw pair whose
+// decoded key equals key. Zero means the key was not found. The key stays out
+// of the reason: that string is copied into receipts and block responses.
+func queryParamPosition(rawQuery, key string) int {
+	for i, pair := range splitQueryEntropyPairs(rawQuery) {
+		if pair.key == key {
+			return i + 1
+		}
+	}
+	return 0
+}
+
+// queryEntropyPositionReason names a query entropy block by parameter position.
+// part is a scanner-generated view name, such as "DNS message", never request text.
+func queryEntropyPositionReason(prefix string, position int, part string, entropy, threshold float64) string {
+	if part == "" {
+		return fmt.Sprintf("%sat position %d (%.2f > %.2f threshold)", prefix, position, entropy, threshold)
+	}
+	return fmt.Sprintf("%sat position %d %s (%.2f > %.2f threshold)", prefix, position, part, entropy, threshold)
+}
+
+func queryEntropyKeyBlock(position int, entropy, threshold float64) Result {
+	return Result{
+		Allowed: false,
+		Reason:  queryEntropyPositionReason(queryEntropyKeyReasonPrefix, position, "", entropy, threshold),
+		Scanner: ScannerEntropy,
+		Class:   ClassHeuristicEntropy,
+		Score:   math.Min(entropy/8.0, 1.0),
+	}
+}
+
 // checkEntropy calculates Shannon entropy on URL path segments and query values.
 // Domains listed in subdomain_entropy_exclusions skip path entropy checks only
 // (APIs that use high-entropy subdomains often embed tokens in URL paths too).
@@ -4670,6 +6835,28 @@ const (
 // scanned, and vice versa.
 func (s *Scanner) checkEntropy(parsed *url.URL) Result {
 	return s.checkEntropyWithContext(context.Background(), parsed)
+}
+
+type issuerHostAllowanceContextKey struct{}
+
+// WithIssuerHostAllowance scopes issuer evidence for one exact host to this
+// scan only. Only the heuristic subdomain-label entropy finding consults it:
+// the structural encoded-label findings are concrete evidence and stay
+// enforced, as does every other check on the URL. The caller must verify that
+// the evidence names this exact request, not merely this host.
+func WithIssuerHostAllowance(ctx context.Context, allows func(hostname string) bool) context.Context {
+	return context.WithValue(ctx, issuerHostAllowanceContextKey{}, allows)
+}
+
+func (s *Scanner) checkSubdomainEntropyWithContext(ctx context.Context, hostname string) Result {
+	result := s.checkSubdomainEntropy(hostname)
+	if result.Allowed || !result.IsEntropyOnly() {
+		return result
+	}
+	if allows, ok := ctx.Value(issuerHostAllowanceContextKey{}).(func(string) bool); ok && allows(hostname) {
+		return Result{Allowed: true, relief: true}
+	}
+	return result
 }
 
 type issuerQueryAllowanceContextKey struct{}
@@ -4686,6 +6873,73 @@ func issuerQueryAllowed(ctx context.Context, key, value string) bool {
 // The caller must verify the issuing origin and identity before supplying it.
 func WithIssuerQueryAllowance(ctx context.Context, allows func(key, value string) bool) context.Context {
 	return context.WithValue(ctx, issuerQueryAllowanceContextKey{}, allows)
+}
+
+type issuerQueryReplayAllowanceContextKey struct{}
+
+// WithIssuerQueryReplayAllowance supplies exact replay evidence for this scan.
+// Only ordinary query-value entropy consults it. The caller binds the evidence
+// to the session and origin that previously received the whole value.
+func WithIssuerQueryReplayAllowance(ctx context.Context, allows func(value string) bool) context.Context {
+	return context.WithValue(ctx, issuerQueryReplayAllowanceContextKey{}, allows)
+}
+
+// issuerQueryReplayRelieves applies replay relief to a whole-value score
+// only. A value carrying a nested URL keeps its per-component checks, so a
+// replayed URL cannot carry an opaque path, host, or key to another service.
+func issuerQueryReplayRelieves(ctx context.Context, value string) bool {
+	if _, nested := parseEntropyNestedURL(value); nested {
+		return false
+	}
+	return issuerQueryReplayAllowed(ctx, value)
+}
+
+func issuerQueryReplayAllowed(ctx context.Context, value string) bool {
+	allows, ok := ctx.Value(issuerQueryReplayAllowanceContextKey{}).(func(string) bool)
+	return ok && allows(value)
+}
+
+type issuerJoinedViewAllowanceContextKey struct{}
+
+// IssuerJoinedViewAllowance reports, for one request, whether every query
+// value and the whole escaped path were issued to this session by the
+// destination origin itself. query receives the scanner's own decoded parse,
+// so the caller judges exactly the values the joined views would combine.
+type IssuerJoinedViewAllowance func(escapedPath string, query url.Values) (queryIssued, pathIssued bool)
+
+// WithIssuerJoinedViewAllowance scopes issuer evidence to the URL DLP views
+// that JOIN separate components: the ordered query-value concatenation, its
+// decoded and noise-stripped variants, the bounded query subsequence search,
+// and (only when the path is issued as well) the path-to-query seam.
+//
+// A value an origin served, returned to that same origin, tells it nothing it
+// did not already know. When every value being joined is such a value, a
+// pattern that matches only their concatenation (two adjacent numeric record
+// IDs passing a Luhn check, say) is an artifact of the join, not a secret
+// leaving. Each value is still scanned on its own by every pattern, and the
+// core floor, canaries, env and file leak detection, path and hostname views
+// are untouched. One value without evidence keeps every joined view, so a
+// secret split across an issued value and an agent-chosen one still matches.
+func WithIssuerJoinedViewAllowance(ctx context.Context, allows IssuerJoinedViewAllowance) context.Context {
+	return context.WithValue(ctx, issuerJoinedViewAllowanceContextKey{}, allows)
+}
+
+// issuerJoinedViewsIssued evaluates the request's joined-view allowance. The
+// query must parse cleanly and carry at least two values: anything the
+// standard parser drops or rejects (a ';' separator, a malformed escape) gets
+// no relief, because the joined views would then combine values the evidence
+// never saw. The seam needs both the path and every query value issued.
+func issuerJoinedViewsIssued(ctx context.Context, parsed *url.URL) (queryIssued, seamIssued bool) {
+	allows, ok := ctx.Value(issuerJoinedViewAllowanceContextKey{}).(IssuerJoinedViewAllowance)
+	if !ok || allows == nil || parsed == nil || parsed.RawQuery == "" {
+		return false, false
+	}
+	query, err := url.ParseQuery(parsed.RawQuery)
+	if err != nil || len(query) == 0 {
+		return false, false
+	}
+	queryIssued, pathIssued := allows(parsed.EscapedPath(), query)
+	return queryIssued, queryIssued && pathIssued
 }
 
 type issuerPathAllowanceContextKey struct{}
@@ -4757,9 +7011,19 @@ func (s *Scanner) checkEntropyWithContext(ctx context.Context, parsed *url.URL) 
 	return s.checkEntropyWithContextAt(ctx, parsed, s.currentTime())
 }
 
-func (s *Scanner) checkEntropyWithContextAt(ctx context.Context, parsed *url.URL, now time.Time) Result {
+func (s *Scanner) checkEntropyWithContextAt(ctx context.Context, parsed *url.URL, now time.Time) (result Result) {
+	relieved := false
+	var pathIDScope string
+	defer func() {
+		result.relief = relieved
+		result.PathIDScope = pathIDScope
+	}()
 	if s.entropyThreshold <= 0 {
 		return Result{Allowed: true}
+	}
+
+	if result := s.checkUserinfoEntropy(parsed); !result.Allowed {
+		return result
 	}
 
 	hostname := parsed.Hostname()
@@ -4772,22 +7036,30 @@ func (s *Scanner) checkEntropyWithContextAt(ctx context.Context, parsed *url.URL
 	// operator inspects by rule, and it false-positives on legitimate
 	// high-entropy REST resource ids. This is path-only: it never affects
 	// query entropy (below), subdomain entropy, DLP, or SSRF.
-	routeExemptPath := s.pathEntropyExempt.PathEntropyExempt(hostname, parsed.Path) ||
-		s.isPathEntropyExcludedAt(parsed, now)
+	routeExemptPath := s.pathEntropyExempt.PathEntropyExempt(hostname, parsed.Path)
+
+	var path string
+	skipPath := excludedPath || routeExemptPath
+	if !skipPath {
+		path, pathIDScope, skipPath = s.pathEntropyPolicyAt(parsed, now)
+	}
 
 	// Check path segments (skipped for excluded domains).
-	if !excludedPath && !routeExemptPath {
+	if !skipPath {
 		// Only entropy is relieved for a path the same origin issued: the rest
 		// of the pipeline already ran or still runs on this URL.
-		entropy, blocked := s.pathEntropy(parsed.Path)
+		entropy, blocked := s.requestPathEntropy(path, nil)
 		if blocked && issuerPathAllowed(ctx, parsed.EscapedPath()) {
 			blocked = false
+			relieved = true
 		}
 		if blocked {
 			// Rescore without the segments the origin issued as object IDs;
 			// any other high-entropy segment still blocks.
-			entropy, blocked = s.pathEntropySkipping(parsed.Path, func(segment string) bool {
-				return issuerSegmentAllowed(ctx, segment)
+			entropy, blocked = s.requestPathEntropy(path, func(segment string) bool {
+				allowed := issuerSegmentAllowed(ctx, segment)
+				relieved = relieved || allowed
+				return allowed
 			})
 		}
 		if blocked {
@@ -4806,8 +7078,10 @@ func (s *Scanner) checkEntropyWithContextAt(ctx context.Context, parsed *url.URL
 	// protect a separate network-control invariant.
 	// Keys are checked too - secrets can be stuffed into parameter names.
 	if strings.Contains(parsed.RawQuery, ";") {
-		if result, blocked := s.scanAmbiguousRawQueryWithContext(ctx, parsed.RawQuery, !excludedQuery); blocked {
-			return result
+		ambiguous, blocked := s.scanAmbiguousRawQueryWithContext(ctx, parsed.RawQuery, !excludedQuery)
+		relieved = relieved || ambiguous.relief
+		if blocked {
+			return ambiguous
 		}
 	}
 	query := entropyQueryValues(parsed.RawQuery)
@@ -4817,13 +7091,7 @@ func (s *Scanner) checkEntropyWithContextAt(ctx context.Context, parsed *url.URL
 		if !excludedQuery && len(key) >= s.entropyMinLen {
 			entropy := ShannonEntropy(key)
 			if entropy > s.entropyThreshold {
-				return Result{
-					Allowed: false,
-					Reason:  fmt.Sprintf(queryEntropyKeyReasonPrefix+"%q (%.2f > %.2f threshold)", key, entropy, s.entropyThreshold),
-					Scanner: ScannerEntropy,
-					Class:   ClassHeuristicEntropy,
-					Score:   math.Min(entropy/8.0, 1.0),
-				}
+				return queryEntropyKeyBlock(queryParamPosition(parsed.RawQuery, key), entropy, s.entropyThreshold)
 			}
 		}
 		for _, v := range values {
@@ -4836,18 +7104,21 @@ func (s *Scanner) checkEntropyWithContextAt(ctx context.Context, parsed *url.URL
 			if dohQuery && key == dnsQueryParam {
 				if finding, blocked := s.dnsMessageEntropy(dohMsg); blocked {
 					if s.isQueryEntropyParamExcludedAt(parsed, key, now) {
+						relieved = true
 						continue
 					}
-					return s.queryEntropyParamResult(key, finding)
+					return s.queryEntropyParamResult(queryParamPosition(parsed.RawQuery, key), finding)
 				}
 				continue
 			}
 			if finding, blocked := s.queryValueEntropy(v, 0); blocked {
 				if s.isQueryEntropyParamExcludedAt(parsed, key, now) || issuerQueryAllowed(ctx, key, v) ||
-					s.queryValueIsAudienceCredentialAt(parsed.String(), v, now) || s.releaseGrantSASQueryValueAllowedAt(parsed, key, now) || nativeOAuthQueryAllowed(ctx, key, v) {
+					s.queryValueIsAudienceCredentialAt(parsed.String(), v, now) || s.releaseGrantSASQueryValueAllowedAt(parsed, key, now) ||
+					nativeOAuthQueryAllowed(ctx, key, v) || issuerQueryReplayRelieves(ctx, v) {
+					relieved = true
 					continue
 				}
-				return s.queryEntropyParamResult(key, finding)
+				return s.queryEntropyParamResult(queryParamPosition(parsed.RawQuery, key), finding)
 			}
 		}
 	}
@@ -4855,21 +7126,17 @@ func (s *Scanner) checkEntropyWithContextAt(ctx context.Context, parsed *url.URL
 	return Result{Allowed: true}
 }
 
-func (s *Scanner) scanAmbiguousRawQueryWithContext(ctx context.Context, rawQuery string, scanEntropy bool) (Result, bool) {
+func (s *Scanner) scanAmbiguousRawQueryWithContext(ctx context.Context, rawQuery string, scanEntropy bool) (result Result, blocked bool) {
+	relieved := false
+	defer func() { result.relief = relieved }()
 	pairs := splitQueryEntropyPairs(rawQuery)
 	s256 := pkceExemptionApplies(queryEntropyPairValues(pairs, pkceMethodParam), queryEntropyPairValues(pairs, pkceChallengeParam))
-	for _, p := range pairs {
+	for i, p := range pairs {
 		key, value := p.key, p.value
 		if scanEntropy && len(key) >= s.entropyMinLen {
 			entropy := ShannonEntropy(key)
 			if entropy > s.entropyThreshold {
-				return Result{
-					Allowed: false,
-					Reason:  fmt.Sprintf(queryEntropyKeyReasonPrefix+"%q (%.2f > %.2f threshold)", key, entropy, s.entropyThreshold),
-					Scanner: ScannerEntropy,
-					Class:   ClassHeuristicEntropy,
-					Score:   math.Min(entropy/8.0, 1.0),
-				}, true
+				return queryEntropyKeyBlock(i+1, entropy, s.entropyThreshold), true
 			}
 		}
 		if result, blocked := unsafeDatabaseURIQueryValueResult(value); blocked {
@@ -4880,9 +7147,10 @@ func (s *Scanner) scanAmbiguousRawQueryWithContext(ctx context.Context, rawQuery
 		}
 		if finding, blocked := s.queryValueEntropy(value, 0); blocked {
 			if issuerQueryAllowed(ctx, key, value) {
+				relieved = true
 				continue
 			}
-			return s.queryEntropyParamResult(key, finding), true
+			return s.queryEntropyParamResult(i+1, finding), true
 		}
 	}
 	return Result{}, false
@@ -4903,26 +7171,16 @@ type queryEntropyParamExclusionKey struct {
 	param  string
 }
 
-// pathEntropyExclusion is a compiled path-entropy exemption. Kept as a slice
-// rather than a map because the path is matched as a PREFIX, not by equality,
-// and these lists are short enough that a linear scan is cheaper than any
-// index that could answer a prefix question.
+// pathEntropyExclusion is a compiled path-entropy exemption. A short list
+// permits prefix and ID-slot matches in a single pass.
 type pathEntropyExclusion struct {
-	scheme     string
-	host       string
-	pathPrefix string
-	expires    string
-}
-
-// effectivePathEntropyExclusions adds the shipped vendor routes to an
-// operator's list. An operator list used to replace the shipped set, so
-// adding one route silently dropped every vendor route. An explicitly empty
-// list still removes them all, which is the documented opt-out.
-func effectivePathEntropyExclusions(entries []config.PathEntropyExclusion) []config.PathEntropyExclusion {
-	if len(entries) == 0 {
-		return entries
-	}
-	return append(append([]config.PathEntropyExclusion(nil), entries...), config.ShippedPathEntropyExclusions()...)
+	scheme        string
+	host          string
+	pathPrefix    string
+	expires       string
+	idScope       string
+	pairedIDScope string
+	idBounds      func(path, prefix string) []idSpan
 }
 
 func buildPathEntropyExclusions(entries []config.PathEntropyExclusion) []pathEntropyExclusion {
@@ -4980,12 +7238,33 @@ func buildPathEntropyExclusions(entries []config.PathEntropyExclusion) []pathEnt
 		if scheme != config.QueryEntropyParamDefaultScheme && scheme != "http" {
 			continue
 		}
-		out = append(out, pathEntropyExclusion{
+		ex := pathEntropyExclusion{
 			scheme:     scheme,
 			host:       host,
 			pathPrefix: prefix,
 			expires:    strings.TrimSpace(entry.Expires),
-		})
+		}
+		if entry.GoogleEditorID || entry.GraphDriveID || entry.GraphItemID {
+			switch {
+			case entry.GoogleEditorID && !entry.GraphDriveID && !entry.GraphItemID && config.IsGoogleEditorIDRoute(scheme, host, prefix):
+				ex.idBounds = googleEditorIDBounds
+			case !entry.GoogleEditorID && entry.GraphItemID && config.IsGraphItemIDRoute(scheme, host, prefix, entry.GraphDriveID):
+				if entry.GraphDriveID {
+					ex.idBounds = graphDriveItemIDBounds
+				} else {
+					ex.idBounds = graphItemIDBounds
+				}
+			default:
+				continue
+			}
+			entry.Scheme, entry.Host, entry.PathPrefix = scheme, host, prefix
+			if entry.GraphDriveID && entry.GraphItemID {
+				ex.pairedIDScope = entry.RouteScope()
+				entry.GraphItemID = false
+			}
+			ex.idScope = entry.RouteScope()
+		}
+		out = append(out, ex)
 	}
 	if len(out) == 0 {
 		return nil
@@ -4993,26 +7272,39 @@ func buildPathEntropyExclusions(entries []config.PathEntropyExclusion) []pathEnt
 	return out
 }
 
-// isPathEntropyExcluded reports whether this exact scheme, host and path prefix
-// is exempt from the PATH entropy gate. It deliberately answers nothing about
-// subdomain entropy, query entropy, DLP or SSRF, which continue to run.
-//
-// The comparison uses EscapedPath rather than Path, and that choice is the
-// difference between a narrow exemption and a bypass. url.Parse DECODES
-// percent-escapes into Path, so `/document%2Fd/<blob>` arrives as the decoded
-// `/document/d/<blob>` and matches an exemption written for `/document/d/`,
-// even though the origin server sees a single `document/d` segment and a
-// route the operator never exempted. Matching the escaped spelling keeps the
-// exemption pinned to the literal route in the config. Validation refuses an
-// encoded separator in a prefix, so a configured prefix and an escaped path
-// are compared in the same alphabet.
-func (s *Scanner) isPathEntropyExcluded(parsed *url.URL) bool {
-	return s.isPathEntropyExcludedAt(parsed, s.currentTime())
+// PathEntropyRefuses reports whether path entropy alone would refuse a request
+// for target when no issuer evidence covers it. It decides nothing about a
+// request: callers use it to keep evidence only for paths that need it.
+func (s *Scanner) PathEntropyRefuses(target *url.URL) bool {
+	if s == nil || target == nil || s.entropyThreshold <= 0 ||
+		s.isExcludedFromSubdomainEntropy(target.Hostname()) ||
+		s.pathEntropyExempt.PathEntropyExempt(target.Hostname(), target.Path) {
+		return false
+	}
+	path, _, skip := s.pathEntropyPolicyAt(target, s.currentTime())
+	if skip {
+		return false
+	}
+	_, refused := s.requestPathEntropy(path, nil)
+	return refused
 }
 
-func (s *Scanner) isPathEntropyExcludedAt(parsed *url.URL, now time.Time) bool {
-	if len(s.pathEntropyExclusions) == 0 || parsed == nil {
-		return false
+func (s *Scanner) isPathEntropyExcluded(parsed *url.URL) bool {
+	_, scope, skipAll := s.pathEntropyPolicyAt(parsed, s.currentTime())
+	return skipAll || scope != ""
+}
+
+// pathEntropyPolicyAt returns the decoded path to score and the ID exclusion
+// used, or skips the whole path for a matching literal prefix rule.
+// Match against EscapedPath so an encoded separator cannot turn adjacent route
+// tokens into the literal route that an operator or a shipped rule selected.
+func (s *Scanner) pathEntropyPolicyAt(parsed *url.URL, now time.Time) (scoredPath, scope string, skipAll bool) {
+	if parsed == nil {
+		return "", "", false
+	}
+	scoredPath = parsed.Path
+	if len(s.pathEntropyExclusions) == 0 {
+		return scoredPath, "", false
 	}
 	scheme := strings.ToLower(parsed.Scheme)
 	host := parsed.Hostname()
@@ -5024,11 +7316,131 @@ func (s *Scanner) isPathEntropyExcludedAt(parsed *url.URL, now time.Time) bool {
 		if !MatchDomain(host, ex.host) {
 			continue
 		}
-		if strings.HasPrefix(path, ex.pathPrefix) {
-			return true
+		if ex.idScope == "" {
+			if strings.HasPrefix(path, ex.pathPrefix) {
+				return scoredPath, "", true
+			}
+			continue
+		}
+		if scope == "" && isDefaultEndpointPort(parsed, scheme) {
+			if spans := ex.idBounds(path, ex.pathPrefix); len(spans) > 0 {
+				// Keep every slash and leave the actual URL untouched. A second
+				// occurrence of the same ID still reaches the scorer.
+				// Remove right to left so decoded offsets remain valid.
+				for i := len(spans) - 1; i >= 0; i-- {
+					span := spans[i]
+					scoredPath = scoredPath[:span.start] + scoredPath[span.end:]
+				}
+				scope = ex.idScope
+				if len(spans) == 2 {
+					scope = ex.pairedIDScope
+				}
+			}
 		}
 	}
-	return false
+	return scoredPath, scope, false
+}
+
+// Match only the b! plus 64 base64url characters shown in Get drive,
+// example 2. This is a narrow example-based rule, not a general ID format.
+// https://learn.microsoft.com/graph/api/drive-get?view=graph-rest-beta
+var graphDriveIDPattern = regexp.MustCompile(`^b![A-Za-z0-9_-]{64}$`)
+
+// idSpan is a half-open byte range in the decoded path, in path order.
+type idSpan struct{ start, end int }
+
+// https://learn.microsoft.com/graph/api/driveitem-get documents the addressing
+// routes. The observed 01 + 32 base32 characters are a conservative subset.
+var graphItemIDPattern = regexp.MustCompile(`^01[A-Z2-7]{32}$`)
+
+func graphDriveIDBounds(path, prefix string) []idSpan {
+	tail, matched := strings.CutPrefix(path, prefix)
+	if !matched {
+		return nil
+	}
+	segment, _, _ := strings.Cut(tail, "/")
+	id, err := url.PathUnescape(segment)
+	if err != nil || !graphDriveIDPattern.MatchString(id) {
+		return nil
+	}
+	return []idSpan{{len(prefix), len(prefix) + len(id)}}
+}
+
+func graphDriveItemIDBounds(path, prefix string) []idSpan {
+	drive := graphDriveIDBounds(path, prefix)
+	if len(drive) == 0 {
+		return nil
+	}
+	_, rest, _ := strings.Cut(path[len(prefix):], "/")
+	tail, ok := strings.CutPrefix(rest, "items/")
+	if !ok {
+		return drive
+	}
+	return appendGraphItemID(drive, tail, drive[0].end+len("/items/"))
+}
+
+func graphItemIDBounds(path, prefix string) []idSpan {
+	tail, ok := strings.CutPrefix(path, prefix)
+	if !ok {
+		return nil
+	}
+	return appendGraphItemID(nil, tail, len(prefix))
+}
+
+func appendGraphItemID(spans []idSpan, tail string, start int) []idSpan {
+	segment, _, separated := strings.Cut(tail, "/")
+	// The colon introducing a relative path (ID:/name: or ID%3A/name) stays scored.
+	if separated {
+		switch {
+		case strings.HasSuffix(segment, ":"):
+			segment = segment[:len(segment)-1]
+		case len(segment) >= 3 && strings.EqualFold(segment[len(segment)-3:], "%3a"):
+			segment = segment[:len(segment)-3]
+		}
+	}
+	id, err := url.PathUnescape(segment)
+	if err != nil || !graphItemIDPattern.MatchString(id) {
+		return spans
+	}
+	return append(spans, idSpan{start, start + len(id)})
+}
+
+// googleEditorIDBounds matches the route in the escaped path and returns
+// byte offsets into the decoded path. All bytes before the ID are literal ASCII.
+func googleEditorIDBounds(path, prefix string) []idSpan {
+	product, route, _ := strings.Cut(prefix[1:], "/")
+	tail, ok := strings.CutPrefix(path, prefix[:len(product)+2])
+	if !ok {
+		return nil
+	}
+	if account, found := strings.CutPrefix(tail, "u/"); found {
+		index, rest, separated := strings.Cut(account, "/")
+		if !separated || index == "" {
+			return nil
+		}
+		for i := range len(index) {
+			if !isASCIIDigit(index[i]) {
+				return nil
+			}
+		}
+		tail = rest
+	}
+	tail, ok = strings.CutPrefix(tail, route)
+	if !ok {
+		return nil
+	}
+	// Docs, Sheets and Slides also put a published ID after /d/e/. Forms
+	// already requires /d/e/ in its configured prefix. Drive has no /e/ form.
+	if route == "d/" && product != "file" {
+		tail = strings.TrimPrefix(tail, "e/")
+	}
+	escapedID, _, _ := strings.Cut(tail, "/")
+	id, err := url.PathUnescape(escapedID)
+	if err != nil || id == "" || strings.ContainsAny(iterativePercentDecode(id), "/\\") {
+		return nil
+	}
+	start := len(path) - len(tail)
+	return []idSpan{{start, start + len(id)}}
 }
 
 func buildQueryEntropyParamExclusions(entries []config.QueryEntropyParamExclusion) map[queryEntropyParamExclusionKey]string {
@@ -5178,17 +7590,17 @@ func unsafeDatabaseURIQueryValueResult(value string) (Result, bool) {
 	}
 	if ip != nil {
 		scannerLabel := ScannerSSRF
-		reason := fmt.Sprintf("database URI query value points to IP literal host %s", host)
+		reason := databaseURIQueryReasonPrefix + "IP literal host " + host
 		if isCloudMetadataIP(ip) {
 			scannerLabel = ScannerSSRFMetadata
-			reason = fmt.Sprintf("database URI query value points to cloud metadata endpoint %s", host)
+			reason = databaseURIQueryReasonPrefix + "cloud metadata endpoint " + host
 		}
 		return Result{Allowed: false, Reason: reason, Scanner: scannerLabel, Score: 1.0}, true
 	}
-	if host == "metadata.google.internal" {
+	if destination.IsCloudMetadataHost(host) {
 		return Result{
 			Allowed: false,
-			Reason:  "database URI query value points to cloud metadata hostname metadata.google.internal",
+			Reason:  databaseURIQueryReasonPrefix + "cloud metadata hostname " + host,
 			Scanner: ScannerSSRFMetadata,
 			Score:   1.0,
 		}, true
@@ -5285,8 +7697,7 @@ func isLowRiskDatabaseURIHost(host string, threshold float64) bool {
 	if destination.ParseIPLiteral(host) != nil {
 		return false
 	}
-	switch host {
-	case "metadata.google.internal":
+	if destination.IsCloudMetadataHost(host) {
 		return false
 	}
 	for _, label := range strings.Split(host, ".") {
@@ -5391,6 +7802,61 @@ func isReadableLowerWord(part string) bool {
 	return hasVowel
 }
 
+// gluedWordBoundaryBody is the shipped word-boundary grammar with its leading
+// \b removed. The match still uses candidateHasLeftBoundary. Card numbers and
+// SSNs reject a glued digit because that digit lengthens the number. Twilio
+// and Mailgun keep a glued digit: the body is a fixed prefix plus an exact
+// length, and the trailing \b still rejects a longer blob.
+func gluedWordBoundaryBody(regex string) (body string, rejectDigit bool, ok bool) {
+	switch regex {
+	case `\bSK[a-f0-9]{32}\b`, `\bkey-[a-zA-Z0-9]{32}\b`:
+		return strings.TrimPrefix(regex, `\b`), false, true
+	case `\b\d{3}-\d{2}-\d{4}\b`, jsonnumber.ShippedCardPattern, jsonnumber.LegacyCardPattern:
+		return strings.TrimPrefix(regex, `\b`), true, true
+	default:
+		return "", false, false
+	}
+}
+
+// providerSuffixHasKeyStrength is the boundary-failure check for the three
+// shipped provider prefixes. The suffix must contain a digit and must not be
+// hyphenated readable words (the PR #1391 prose shape). Entropy uses
+// envLeakMinEntropy with >= because eight repeating symbols land on that
+// floor: log2(8) == 3. looksLikeOpaqueToken uses a strict > for a different
+// decision and is not this gate.
+func providerSuffixHasKeyStrength(prefix, candidate string) bool {
+	if len(candidate) < len(prefix) || !strings.EqualFold(candidate[:len(prefix)], prefix) {
+		return false
+	}
+	suffix := candidate[len(prefix):]
+	if !containsASCIIDigit(suffix) || providerSuffixIsHyphenatedProse(suffix) {
+		return false
+	}
+	return ShannonEntropy(suffix) >= envLeakMinEntropy
+}
+
+func containsASCIIDigit(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= '0' && s[i] <= '9' {
+			return true
+		}
+	}
+	return false
+}
+
+func providerSuffixIsHyphenatedProse(suffix string) bool {
+	parts := strings.Split(strings.ToLower(suffix), "-")
+	if len(parts) < 3 {
+		return false
+	}
+	for _, part := range parts {
+		if part == "" || (!isYearLike(part) && !isReadableLowerWord(part)) {
+			return false
+		}
+	}
+	return true
+}
+
 // ShannonEntropy calculates the Shannon entropy of a string in bits per character.
 // English text: ~3.5-4.0, measured base64url resource identifiers: ~4.93-5.43,
 // hex: ~4.0, encrypted: ~7.5-8.0.
@@ -5426,6 +7892,9 @@ func domainCeilingReason(ceiling, hostname string) string {
 	base := baseDomain(hostname)
 	if base == hostname {
 		return fmt.Sprintf("%s exceeded for %s", ceiling, hostname)
+	}
+	if net.ParseIP(base) != nil { // the same address written another way
+		return fmt.Sprintf("%s exceeded for %s (request to %s)", ceiling, base, hostname)
 	}
 	return fmt.Sprintf("%s exceeded for %s (shared by %s and all its subdomains; request to %s)", ceiling, base, base, hostname)
 }
@@ -5564,6 +8033,12 @@ func (s *Scanner) checkSubdomainEntropy(hostname string) Result {
 	}
 
 	regDomain, err := publicsuffix.EffectiveTLDPlusOne(hostname)
+	if unexpectedPublicSuffixLookup(hostname, err) {
+		// Empty-label and invalid-suffix errors used to take the same allow
+		// as "host is itself a public suffix". Only that benign miss has no
+		// subdomain labels to score. Every other lookup error refuses.
+		return publicSuffixLookupBlock()
+	}
 	if err != nil || regDomain == hostname {
 		return Result{Allowed: true}
 	}
@@ -5678,14 +8153,58 @@ func (s *Scanner) isExcludedFromQueryEntropy(hostname string) bool {
 	return matchesDomainList(hostname, s.queryExclusions)
 }
 
+// publicSuffixLookupFailedReason is the block text for an EffectiveTLDPlusOne
+// error that is not the benign "host is itself a public suffix" miss. The
+// hostname is not included: it is caller-controlled and this string is copied
+// into receipts and block responses.
+const publicSuffixLookupFailedReason = "public suffix lookup failed"
+
+// unexpectedPublicSuffixLookup reports whether err is an EffectiveTLDPlusOne
+// failure other than the documented benign case. That case is
+// "publicsuffix: cannot derive eTLD+1": the host is a public suffix (com,
+// co.uk, github.io) or an unmanaged single label (localhost, intranet), so
+// there is no registrable parent and no subdomain to score. The library
+// returns that when len(hostname) <= len(PublicSuffix(hostname)), after
+// rejecting empty labels. The invalid-suffix error is a separate return
+// and is not produced for any host the empty-label check accepts; it
+// still fail-closes.
+func unexpectedPublicSuffixLookup(hostname string, err error) bool {
+	if err == nil {
+		return false
+	}
+	if strings.HasPrefix(hostname, ".") || strings.HasSuffix(hostname, ".") || strings.Contains(hostname, "..") {
+		return true
+	}
+	suffix, _ := publicsuffix.PublicSuffix(hostname)
+	return len(hostname) > len(suffix)
+}
+
+func publicSuffixLookupBlock() Result {
+	return Result{
+		Allowed: false,
+		Reason:  publicSuffixLookupFailedReason,
+		Scanner: ScannerSubdomainEntropy,
+		Score:   1.0,
+	}
+}
+
 // baseDomain returns the registrable domain (eTLD+1) for budget tracking,
 // stripping subdomains to prevent bypass via subdomain rotation.
 // Uses the Mozilla Public Suffix List via golang.org/x/net/publicsuffix,
 // which correctly handles ccTLDs (co.uk, com.au, gov.uk, etc.).
-// IP addresses and single-label hosts are returned as-is.
+// IP addresses are returned in canonical form, and single-label hosts as-is.
+// A trailing root dot, case difference, or IDN spelling names the same site,
+// so the host is normalized before taking the registrable domain.
 func baseDomain(hostname string) string {
-	if net.ParseIP(hostname) != nil {
-		return hostname
+	hostname = strings.ToLower(strings.TrimSuffix(hostname, "."))
+	if ip := destination.ParseIPLiteral(hostname); ip != nil {
+		return ip.String()
+	}
+	if ascii, err := destination.LookupASCII(hostname); err == nil && ascii != "" {
+		hostname = strings.ToLower(strings.TrimSuffix(ascii, "."))
+		if ip := destination.ParseIPLiteral(hostname); ip != nil {
+			return ip.String()
+		}
 	}
 	etld1, err := publicsuffix.EffectiveTLDPlusOne(hostname)
 	if err != nil {
@@ -5718,16 +8237,35 @@ func queryValueDecodedTargets(decoded string) []dlpTarget {
 }
 
 func queryValueDecodedTargetsWithDecodes(decoded string, decodes *decodingMemo) []dlpTarget {
+	if decodes != nil && decodes.minimumDecodedBytes > 0 && !cardDecodeMayFit(decoded, decodes.minimumDecodedBytes) {
+		// decodeHTML below would still record text-view ancestry for decoded on
+		// kind-sensitive plans even when no decode or HTML unescape can fire.
+		decodes.reassemblyDerive(decoded, decoded)
+		return nil
+	}
 	var targets []dlpTarget
 	addDecoded := func(text string) {
-		for _, d := range decodes.decode(text, false) {
+		for _, d := range decodes.decode(text, true) {
 			targets = append(targets, dlpTarget{d.text, dlpViewLabel(d.encoding), ""})
-			if h := decodeHTMLEntities(d.text); h != d.text {
+			if d.encoding == encodingUnicodeTags {
+				for _, segment := range textDLPSegments(decodes.normalize(d.text)) {
+					for _, nested := range decodes.decode(segment, true) {
+						targets = append(targets, dlpTarget{nested.text, dlpViewLabel(nested.encoding), ""})
+					}
+				}
+			}
+			if h := decodes.decodeHTML(d.text); h != d.text {
 				targets = append(targets, dlpTarget{h, dlpViewLabel(encodingHTML), d.text})
 			}
 		}
 	}
 	addDecoded(decoded)
+	walkTextDLPSegments(decoded, func(segment string, _ int) bool {
+		if segment != decoded {
+			addDecoded(segment)
+		}
+		return true
+	})
 	// A malformed escape delimits independently encoded query runs. Keep
 	// the intact view too; this does not filter arbitrary encoding junk.
 	start := 0
@@ -5748,9 +8286,410 @@ func queryValueDecodedTargetsWithDecodes(decoded string, decodes *decodingMemo) 
 		addDecoded(decoded[start:])
 	}
 
-	if htmlDecoded := decodeHTMLEntities(decoded); htmlDecoded != decoded {
+	if htmlDecoded := decodes.decodeHTML(decoded); htmlDecoded != decoded {
 		targets = append(targets, dlpTarget{htmlDecoded, dlpViewLabel(encodingHTML), decoded})
 		addDecoded(htmlDecoded)
 	}
 	return targets
+}
+
+// decodeEncodingsInboundWalkTracked preserves response inspection accounting.
+// Admitted views are appended to out; tag-segment walks retain prior admissions.
+type inboundDecodeWalkOptions struct {
+	compression      *compressionWalk
+	includeURL       bool
+	minPrefix        int
+	withHTML         bool
+	sources          *keywordDecodeSources
+	reportWorkLimits bool
+	probe            *knownPrefixProbe
+	arenaWin         *arenaWindowBinding
+	arenaShared      *sharedDecodes
+}
+
+func decodeEncodingsInboundWalkTracked(out []decodedResult, queue []string, start []decodedResult, seen *decodeSeen, opts inboundDecodeWalkOptions) ([]decodedResult, bool) {
+	includeURL, minPrefix, withHTML, sources := opts.includeURL, opts.minPrefix, opts.withHTML, opts.sources
+	consumed := 0
+	complete := true
+	// admit records one view and reports whether the walk may continue.
+	admit := func(d decodedResult) (added, more bool) {
+		if len(d.text) < max(minPrefix, 1) {
+			return false, true
+		}
+		if seen.has(d.text) {
+			return false, true
+		}
+		if minPrefix > 0 && len(d.text) > maxDecodeTotalBytes-consumed {
+			return false, false
+		}
+		seen.add(d.text)
+		out = append(out, d)
+		consumed += len(d.text)
+		return true, len(out) < maxDecodeCandidates && consumed < maxDecodeTotalBytes
+	}
+	for _, d := range start {
+		added, more := admit(d)
+		if added {
+			queue = append(queue, d.text)
+		}
+		if !more {
+			if opts.probe != nil {
+				opts.probe.unsupported = true
+			}
+			return out, complete && !opts.reportWorkLimits
+		}
+	}
+	var scratch [16]decodedResult
+	views := scratch[:0]
+	head := 0
+	for ; head < len(queue) && len(out) < maxDecodeCandidates && consumed < maxDecodeTotalBytes; head++ {
+		var stepComplete bool
+		var stepArena *arenaWindowBinding
+		if head == 0 {
+			stepArena = opts.arenaWin
+		} else if opts.arenaShared != nil && len(queue[head]) >= 256 {
+			if w, ok := opts.arenaShared.lookupArenaWindowFor(queue[head], nil); ok {
+				stepArena = &w
+			}
+		}
+		views, stepComplete = decodeEncodingsOnceInto(views[:0], queue[head], decodeStepOptions{
+			includeURL:  includeURL,
+			minPrefix:   minPrefix,
+			withHTML:    withHTML,
+			compression: opts.compression,
+			probe:       opts.probe,
+			arenaWin:    stepArena,
+			spent:       consumed,
+			usedSlots:   len(out),
+		})
+		complete = complete && stepComplete
+		shortParent := opts.probe != nil && len(queue[head]) < opts.probe.minimum
+		for _, d := range views {
+			if shortParent && len(d.text) >= opts.probe.minimum {
+				opts.probe.unsupported = true
+			}
+			if sources != nil {
+				d.source = sources.add(queue[head], d.text, d.encoding)
+			}
+			added, more := admit(d)
+			if !more {
+				if opts.probe != nil {
+					opts.probe.unsupported = true
+				}
+				return out, complete && !opts.reportWorkLimits
+			}
+			if added {
+				queue = append(queue, d.text)
+			}
+		}
+		if end := len(out); opts.probe != nil && !withHTML && end <= maxDecodeCandidates {
+			opts.probe.steps = append(opts.probe.steps, knownPrefixStep{uint16(end), opts.probe.recovery, opts.probe.extraHex})
+			opts.probe.branched = opts.probe.branched || opts.probe.recovery != 0 || opts.probe.extraHex
+			opts.probe.recovery, opts.probe.extraHex = 0, false
+		}
+	}
+	if opts.probe != nil && head < len(queue) {
+		opts.probe.unsupported = true
+	}
+	return out, complete && (!opts.reportWorkLimits || head == len(queue))
+}
+
+// hexDecodes reports whether hex.DecodeString(s) would succeed: an even
+// length and only hex digits of either case.
+func hexDecodes(s string) bool {
+	if len(s)%2 != 0 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') && (c < 'A' || c > 'F') {
+			return false
+		}
+	}
+	return true
+}
+
+// decodeSeen is the set of texts a decode walk has admitted. Most walks admit
+// a few dozen views, so the first decodeSeenInline texts are kept inline and
+// scanned linearly, and a larger set moves to a map. Both forms give the same
+// answers.
+type decodeSeen struct {
+	inline [decodeSeenInline]string
+	n      int
+	large  map[string]struct{}
+}
+
+const decodeSeenInline = 24
+
+func newDecodeSeen(texts ...string) *decodeSeen {
+	seen := &decodeSeen{}
+	for _, text := range texts {
+		seen.add(text)
+	}
+	return seen
+}
+
+func (d *decodeSeen) has(text string) bool {
+	if d.large != nil {
+		_, ok := d.large[text]
+		return ok
+	}
+	for _, prior := range d.inline[:d.n] {
+		if prior == text {
+			return true
+		}
+	}
+	return false
+}
+
+func (d *decodeSeen) add(text string) {
+	if d.has(text) {
+		return
+	}
+	if d.large == nil && d.n < len(d.inline) {
+		d.inline[d.n] = text
+		d.n++
+		return
+	}
+	if d.large == nil {
+		d.large = make(map[string]struct{}, 2*len(d.inline))
+		for _, prior := range d.inline[:d.n] {
+			d.large[prior] = struct{}{}
+		}
+	}
+	d.large[text] = struct{}{}
+}
+
+// remove drops a text this walk admitted and then did not finish. add refuses
+// a text the set already holds, so this cannot drop an older entry.
+func (d *decodeSeen) remove(text string) {
+	if d.large != nil {
+		delete(d.large, text)
+		return
+	}
+	for i, prior := range d.inline[:d.n] {
+		if prior != text {
+			continue
+		}
+		d.n--
+		d.inline[i] = d.inline[d.n]
+		d.inline[d.n] = ""
+		return
+	}
+}
+
+// base32FoldedDecodePossible reports whether base32PrefixPossible accepts
+// normalize.ASCIIUpper(s) for either base32 alphabet. Every byte the fold
+// writes for a non-ASCII input byte is at least 0x80 and never 0xff, so the
+// first such byte rejects unless padding came first.
+func base32FoldedDecodePossible(s string) bool {
+	std, hex := true, true
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 0x80 {
+			return false
+		}
+		if c >= 'a' && c <= 'z' {
+			c -= 'a' - 'A'
+		}
+		if c == '=' {
+			return std || hex
+		}
+		if c == '\r' || c == '\n' {
+			continue
+		}
+		std = std && (c >= 'A' && c <= 'Z' || c >= '2' && c <= '7')
+		hex = hex && (c >= '0' && c <= '9' || c >= 'A' && c <= 'V')
+		if !std && !hex {
+			return false
+		}
+	}
+	return true
+}
+
+// normalizeFoldedBase32Token is normalizeFoldedToken for the base32 alphabet.
+func normalizeFoldedBase32Token(s string) string {
+	return normalizeFoldedToken(s, encodedTokenBase32)
+}
+
+// normalizeFoldedToken is normalizeEncodedToken(normalize.ASCIIUpper(s), kind)
+// without the folded copy, for the base32 kinds. The fold changes only ASCII
+// letters and writes bytes of at least 0x80 for every other byte, none of
+// which those alphabets keep, so the kept bytes are s's ASCII bytes folded. A
+// token that keeps every byte, too few or too many returns "". Keeping every
+// byte means the result would equal the fold itself, which callers already
+// hold as their first view.
+func normalizeFoldedToken(s string, kind encodedTokenKind) string {
+	table := &foldedEncodedTokenBytes[kind]
+	kept, complete := 0, true
+	for i := 0; i < len(s); i++ {
+		if table[s[i]] {
+			kept++
+		} else {
+			complete = false
+		}
+	}
+	if complete || kept < 4 || kept > maxReassembledTokenLen {
+		return ""
+	}
+	b := make([]byte, 0, kept)
+	for i := 0; i < len(s); i++ {
+		if table[s[i]] {
+			b = append(b, asciiUpperByte(s[i]))
+		}
+	}
+	return string(b)
+}
+
+func asciiUpperByte(c byte) byte {
+	if c >= 'a' && c <= 'z' {
+		return c - ('a' - 'A')
+	}
+	return c
+}
+
+// urlDLPTargets is shared by destination scans and URLs embedded in text.
+func urlDLPTargets(parsed *url.URL, decodes *decodingMemo) []dlpTarget {
+	// parsed.Path is already URL-decoded by Go's url.Parse.
+	// For query strings, iteratively decode to catch multi-layer encoding.
+	decodedQuery := IterativeDecode(parsed.RawQuery)
+
+	targets := []dlpTarget{
+		{parsed.Path, dlpViewLabel("url_path"), ""},
+		{decodedQuery, dlpViewLabel("url_query"), ""},
+	}
+	for _, target := range urlUserinfoDLPTargets(parsed, decodes) {
+		target.viewLabel = dlpViewLabel(target.viewLabel)
+		targets = append(targets, target)
+	}
+	fragmentTargets := urlFragmentDLPTargets(parsed, decodes)
+	for _, target := range fragmentTargets {
+		target.viewLabel = dlpViewLabel(target.viewLabel)
+		targets = append(targets, target)
+		if stripped := stripURLNoise(target.text); stripped != target.text {
+			targets = append(targets, dlpTarget{stripped, dlpViewLabel("url_noise_stripped"), target.text})
+		}
+	}
+
+	// Also check decoded query keys and values individually.
+	// Noise-strip each value to catch dot-separated keys (e.g. "s.k.-.a.n.t.-..." → "sk-ant-...").
+	// Try hex/base64/base32 decoding to catch encoded secrets
+	// (e.g. ?key=736b2d616e742d... is hex-encoded sk-ant-...).
+	var dnsQueryValues []string
+	for _, pair := range rawQuerySecurityPairs(parsed.RawQuery) {
+		key := pair.key
+		decodedKey := IterativeDecode(key)
+		if pair.hasValue && decodedKey == dnsQueryParam {
+			dnsQueryValues = append(dnsQueryValues, pair.value)
+		}
+		onceKey := normalize.QueryUnescapePartial(key)
+		targets = append(targets, dlpTarget{onceKey, dlpViewLabel("url_query_key"), ""})
+		targets = append(targets, queryValueDecodedTargetsWithDecodes(onceKey, decodes)...)
+		if decodedKey != key && key != onceKey {
+			targets = append(targets, queryValueDecodedTargetsWithDecodes(key, decodes)...)
+		}
+		if decodedKey != onceKey {
+			targets = append(targets, dlpTarget{decodedKey, dlpViewLabel("url_query_key"), ""})
+			targets = append(targets, queryValueDecodedTargetsWithDecodes(decodedKey, decodes)...)
+		}
+		if stripped := stripURLNoise(decodedKey); stripped != decodedKey {
+			targets = append(targets, dlpTarget{stripped, dlpViewLabel("url_noise_stripped"), decodedKey})
+		}
+		{
+			v := pair.value
+			once := normalize.QueryUnescapePartial(v)
+			targets = append(targets, dlpTarget{once, dlpViewLabel("url_query_value"), ""})
+			targets = append(targets, queryValueDecodedTargetsWithDecodes(once, decodes)...)
+			decoded := IterativeDecode(v)
+			if decoded != v && v != once {
+				targets = append(targets, queryValueDecodedTargetsWithDecodes(v, decodes)...)
+			}
+			if decoded != once {
+				targets = append(targets, dlpTarget{decoded, dlpViewLabel("url_query_value"), ""})
+				targets = append(targets, queryValueDecodedTargetsWithDecodes(decoded, decodes)...)
+			}
+			if stripped := stripURLNoise(decoded); stripped != decoded {
+				targets = append(targets, dlpTarget{stripped, dlpViewLabel("url_noise_stripped"), decoded})
+			}
+		}
+	}
+
+	// Also apply iterative decode to the escaped path for double-encoded path segments.
+	rawPath := parsed.RawPath
+	if rawPath == "" {
+		rawPath = parsed.EscapedPath()
+	}
+	formPath, percentPath := urlComponentDecodes(rawPath)
+	for _, decoded := range []dlpTarget{
+		{formPath, dlpViewLabel("url_path_decoded"), ""},
+		{percentPath, dlpViewLabel(spanViewLabel("percent_decoded", "url_path")), ""},
+	} {
+		if decoded.text != "" && decoded.text != parsed.Path {
+			targets = append(targets, decoded)
+		}
+	}
+
+	// Try hex/base64/base32 decoding on path segments to catch encoded secrets
+	// in URL paths (e.g. /73732d616e742d... is hex-encoded sk-ant-...).
+	// Recover the escaped spelling of each decoded segment before its walk.
+	pathSegments := urlPathDecodeSegments(parsed.Path, parsed.EscapedPath())
+	if decodes.keywordsActive() {
+		decodes.registerKeywordURLSegments(rawPath, append(pathSegments, parsed.Path))
+	}
+	for _, segment := range pathSegments {
+		if len(segment) >= 10 { // minimum viable encoded secret length
+			for _, d := range decodes.decode(segment, true) {
+				targets = append(targets, dlpTarget{d.text, dlpViewLabel(d.encoding), ""})
+			}
+		}
+	}
+
+	targets = appendHostnameDLPTargets(targets, parsed.Hostname(), decodes)
+
+	// Strip URL noise from path to catch secrets split by dots, slashes, and
+	// other separators (e.g., "/sk-ant-api03-AAAA.AAAA/AAAA" → "sk-ant-api03-AAAAAAAAAAAA").
+	// Covers both dot-split and encoded-slash attacks (%2f splitting path segments).
+	if stripped := stripURLNoise(parsed.Path); stripped != parsed.Path {
+		targets = append(targets, dlpTarget{stripped, dlpViewLabel("url_noise_stripped"), parsed.Path})
+	}
+
+	// Concatenate all query values in URL order to catch secrets split across
+	// query parameters (e.g. "?part1=sk-ant-api03-&part2=AAAA..." → "sk-ant-api03-AAAA...").
+	// Uses RawQuery to preserve parameter order (url.Values is a map with random iteration).
+	// Also noise-strip the concatenation to defeat inserted garbage params
+	// (e.g., "?part1=sk-ant-&mid=%20&part2=AAAA" → "sk-ant-AAAA...").
+	targets = appendQueryConcatTargets(targets, parsed.Path, parsed.RawQuery, decodes)
+	for _, dnsVal := range dnsQueryValues {
+		if msg, ok := parseDNSQueryValue(dnsVal); ok {
+			for _, text := range msg.dlpTexts() {
+				targets = append(targets, dlpTarget{text, dlpViewLabel("doh"), ""})
+				for _, d := range decodes.decode(text, true) {
+					targets = append(targets, dlpTarget{d.text, dlpViewLabel(d.encoding), ""})
+				}
+			}
+		}
+	}
+
+	// Coarse full-URL fallback runs after component targets so path/query spans
+	// keep their more precise view labels when both views match.
+	targets = append(targets, dlpTarget{parsed.String(), dlpViewLabel("url"), ""})
+
+	return appendHostnameCardTargets(targets, parsed.Hostname())
+}
+
+// Each syntax group has its own cache lock. Build independent filters only
+// after compiling all expressions, and join before assembling shared plans.
+func buildResponseFilters(primary, optional, folded []*compiledPattern, primaryGroup, optionalGroup, foldedGroup responseSyntaxGroup) (base, spaces, vowels *responsePreFilter) {
+	var wg sync.WaitGroup
+	if len(optional) > 0 {
+		wg.Go(func() { spaces = reusableResponsePreFilter(optional, optionalGroup) })
+	}
+	if len(folded) > 0 {
+		wg.Go(func() { vowels = reusableResponsePreFilter(folded, foldedGroup) })
+	}
+	if len(primary) > 0 {
+		base = reusableResponsePreFilter(primary, primaryGroup)
+	}
+	wg.Wait()
+	return base, spaces, vowels
 }

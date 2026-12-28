@@ -1,6 +1,8 @@
 # AGENTS.md - Pipelock Contributor Guide
 
-Pipelock is an agent firewall: a network and tool proxy that mediates AI-agent HTTP, WebSocket, and MCP traffic and scans it for secret exfiltration, prompt injection, SSRF, and tool poisoning. Direct egress controls are deployment guidance; binary-enforced coverage applies to mediated traffic. Configured MCP upstreams are an exception to private-address SSRF blocking: local/private servers are allowed, but cloud metadata endpoints remain blocked.
+Pipelock is an AI agent firewall. It checks traffic routed through it for secret leaks, blocked destinations and configured tool rules. It also checks for changed MCP tool definitions. Built-in wording rules are opt-in and can't detect prompt injection in general. Encrypted passthrough hides the body from inspection.
+
+On supported Linux systems, `pipelock contain` can restrict direct egress with a private network namespace, nftables and managed identities. Verify the live restrictions. Filesystem confinement requires separate configuration. Installing the proxy alone doesn't protect every process on the host.
 
 ## Quick Reference
 
@@ -8,7 +10,7 @@ Pipelock is an agent firewall: a network and tool proxy that mediates AI-agent H
 |------|-------|
 | Module | `github.com/luckyPipewrench/pipelock` |
 | Go | 1.26+; CI tests Go 1.26 and 1.27 |
-| License | Apache 2.0 core, ELv2 under `enterprise/` |
+| License | Apache 2.0 core; ELv2 under `enterprise/` and in `enterprise` build-tagged integration files |
 | Binary | Single Go binary; size varies by OS, build tags, and release flags |
 | Dependencies | See `go.mod`. Run `make stats` before citing the current direct-dependency count. |
 
@@ -20,10 +22,10 @@ The code-checked capability manifest is docs/security/capability-manifest.json. 
 
 | Capability | Access | Operator entry point | Platform or deployment qualifier |
 |---|---|---|---|
-| HTTP, WebSocket, and proxy mediation | Free | pipelock run | Applies only to traffic routed through Pipelock; direct agent egress needs containment or network policy. |
+| HTTP, WebSocket, and proxy mediation | Free | pipelock run | Applies only to traffic routed through Pipelock. The MCP child proxy uses cooperative environment settings. Direct agent egress needs containment or network policy. |
 | MCP proxy scanning | Free | pipelock mcp proxy | Applies only to MCP transports that run through the Pipelock proxy. |
 | Signed action receipts | Free | flight_recorder |  |
-| Host containment for agent processes | Free | pipelock contain | Kernel-enforced containment requires Linux, a private network namespace, nftables, and the managed identities. The recommended unprivileged systemd service emits signed pre-launch posture from a root signer that verifies its own managed namespace, live runtime mounts, and proxy doorway; contain run instead signs a host-side preflight and also emits a post-session workspace statement. Filesystem confinement is a separate containment.filesystem.mode setting. enforce hides the host filesystem with ProtectSystem=strict and ProtectHome=tmpfs and binds the agent home plus unexpired workspace grants. Every managed launch hides host /run and /dev/shm and binds only the namespace identity under /run; systemd may add its own read-only, empty mount-propagation directory at /run/systemd/incoming. Omitted or off otherwise retains host filesystem visibility. A process that can create a user namespace can remount, same-uid /proc stays visible, private /tmp is shared with the network-namespace anchor and its forwarders, and operator-written units are left unchanged. |
+| Host containment for agent processes | Free | pipelock contain | Kernel-enforced containment requires Linux, a private network namespace, nftables, and the managed identities. The recommended unprivileged systemd service emits signed pre-launch posture from a root signer that verifies its own managed namespace, live runtime mounts, and proxy doorway; contain run signs a host-side preflight and can emit a signed post-session workspace statement. It detects and reports Git and agent or editor control-path changes at session end with an independent observation budget. Read-write grants permit modifications. Use an isolated agent-owned clone and reviewed bundle transfer to protect the operator Git directory. Filesystem confinement is a separate containment.filesystem.mode setting. enforce hides the host filesystem with ProtectSystem=strict and ProtectHome=tmpfs and binds the agent home plus unexpired workspace grants. Every managed launch configures masks for host /run and /dev/shm and binds only the namespace identity under /run; systemd may add its own read-only, empty mount-propagation directory at /run/systemd/incoming. A visible service unit identity also permits exactly its root-owned, read-only tmpfs or ramfs credentials store under a private /run/credentials mask; only inspectable regular files and no nested mounts are accepted. Service-user-owned credential stores remain refused. The signer observes its own systemd-built twin mount namespace, so its runtime mount claim is a construction claim. The check detects a device that also appears in PID 1's mount table. It misses sharing visible only in another mount namespace, and a bind whose source was unmounted after binding. Omitted or off otherwise retains host filesystem visibility. A process that can create a user namespace can remount, same-uid /proc stays visible, private /tmp is shared with the network-namespace anchor and its forwarders, and operator-written units are left unchanged. |
 | Single-agent process sandbox | Free | pipelock sandbox | Kernel isolation requires Linux user namespaces. Without them, best-effort network isolation only sets HTTP(S)_PROXY; seccomp adds restrictions only on linux/amd64. Unix socket isolation uses Landlock ABI 9 for pathname sockets and ABI 6 for abstract sockets; older linux/amd64 kernels deny Unix socket creation and datagram socketpairs in the workload while retaining connected stream and sequenced-packet pairs and the proxy bridge. |
 | Cooperative command launch | Free | pipelock exec | Steers cooperative Unix and Windows clients through a running proxy; programs can ignore environment settings. Use contain or sandbox for operating-system enforcement. |
 | Global canary tokens | Free | canary_tokens |  |
@@ -56,7 +58,8 @@ The code-checked capability manifest is docs/security/capability-manifest.json. 
 make build          # Compile with version ldflags
 make test           # Run the OSS race suite as sequential CI-shaped shards
 make test-cover     # Write coverage.html
-make lint           # go vet + golangci-lint v2 + gofumpt check
+make lint           # Check linter version, run vet, lint, and test-stability checks
+make preflight      # Select checks by diff. Run heavy-package race tests separately.
 make bench          # Scanner and MCP benchmarks
 make fmt            # gofumpt via the pinned golangci-lint formatter
 make vet            # Static analysis
@@ -65,35 +68,32 @@ make docker         # Docker image
 make stats          # Canonical local stats for docs
 ```
 
-Before committing, run targeted tests with `-race` for changed packages and affected consumers in both build modes, plus lint for new issues. For example, for a change confined to `internal/gitprotect`:
-
-```bash
-go test -race -count=1 ./internal/gitprotect
-go test -race -count=1 -tags enterprise ./internal/gitprotect
-golangci-lint run --new-from-rev=HEAD ./...
-golangci-lint run --build-tags enterprise --new-from-rev=HEAD ./...
-```
-
-Choose the packages for your change; the example isn't a fixed test list. For workflow, script, or documentation changes, run the relevant policy checks instead of unrelated Go tests. Required CI checks must pass before merge. CI owns the full OSS and enterprise race suites on pushes to `main` and before releases; CI-policy pull requests also run the Go 1.27 race suites before merge.
-
-Optional full-repository validation:
-
-```bash
-make test
-make test-sharded-enterprise
-golangci-lint run ./...
-golangci-lint run --build-tags enterprise ./...
-```
+Follow the [pre-commit checklist](CONTRIBUTING.md#pre-commit-checklist) for both build modes. Race small packages as a whole. In the [heavy trees](scripts/ci_test_packages.py), use `-run` to select tests for the changed behavior, including concurrent paths. For documentation, run `make docs-check`. See [CI checks](CONTRIBUTING.md#ci-checks) for the difference between PR and main runs.
 
 ## Architecture
 
-Capability separation is part of the design: agent environments can hold secrets and route traffic through Pipelock; the proxy has network egress and does not store agent credentials. Pipelock reads local environment values for leak detection only.
+Capability separation limits the proxy's access to the agent's environment and files. Pipelock mediates network traffic and should run with only the access its configured functions need. When enabled, leak detection reads selected values from the proxy process environment and any configured `dlp.secrets_file`, retaining them in memory for matching. Treat the proxy process and those inputs as sensitive.
 
 Three proxy modes share the main listener:
 
-- **Fetch** (`/fetch?url=...`): fetches a URL, extracts text, and scans responses for injection.
+- **Fetch** (`/fetch?url=...`): fetches a URL, extracts text, and applies the wording rules that are on.
 - **Forward proxy** (`CONNECT` and absolute-URI): standard HTTP proxy mode; hostnames enter the scanner pipeline.
 - **WebSocket** (`/ws?url=...`): bidirectional frame scanning, header DLP, and fragment reassembly.
+
+### Package Roles And Area-To-Doc Map
+
+Read the owning document before changing a subsystem or inventing a new abstraction. Canonical domain vocabulary lives in [docs/glossary/GLOSSARY-MAP.md](docs/glossary/GLOSSARY-MAP.md).
+
+| Area | Owning packages | Authoritative doc |
+|------|-----------------|-------------------|
+| Proxy modes and transports | `internal/proxy/` | [docs/guides/transport-modes.md](docs/guides/transport-modes.md) |
+| Scanner pipeline and DLP | `internal/scanner/`, `internal/redact/` | [docs/security-assurance.md](docs/security-assurance.md), [docs/guides/redaction.md](docs/guides/redaction.md) |
+| MCP mediation and tool security | `internal/mcp/`, `internal/cli/runtime/mcp.go` | [docs/configuration.md](docs/configuration.md) |
+| Config schema and hot reload | `internal/config/schema.go`, `internal/config/reloadwarn.go` | [docs/configuration.md](docs/configuration.md) |
+| Kill switch and containment | `internal/killswitch/`, `internal/cli/contain/`, `internal/sandbox/` | [docs/security/capability-manifest.json](docs/security/capability-manifest.json), [docs/contain-cli.md](docs/contain-cli.md), [docs/guides/sandbox.md](docs/guides/sandbox.md) |
+| Receipts, flight recorder, and verifiers | `internal/recorder/`, `internal/receipt/`, `sdk/verifiers/`, `sdk/receipt-v3/` | [docs/evidence/README.md](docs/evidence/README.md), [docs/receipts/versioning.md](docs/receipts/versioning.md) |
+| Rule bundles and tiers | `internal/rules/` | [docs/rules.md](docs/rules.md) |
+| Conductor and enterprise surfaces | `enterprise/` | [docs/guides/conductor.md](docs/guides/conductor.md) |
 
 ### Scanner Pipeline
 
@@ -107,8 +107,8 @@ Three proxy modes share the main listener:
 6. Core SSRF literal-IP floor, including private and metadata IP literals
 7. SigV4 presigned-URL credential carve-out
 8. Core DLP immutable floor
-9. DLP (65 built-in credential patterns + checksum validators + env/file leak detection)
-10. Path entropy analysis (also runs query entropy; a final filename may discount one copy of its immediately preceding semantic version)
+9. DLP (74 built-in credential patterns + checksum validators + env/file leak detection)
+10. Path entropy analysis (also runs query entropy; final filenames may discount a repeated SemVer or score package versions separately)
 11. Subdomain entropy analysis
 12. Nested URL destinations in query parameters (allowlist, blocklist, SSRF on URL-shaped values)
 13. SSRF / DNS resolution for private IPs, metadata, and rebinding
@@ -141,15 +141,14 @@ Configured MCP upstream dialing uses the cloud metadata floor in `internal/mcp/u
 
 The kill switch controller in `internal/killswitch/killswitch.go` OR-composes seven activation sources: config, API, remote kill, stale bundle, uncertain Conductor apply, SIGUSR1, and sentinel file. Any active source denies traffic. Endpoint and IP exemptions apply only on the HTTP front door (`IsActiveHTTP`, `IsActiveForIP`); MCP, reverse-proxy and relay paths call `IsActive`/`IsActiveMCP` and ignore them, and IP allowlist exemptions do not apply during uncertain Conductor apply.
 
-Emission is non-blocking for webhook output through an async buffer; syslog is synchronous UDP. Event severity is defined by event type, while configuration controls emission thresholds.
+Webhook, syslog, and OTLP sinks queue events for asynchronous delivery without blocking on network output. Syslog supports UDP and TCP. Event severity is defined by event type, while configuration controls emission thresholds.
 
 ## Testing
 
-- Local tests: targeted `go test -race -count=1` in both build modes as above. Optional full race suites: `make test` (OSS) and `make test-sharded-enterprise` (enterprise).
-- Coverage target for new code: 95%, including error paths.
-- Test-count command: `go test -v ./... 2>&1 | grep -c -- '--- PASS:'`
+- Coverage target for new code: 95%, including error paths, where it adds meaningful behavioral or security checks; Codecov is an optional diagnostic check, not a required merge gate.
 - Synchronization uses channels or poll-with-deadline, not `time.Sleep`.
 - Network tests bind `:0` and read back the selected address; fixed ports are checked by `scripts/check-test-stability.sh`.
+- Never close a `:0` listener and keep using its address: the kernel can hand that port to the next listener. For an address that must be known before the bind, or must refuse connections, use `internal/testport`.
 - Security-sensitive boolean defaults need tests for omitted, YAML null/blank, explicit false, explicit true, reload with change, and reload without change.
 - Transport claims need coverage for each applicable surface: fetch, forward proxy, CONNECT, WebSocket, MCP stdio, MCP HTTP/SSE. Document transport-specific exceptions.
 - Hot-reload tests cover first load, first reload, unrelated reload, downgrade/revocation, stale cached state, and preservation of runtime security state.
@@ -165,34 +164,21 @@ prometheus.NewRegistry()              // metrics isolation per test
 net.ListenConfig{}.Listen(ctx, ...)   // free port binding
 ```
 
-## Linter Pitfalls
-
-| Linter | Rule | Fix |
-|--------|------|-----|
-| errorlint | `err == ErrFoo` | `errors.Is(err, ErrFoo)` |
-| staticcheck | QF1012 | `fmt.Fprintf(w, ...)` instead of `w.WriteString(fmt.Sprintf(...))` |
-| gosec | G101 | Build fake credentials at runtime from split strings |
-| errcheck | ignored error | `_ = fn()` or `_, _ = w.Write(b)` for intentional ignores |
-| errcheck | fmt output | `_, _ = fmt.Fprintf(w, ...)` for command output |
-| usestdlibvars | `"GET"` | `http.MethodGet` |
-| goconst | repeated string | Extract a named `const` |
-| gosec | G301 | `0o750` for directories |
-| gosec | G302/G306 | `0o600` for files |
-| gosec | G304 | `filepath.Clean(path)`; validate containment across trust boundaries |
-| noctx | bare listener | `net.ListenConfig{}.Listen(ctx, ...)` |
-| unparam | unused param | `_` prefix |
-| gofumpt | formatting | `make fmt` (uses the pinned formatter) |
-
 ## Non-Obvious Task Traps
 
 - Adding a DLP pattern touches URL tests (`scanner_test.go`), text tests (`text_dlp_test.go`), preset YAML in `configs/`, and docs if default counts change.
 - Transport or security behavior changes need parity tests across applicable surfaces and exploit-style regression cases.
 - Example config snippets are executable claims; render and validate Helm/YAML examples instead of prose-checking them.
 - Stateful security features need create, rotate, revoke, recover, and inspect/approve coverage.
+- Changing rule-bundle fields or a format version in `internal/rules` also changes the contract that `pipelock-rules` publishes; see [Bundle format contract](docs/rules.md#bundle-format-contract).
+- **Hit-every-surface check:** receipt format changes must stay in sync across `cmd/pipelock-verifier/`, Go, Python (`sdk/verifiers/python/`), Rust (`sdk/verifiers/rust/`), TypeScript (`sdk/verifiers/ts/`), WASM verifiers, and `docs/security/receipt-readers.json`; config schema changes must stay in sync across `internal/config/schema.go`, presets in `configs/`, and `docs/configuration.md`; capability changes must regenerate `docs/security/capability-manifest.json` and `AGENTS.md` (`go generate ./internal/capabilitymanifest`).
 
 ## Code Style
 
-- Format with gofumpt.
+- Run `make fmt` for the pinned formatter. See [the linter configuration](.golangci.yml) for checks and exceptions.
+- Use `errors.Is` for wrapped errors. Check return values and make intentional discards explicit.
+- Build fake credentials from split strings at runtime. Validate that untrusted paths stay within the intended directory, even after cleaning.
+- Follow [Code Style](CONTRIBUTING.md#code-style) for source license headers and the `make source-header-check` and `make docs-check` policy checks.
 - Wrap errors as `fmt.Errorf("context: %w", err)`.
 - Prefer table-driven tests with `t.Run`.
 - Avoid stuttered exported names.
@@ -205,10 +191,8 @@ net.ListenConfig{}.Listen(ctx, ...)   // free port binding
 
 ## CI And Releases
 
-Public CI includes test, lint, build, vulnerability scan, CodeQL, Pipelock self-scan, platform smoke tests, and release/hardening checks. Release tags (`v*`) run GoReleaser for binaries, container images, and package metadata.
-
-See [CONTRIBUTING.md](CONTRIBUTING.md) for the full contributor guide. PRs are squash-merged.
+Every change to `main` follows the [review standard](CONTRIBUTING.md#review-standard) and goes through the merge queue. [Stable releases and opt-in Previews](GOVERNANCE.md#releases) use separate workflows and signing keys.
 
 ## Security
 
-Report vulnerabilities through [GitHub Security Advisories](https://github.com/luckyPipewrench/pipelock/security/advisories), not public issues.
+Report vulnerabilities privately through [GitHub Security Advisories](https://github.com/pipelab-org/pipelock/security/advisories/new). See [SECURITY.md](SECURITY.md) for the reporting policy.

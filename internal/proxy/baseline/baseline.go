@@ -232,19 +232,20 @@ type Manager struct {
 
 var integrityHighWaterMu sync.Mutex
 
-// Deviation actions. "warn" is observational; "ask" (HITL) and "block" both
-// take a consequential action on a deviation, so they are enforcing.
+// Deviation actions. "warn" is observational; legacy "ask" (deprecated, fails
+// closed as "block") and "block" both take an enforcing action on a deviation.
 const (
 	deviationActionWarn  = appconfig.ActionWarn
 	deviationActionAsk   = appconfig.ActionAsk
 	deviationActionBlock = appconfig.ActionBlock
 )
 
-// enforces reports whether a deviation from a locked profile takes a
-// consequential action (ask=HITL, block=deny) rather than only observing
-// (warn). Under enforcement, a persisted profile that exists but cannot be
-// read or parsed must fail closed at load: silently skipping it would erase
-// active enforcement for that agent on the next restart (fail-open).
+// enforces reports whether a deviation from a locked profile takes an
+// enforcing action (block or legacy ask, which fails closed as block) rather
+// than only observing (warn). Under enforcement, a persisted profile that
+// exists but cannot be read or parsed must fail closed at load: silently
+// skipping it would erase active enforcement for that agent on the next
+// restart (fail-open).
 func (c Config) enforces() bool {
 	return c.DeviationAction == deviationActionAsk || c.DeviationAction == deviationActionBlock
 }
@@ -987,7 +988,7 @@ func (m *Manager) readIntegrityHighWater(key []byte) (uint64, string, bool, erro
 		return 0, "", false, err
 	}
 	var state integrityHighWaterState
-	if err := jsonscan.RejectDuplicateKeys(data); err != nil {
+	if err := jsonscan.RejectNonCanonicalFields(data, &state); err != nil {
 		return 0, "", false, fmt.Errorf("parse baseline integrity generation high-water: %w", err)
 	}
 	if err := json.Unmarshal(data, &state); err != nil {
@@ -1493,7 +1494,7 @@ func verifyIntegrityManifest(data, key []byte) (integrityManifest, error) {
 }
 
 func verifyIntegrityManifestWithHMAC(data, key []byte) (integrityManifest, string, error) {
-	if err := jsonscan.RejectDuplicateKeys(data); err != nil {
+	if err := jsonscan.RejectNonCanonicalFields(data, new(integrityManifestFile)); err != nil {
 		return integrityManifest{}, "", fmt.Errorf("decoding integrity manifest: %w", err)
 	}
 	var file integrityManifestFile
@@ -1724,7 +1725,7 @@ func (m *Manager) verifyPersistedProfileIntegrity(agentKey string) error {
 			return fmt.Errorf("pending baseline profile %q hash mismatch against integrity manifest", agentKey)
 		}
 		var profile Profile
-		if err := jsonscan.RejectDuplicateKeys(data); err != nil {
+		if err := jsonscan.RejectNonCanonicalFields(data, &profile); err != nil {
 			return fmt.Errorf("parsing pending baseline profile %q required by integrity manifest: %w", agentKey, err)
 		}
 		if err := json.Unmarshal(data, &profile); err != nil {
@@ -1818,7 +1819,7 @@ func (m *Manager) verifyPersistedIntegrity(entries []os.DirEntry) (map[string]Pr
 			return nil, m.logIntegrityVerificationFailure("hash_mismatch", err, "agent_key", expected.AgentKey, "generation", manifest.Generation)
 		}
 		var profile Profile
-		if err := jsonscan.RejectDuplicateKeys(data); err != nil {
+		if err := jsonscan.RejectNonCanonicalFields(data, &profile); err != nil {
 			err := fmt.Errorf("parsing integrity-bound baseline profile %q required by integrity manifest: %w", expected.AgentKey, err)
 			return nil, m.logIntegrityVerificationFailure("profile_parse_failed", err, "agent_key", expected.AgentKey, "generation", manifest.Generation)
 		}
@@ -1901,7 +1902,7 @@ func (m *Manager) loadProfiles() error {
 				continue
 			}
 
-			if err := jsonscan.RejectDuplicateKeys(data); err != nil {
+			if err := jsonscan.RejectNonCanonicalFields(data, &profile); err != nil {
 				if m.cfg.enforces() {
 					err := fmt.Errorf("parsing persisted baseline profile %q under enforcing deviation_action %q (refusing to start with an ambiguous profile; fix or restore the file): %w", entry.Name(), m.cfg.DeviationAction, err)
 					return m.logIntegrityVerificationFailure("profile_parse_failed", err, "profile", entry.Name())

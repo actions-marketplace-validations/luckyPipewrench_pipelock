@@ -16,9 +16,11 @@ import (
 
 func smallOptions(t *testing.T, binary string) options {
 	t.Helper()
+	out := t.TempDir()
+	retainOnFailure(t, out)
 	return options{
-		binary: binary, out: t.TempDir(), rules: rulesEmpty, requests: 40, warmup: 10, concurrency: 4,
-		chains: 1, seed: 1, window: 50 * time.Millisecond, shutdownTimeout: 20 * time.Second,
+		binary: binary, out: out, rules: rulesEmpty, requests: 40, warmup: 10, concurrency: 4,
+		chains: 1, seed: 1, window: 50 * time.Millisecond, readyTimeout: 10 * time.Second, requestTimeout: 30 * time.Second, shutdownTimeout: 20 * time.Second,
 	}
 }
 
@@ -46,11 +48,18 @@ func hasReason(reasons []string, substr string) bool {
 
 func TestShutdownFailureStillWritesResult(t *testing.T) {
 	opt := smallOptions(t, newFakePipelock(t, "shutdownfail"))
+	opt.readyTimeout = 30 * time.Second
 	res, err := runMode(context.Background(), opt, modeOff)
 	if err != nil {
 		t.Fatalf("runMode: %v", err)
 	}
 	got := readResult(t, filepath.Join(opt.out, modeOff))
+	if got.Inputs.RequestTimeoutSeconds != opt.requestTimeout.Seconds() {
+		t.Fatalf("recorded request timeout = %v, want %v", got.Inputs.RequestTimeoutSeconds, opt.requestTimeout.Seconds())
+	}
+	if got.Inputs.ReadyTimeoutSeconds != opt.readyTimeout.Seconds() {
+		t.Fatalf("recorded readiness timeout = %v, want %v", got.Inputs.ReadyTimeoutSeconds, opt.readyTimeout.Seconds())
+	}
 	if got.Integrity.Verdict != verdictFail || got.Integrity.Shutdown.Clean || !hasReason(got.Integrity.Reasons, "shutdown") {
 		t.Fatalf("integrity = %+v, want a failed verdict naming the shutdown", got.Integrity)
 	}
@@ -126,6 +135,9 @@ func TestCleanOffRunPassesBothVerdicts(t *testing.T) {
 	if got.Integrity.Verdict != verdictPass || got.Performance.Verdict != perfMeasured {
 		t.Fatalf("result = %+v", got)
 	}
+	if got.Inputs.Workload.Destinations != destinationsSingle || got.Inputs.Workload.DestinationPool != nil {
+		t.Fatalf("default destination workload changed: %+v", got.Inputs.Workload)
+	}
 	if got.Requests != 40 || got.WarmupRequests != 10 || got.Performance.Allowed+got.Performance.Blocked != 40 {
 		t.Fatalf("warmup must not count toward the measured requests: %+v", got.Performance)
 	}
@@ -161,6 +173,17 @@ func TestPerformanceFailureHasItsOwnExitCode(t *testing.T) {
 	}
 }
 
+func TestRunNonceIsDigits(t *testing.T) {
+	seen := map[string]bool{}
+	for range 64 {
+		nonce := newRunNonce()
+		if len(nonce) != 39 || strings.Trim(nonce, "0123456789") != "" || seen[nonce] {
+			t.Fatalf("nonce %q is not a fresh 39-digit ID", nonce)
+		}
+		seen[nonce] = true
+	}
+}
+
 func TestInterruptedRunFailsClosed(t *testing.T) {
 	opt := smallOptions(t, newFakePipelock(t, "ok"))
 	ctx, cancel := context.WithCancel(context.Background())
@@ -177,10 +200,13 @@ func TestInterruptedRunFailsClosed(t *testing.T) {
 // real proxy ----------------------------------------------------------------
 
 func TestRealRunHoldsIntegrity(t *testing.T) {
+	t.Parallel()
 	bin := realPipelock(t)
 	for _, chains := range []int{1, 2} {
 		for _, mode := range []string{modeOff, modeBest, modeRequired} {
 			t.Run(mode+"-chains-"+strconv.Itoa(chains), func(t *testing.T) {
+				t.Parallel()
+				limitRealProxy(t)
 				opt := smallOptions(t, bin)
 				opt.requests, opt.warmup, opt.concurrency, opt.chains = 100, 20, 8, chains
 				res, err := runMode(context.Background(), opt, mode)
@@ -241,9 +267,11 @@ func warmupBlocked(r *result) int {
 	return n
 }
 
-// The key must be readable in the receipts the real proxy writes, and the
-// credential that rides along with blocked requests must not be.
-func TestWorkloadKeySurvivesTheRealProxy(t *testing.T) {
+// The default workload signs only the destination. Request query content,
+// including the workload key and synthetic credential, must not survive.
+func TestDestinationOnlyReceiptsUseAggregateAccounting(t *testing.T) {
+	t.Parallel()
+	limitRealProxy(t)
 	bin := realPipelock(t)
 	opt := smallOptions(t, bin)
 	opt.requests, opt.warmup = 60, 10
@@ -266,23 +294,24 @@ func TestWorkloadKeySurvivesTheRealProxy(t *testing.T) {
 	evidence := text.String()
 	plan := newWorkload(opt.seed, opt.warmup, opt.requests)
 	plan.runNonce = strings.TrimPrefix(res.Inputs.Workload.Tag, plan.tag()+"-r")
-	for slot := range plan.total() {
-		if !strings.Contains(evidence, workloadKeyParam+"="+plan.key(slot)) {
-			t.Fatalf("key %s was not found in any receipt", plan.key(slot))
-		}
+	if strings.Contains(evidence, fakeToken) || strings.Contains(evidence, "wk="+plan.tag()) {
+		t.Fatal("request content reached the receipts")
 	}
-	if strings.Contains(evidence, fakeToken) {
-		t.Fatal("the synthetic credential reached the evidence files")
-	}
-	obs, err := scanRecorder(dir, plan, strings.SplitN(extractSinkHost(t, evidence), "/", 2)[0])
+	obs, err := scanRecorder(dir, plan, extractSinkHost(t, evidence))
 	if err != nil {
 		t.Fatal(err)
 	}
+	if obs.aggregate == nil || res.Integrity.ReceiptAttribution != "aggregate" || res.Integrity.Verdict != verdictPass {
+		t.Fatalf("aggregate attribution unavailable: %+v", res.Integrity)
+	}
+	var expected [kindCount]int
 	for slot := range plan.total() {
-		want := expectedFor(modeBest, plan.blocked(slot))
-		if obs.slots[slot].counts != want {
-			t.Fatalf("slot %d (%s): receipts %v, want %v", slot, plan.key(slot), obs.slots[slot].counts, want)
+		for kind, n := range expectedFor(modeBest, plan.blocked(slot)) {
+			expected[kind] += int(n)
 		}
+	}
+	if obs.aggregate.counts != expected {
+		t.Fatalf("counts=%v want=%v", obs.aggregate.counts, expected)
 	}
 }
 
@@ -376,7 +405,7 @@ func TestHostileHomeBundlesDoNotLoad(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer controlProxy.cleanup()
-	if err := awaitProxy(controlCtx, addr, controlProxy); err != nil {
+	if err := awaitProxy(controlCtx, addr, controlProxy, 10*time.Second); err != nil {
 		t.Fatal(err)
 	}
 	_ = controlProxy.stop(5 * time.Second)
@@ -384,10 +413,15 @@ func TestHostileHomeBundlesDoNotLoad(t *testing.T) {
 	if !strings.Contains(string(control), "hostile-home-bundle") && !strings.Contains(string(control), "hostile-xdg-bundle") {
 		t.Fatalf("the control run did not see the hostile bundle, so the fixture proves nothing:\n%s", control)
 	}
+	if lines, err := bundleLogLines(filepath.Join(root, "proxy.log")); err != nil || len(lines) == 0 {
+		t.Fatalf("the bundle check missed the proxy's own report of the hostile bundle: lines=%v error=%v\n%s", lines, err, control)
+	}
 }
 
 // A --rules directory is loaded, is recorded file by file, and is not touched.
 func TestRulesDirectoryModeRecordsBundleHashes(t *testing.T) {
+	t.Parallel()
+	limitRealProxy(t)
 	bin := realPipelock(t)
 	src := filepath.Join(t.TempDir(), "rules")
 	bundle := filepath.Join(src, "stub-bundle")

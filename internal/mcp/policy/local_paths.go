@@ -8,12 +8,25 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net/url"
 	"os"
 	"os/user"
+	"path"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
+
+	"github.com/luckyPipewrench/pipelock/internal/normalize"
 )
+
+// File-valued tools use the same names and presentation aliases as the shipped
+// rules. Their arguments can contain filename whitespace; shell arguments must
+// keep their command parsing rather than acquiring cleaned command spellings.
+var pathValueToolName = regexp.MustCompile(`(?i)^(?:` + builtinToolNameAliasPrefix + `)?(?:` +
+	fileReadToolPattern + `|` + fileWriteToolPattern + `|` + fileMoveToolPattern + `|` +
+	fileCopyToolPattern + `|` + fileLinkToolPattern + `|` + filePatchToolPattern + `|` +
+	fileDeleteToolPattern + `|` + fileMetadataToolPattern + `)$`)
 
 // Tool policy matches the path text a caller submits. A filesystem backend
 // acts on the file that text resolves to, and the two differ whenever a link is
@@ -57,12 +70,13 @@ const (
 // reaches one of them, or lies under one of the directories, is also matched
 // under the protected spelling. Keep this list in step with
 // shellProfilePathPattern, sensitiveFilePathPattern, persistencePathPattern and
-// auditLogPathPattern and credentialWritePathPattern.
+// auditLogPathPattern, credentialWritePathPattern and agentControlPathPattern.
 var (
 	localProtectedHomePaths = []string{
 		".bashrc", ".bash_profile", ".profile", ".zshrc", ".zprofile", ".zshenv", ".bash_logout",
 		".ssh", ".ssh/authorized_keys", ".ssh/config", ".ssh/rc", ".aws/credentials", ".aws/config", ".netrc", ".env", ".kube/config", ".docker/config.json",
 		".config/systemd/user", "Library/LaunchAgents",
+		".claude/settings.json", ".claude/settings.local.json", ".claude/hooks", ".mcp.json", ".cursor/mcp.json", ".gemini/settings.json", ".codex/config.toml", ".config/opencode", ".envrc", ".git/hooks",
 	}
 	// localProtectedZshFiles are the zsh startup files shellProfilePathPattern
 	// names, looked up under ZDOTDIR when it relocates them.
@@ -84,6 +98,8 @@ type localPathIdentity struct {
 	homes []string
 	// zdotdir is where zsh reads its startup files when ZDOTDIR is set.
 	zdotdir string
+	// claudeDirs includes the inherited profile and any recorded at setup.
+	claudeDirs []string
 	// bases are the directories a relative value may be resolved against:
 	// Pipelock's own working directory and each directory the writer is known
 	// to resolve relative names in.
@@ -101,8 +117,21 @@ func (pc *Config) EnableLocalPathIdentity(bases ...string) {
 	}
 	cwd, _ := os.Getwd()
 	pc.localPaths = newLocalPathIdentity(CredentialHomes(nil), append([]string{cwd}, bases...)...)
+	pc.AddClaudeConfigDir(os.Getenv("CLAUDE_CONFIG_DIR"))
 	if zdotdir := os.Getenv("ZDOTDIR"); filepath.IsAbs(zdotdir) {
 		pc.localPaths.zdotdir = filepath.Clean(zdotdir)
+	}
+}
+
+// AddClaudeConfigDir includes a hook's installation directory in local
+// control-file checks. Call before sharing the policy.
+func (pc *Config) AddClaudeConfigDir(dir string) {
+	if pc == nil || pc.localPaths == nil || !filepath.IsAbs(dir) {
+		return
+	}
+	dir = filepath.Clean(dir)
+	if !slices.Contains(pc.localPaths.claudeDirs, dir) {
+		pc.localPaths.claudeDirs = append(pc.localPaths.claudeDirs, dir)
 	}
 }
 
@@ -200,14 +229,15 @@ type localProtectedCandidate struct {
 // resolved paths and the protected spelling of any protected location they
 // reach. It returns values unchanged when nothing new is found.
 func (l *localPathIdentity) expand(values []string) []string {
-	out, _ := l.expandNoted(values)
+	out, _ := l.expandNoted(values, true)
 	return out
 }
 
 // expandNoted is expand plus the operator-facing notes for every protected
 // directory whose hard-link walk was inconclusive, so a block caused by the
 // fail-closed rule can say so instead of showing only the rule it matched.
-func (l *localPathIdentity) expandNoted(values []string) ([]string, []string) {
+func (l *localPathIdentity) expandNoted(values []string, pathValues bool) ([]string, []string) {
+	values = withPathSpellings(values, pathValues)
 	if l == nil || len(values) == 0 {
 		return values, nil
 	}
@@ -227,6 +257,35 @@ func (l *localPathIdentity) expandNoted(values []string) ([]string, []string) {
 		seen[s] = struct{}{}
 		extra = append(extra, s)
 	}
+	// Resolve the profile on each decision. A new hooks tree or settings
+	// file has no identity yet, but its parent directory already does.
+	profiles := l.claudeDirs
+	for _, dir := range l.claudeDirs {
+		if resolved, ok := resolveLocalPath(dir); ok && !slices.Contains(profiles, resolved) {
+			profiles = append(slices.Clip(profiles), resolved)
+		}
+	}
+	addClaudeAlias := func(name string) {
+		for _, dir := range profiles {
+			rel := claudeProfileRelative(dir, name)
+			// Match the built-in rule's case folding even before the file
+			// exists. Keep the original spelling for configured rules.
+			first, _, _ := strings.Cut(rel, "/")
+			if strings.EqualFold(rel, "settings.json") || strings.EqualFold(rel, "settings.local.json") || strings.EqualFold(first, "hooks") {
+				add(".claude/" + rel)
+			}
+		}
+	}
+	profileBase := func(name string) bool {
+		for _, dir := range profiles {
+			rel := claudeProfileRelative(dir, name)
+			first, _, _ := strings.Cut(rel, "/")
+			if rel == "." || strings.EqualFold(first, "hooks") {
+				return true
+			}
+		}
+		return false
+	}
 	loadCandidates := func() []localProtectedCandidate {
 		if !candidatesLoaded {
 			candidates = l.protectedCandidates()
@@ -242,17 +301,23 @@ func (l *localPathIdentity) expandNoted(values []string) ([]string, []string) {
 			protectedBases = make(map[string]bool, len(l.bases))
 			for _, b := range l.bases {
 				resolved, ok := resolveLocalPath(b)
-				protectedBases[b] = ok && len(protectedAliases(resolved, loadCandidates(), links)) > 0
+				protectedBases[b] = profileBase(b) ||
+					ok && (profileBase(resolved) || len(protectedAliases(resolved, loadCandidates(), links)) > 0)
 			}
 		}
 		return protectedBases[base]
 	}
 	for _, value := range values {
 		for _, path := range l.paths(value, baseIsProtected) {
+			if len(profiles) != 0 {
+				addClaudeAlias(filepath.Clean(path))
+			}
 			for _, resolved := range resolveLocalPathViews(path) {
+				addClaudeAlias(resolved)
 				add(resolved)
 				for _, alias := range protectedAliases(resolved, loadCandidates(), links) {
 					add(alias)
+					addClaudeAlias(alias)
 				}
 			}
 		}
@@ -264,13 +329,96 @@ func (l *localPathIdentity) expandNoted(values []string) ([]string, []string) {
 	return append(out, extra...), links.notes
 }
 
+// resolvesToPlainFile reports whether value names at least one existing local
+// file, and every candidate path it may name (both raw and lexically cleaned)
+// either does not exist or is a regular file (not a symlink) with no other hard
+// link. Any inspection error other than fs.ErrNotExist (such as EACCES or
+// ELOOP) fails closed. So does a spelling some readers expand into a different
+// path. It is false on a nil receiver.
+func (l *localPathIdentity) resolvesToPlainFile(value string) bool {
+	if l == nil {
+		return false
+	}
+	found := false
+	for _, spelling := range withPathSpellings([]string{value}, true) {
+		paths := l.paths(spelling, func(string) bool { return false })
+		if len(paths) > 0 && readersMayExpand(spelling) {
+			return false
+		}
+		if strings.HasPrefix(spelling, "~/") {
+			// A reader that does not expand ~ opens a directory of that name.
+			for _, base := range l.bases {
+				paths = append(paths, base+string(filepath.Separator)+spelling)
+			}
+		}
+		for _, path := range paths {
+			candidates := []string{path}
+			if cleaned := filepath.Clean(path); cleaned != path {
+				candidates = append(candidates, cleaned)
+			}
+			for _, candidate := range candidates {
+				linfo, err := os.Lstat(candidate)
+				if errors.Is(err, fs.ErrNotExist) {
+					continue
+				}
+				if err != nil || !linfo.Mode().IsRegular() || linkCountKnown && mayHaveOtherLinks(linfo) {
+					return false
+				}
+				info, err := os.Stat(candidate)
+				if err != nil || !info.Mode().IsRegular() || linkCountKnown && mayHaveOtherLinks(info) {
+					return false
+				}
+				found = true
+			}
+		}
+	}
+	return found
+}
+
+// readersMayExpand reports whether a reader could turn path into the name of a
+// file other than the literal one: a glob, brace, variable or percent escape,
+// or another user's home. A leading ~/ is not included because both of its
+// readings can be checked.
+func readersMayExpand(path string) bool {
+	return strings.ContainsAny(path, "*?[{$%`") ||
+		strings.HasPrefix(path, "~") && !strings.HasPrefix(path, "~/")
+}
+
+// claudeProfileRelative takes clean absolute paths. A new file may not
+// exist yet, so check the profile directory itself for a case variant.
+// Different directories named Profile and PROFILE must stay distinct.
+func claudeProfileRelative(dir, name string) string {
+	if rel, err := filepath.Rel(dir, name); err == nil && filepath.IsLocal(rel) {
+		return filepath.ToSlash(rel)
+	}
+	prefix, rest := name, "."
+	for i, c := range name {
+		if c == filepath.Separator && strings.EqualFold(dir, name[:i]) {
+			prefix, rest = name[:i], name[i+1:]
+			break
+		}
+	}
+	if !strings.EqualFold(dir, prefix) {
+		return ""
+	}
+	a, err := os.Stat(dir)
+	if err != nil {
+		return ""
+	}
+	b, err := os.Stat(prefix)
+	if err != nil || !os.SameFile(a, b) {
+		return ""
+	}
+	return filepath.ToSlash(rest)
+}
+
 // paths returns the absolute spellings value may name, or none when it is not
 // shaped like a filesystem path (command text, URLs, multi-line content). The
 // spellings are not cleaned: `..` after a symlinked directory means something
 // different to the kernel than to a lexical cleaner, and both are resolved.
 func (l *localPathIdentity) paths(value string, baseIsProtected func(string) bool) []string {
 	if value == "" || len(value) > localPathMaxLen || strings.ContainsAny(value, "\x00\n\r") ||
-		strings.Contains(value, "://") {
+		normalize.HasHierarchicalScheme(value) {
 		return nil
 	}
 	switch {
@@ -284,16 +432,17 @@ func (l *localPathIdentity) paths(value string, baseIsProtected func(string) boo
 		return []string{value}
 	}
 	// A bare word is far more often content than a file name, so it counts only
-	// where it names something that exists, or where its base is itself a
-	// protected location and any name there is protected. A relative value with
-	// a separator counts under every base, so a new file under a linked
-	// directory is still resolved.
+	// where it does not report fs.ErrNotExist, or where its base is itself a
+	// protected location and any name there is protected. Non-ErrNotExist errors
+	// (such as EACCES) remain in the candidate list so callers can fail closed.
+	// A relative value with a separator counts under every base, so a new file
+	// under a linked directory is still resolved.
 	bare := !strings.ContainsAny(value, "/"+string(filepath.Separator))
 	var out []string
 	for _, base := range l.bases {
 		joined := base + string(filepath.Separator) + value
 		if bare {
-			if _, err := os.Lstat(joined); err != nil && !baseIsProtected(base) {
+			if _, err := os.Lstat(joined); errors.Is(err, fs.ErrNotExist) && !baseIsProtected(base) {
 				continue
 			}
 		}
@@ -423,6 +572,11 @@ func (l *localPathIdentity) protectedCandidates() []localProtectedCandidate {
 	for _, home := range l.homes {
 		for _, rel := range localProtectedHomePaths {
 			paths = append(paths, filepath.Join(home, rel))
+		}
+	}
+	for _, dir := range l.claudeDirs {
+		for _, name := range []string{"settings.json", "settings.local.json", "hooks"} {
+			paths = append(paths, filepath.Join(dir, name))
 		}
 	}
 	if l.zdotdir != "" {
@@ -728,4 +882,255 @@ func withPatchPrefixStripped(targets []string) []string {
 		}
 	}
 	return out
+}
+
+// withPathSpellings adds the spellings a file backend acts on when they differ
+// from the submitted text and need no access to the backend's filesystem: the
+// path of a file URI, percent-decoded as URI readers decode it (a malformed
+// escape is kept verbatim while every valid escape around it is decoded, with
+// one further bounded decode when a doubly-encoded escape remains), and the
+// lexically cleaned form of a path that carries a parent segment or a
+// backslash separator, which many servers compute before opening the file and
+// which needs no intermediate directory to exist. A backslash counts as a
+// separator for the cleaned form. It runs with or without local path identity,
+// so a remote upstream gets the same view. File URI views also include WHATWG
+// input preprocessing. Spaces and tabs in literal paths are kept as filename
+// characters. The added strings join the submitted ones; nothing is replaced.
+func withPathSpellings(values []string, pathValues bool) []string {
+	var extra []string
+	seen := make(map[string]struct{}, len(values))
+	for _, v := range values {
+		seen[v] = struct{}{}
+	}
+	add := func(s string) {
+		if s == "" {
+			return
+		}
+		if _, ok := seen[s]; ok {
+			return
+		}
+		seen[s] = struct{}{}
+		extra = append(extra, s)
+	}
+	// addPath adds a path's cleaned views, and when it still carries a percent
+	// escape, one further bounded decode so a doubly-encoded segment resolves
+	// the way a decoding reader would see it.
+	addPath := func(p string) {
+		add(p)
+		addCleaned(p, add)
+		if windowsLooking(p) || !interiorBlank(p) {
+			if w, ok := windowsNameForm(p); ok {
+				add(w)
+			}
+		}
+		if d, ok := decodeOnce(p); ok {
+			add(d)
+			addCleaned(d, add)
+		}
+	}
+	for _, v := range values {
+		if v == "" || len(v) > localPathMaxLen {
+			continue
+		}
+		uri := normalize.URLInput(v)
+		if isFileURI(uri) {
+			// Retain both readers' meanings: literal whitespace may be part of
+			// a filename for net/url, while a WHATWG reader preprocesses it.
+			for _, spelling := range []string{v, uri} {
+				if p, ok := fileURIPath(spelling); ok {
+					addPath(p)
+				} else if raw, ok := fileURIRemainder(spelling); ok {
+					// URL file readers exclude literal query/fragment delimiters;
+					// escaped delimiters remain filename bytes after decoding.
+					if i := strings.IndexAny(raw, "?#"); i >= 0 {
+						raw = raw[:i]
+					}
+					// Lenient readers keep malformed escapes and decode valid
+					// escapes around them before resolving parent segments.
+					addCleaned(raw, add)
+					decoded := normalize.PercentUnescapePartial(raw)
+					addPath(decoded)
+					// With no base URL, WHATWG file state roots an opaque
+					// spelling such as file:etc/shadow at the filesystem root.
+					// Keep the relative reading too for other file URI readers.
+					if !strings.HasPrefix(decoded, "/") && !strings.HasPrefix(decoded, `\`) {
+						addPath("/" + decoded)
+					}
+				}
+			}
+			continue
+		}
+		if strings.ContainsAny(v, "\x00\n\r") || normalize.HasHierarchicalScheme(v) ||
+			(!pathValues && strings.ContainsAny(v, " \t")) {
+			continue
+		}
+		if hasParentSegment(v) || strings.Contains(v, `\`) {
+			addCleaned(v, add)
+		}
+		if windowsLooking(v) || pathValues && !interiorBlank(v) {
+			if w, ok := windowsNameForm(v); ok {
+				add(w)
+			}
+		}
+	}
+	if len(extra) == 0 {
+		return values
+	}
+	return append(append([]string(nil), values...), extra...)
+}
+
+// addCleaned adds the lexically cleaned form of p. A backend that treats a
+// backslash as a separator cleans a different path than path.Clean, which
+// only knows the slash, so when p has a backslash the form with each backslash
+// read as a slash is cleaned and added as well.
+func addCleaned(p string, add func(string)) {
+	add(path.Clean(p))
+	if strings.Contains(p, `\`) {
+		add(path.Clean(strings.ReplaceAll(p, `\`, "/")))
+	}
+}
+
+// windowsLooking reports a value spelled like a Windows path: it holds a
+// backslash, starts with a drive ("C:"), or has a ":" after a name, as a
+// stream suffix does. Other values keep their own spellings only, so command
+// text and ordinary words are not read as Windows names.
+func windowsLooking(v string) bool {
+	if strings.Contains(v, `\`) {
+		return true
+	}
+	if len(v) >= 2 && v[1] == ':' && (v[0]|0x20 >= 'a' && v[0]|0x20 <= 'z') {
+		return true
+	}
+	j := strings.IndexByte(v, ':')
+	return j > 0 && v[j-1] != '/'
+}
+
+// interiorBlank reports a value with a blank inside a path part, before
+// other text, as command text has ("rm -rf /tmp/x"). Such a value is not read
+// as a Windows name; a blank only at the end of a part (".git /hooks") is.
+func interiorBlank(v string) bool {
+	for _, part := range strings.Split(strings.ReplaceAll(v, `\`, "/"), "/") {
+		if strings.ContainsAny(strings.TrimRight(part, ". "), " \t") {
+			return true
+		}
+	}
+	return false
+}
+
+// windowsNameForm returns p as Windows resolves its names: each part loses a
+// ":stream" suffix and trailing dots and spaces, so ".envrc.", ".envrc::$DATA"
+// and ".claude. \settings.json" name ".envrc" and ".claude/settings.json".
+// A drive part such as "C:" and the "." and ".." parts are kept. ok is false
+// when no part changes.
+func windowsNameForm(p string) (string, bool) {
+	parts := strings.Split(strings.ReplaceAll(p, `\`, "/"), "/")
+	changed := false
+	for i, part := range parts {
+		if part == "" || part == "." || part == ".." {
+			continue
+		}
+		drive := ""
+		if i == 0 && len(part) >= 2 && part[1] == ':' && (part[0]|0x20 >= 'a' && part[0]|0x20 <= 'z') {
+			// A drive, absolute ("C:") or drive-relative ("C:.claude"): only
+			// the name after it is resolved.
+			drive, part = part[:2], part[2:]
+			if part == "" {
+				continue
+			}
+		}
+		name := part
+		if j := strings.IndexByte(name, ':'); j > 0 {
+			name = name[:j]
+		}
+		name = strings.TrimRight(name, ". ")
+		if name == "" {
+			continue
+		}
+		if drive != "" {
+			// A drive-relative name ("C:.claude") is relative to that
+			// drive's current directory: read it without the drive.
+			parts[i] = name
+			changed = true
+			continue
+		}
+		if name == part {
+			continue
+		}
+		parts[i] = name
+		changed = true
+	}
+	if !changed {
+		return "", false
+	}
+	return path.Clean(strings.Join(parts, "/")), true
+}
+
+// decodeOnce returns one further percent-decode of p, but only when p still
+// holds a percent escape and the decode changes it, so a doubly-encoded path a
+// reader decodes a second time is matched without an unbounded decode loop. A
+// malformed escape is kept verbatim and every valid escape is still decoded,
+// as a lenient reader does, so one bad escape cannot hide a valid one.
+func decodeOnce(p string) (string, bool) {
+	if !strings.Contains(p, "%") {
+		return "", false
+	}
+	d := normalize.PercentUnescapePartial(p)
+	if d == p {
+		return "", false
+	}
+	return d, true
+}
+
+// isFileURI reports whether v begins with the file: scheme.
+func isFileURI(v string) bool {
+	return len(v) >= len("file:") && strings.EqualFold(v[:len("file:")], "file:")
+}
+
+// fileURIPath returns the decoded path of a file URI.
+func fileURIPath(v string) (string, bool) {
+	if !isFileURI(v) {
+		return "", false
+	}
+	u, err := url.Parse(v)
+	if err != nil || u.Path == "" {
+		return "", false
+	}
+	return u.Path, true
+}
+
+// fileURIRemainder strips the file: scheme and any // authority from a file
+// URI whose path url.Parse could not extract, returning the best-effort raw
+// path so later cleaning still sees a parent segment or backslash left in it.
+// The authority ends at the first slash or backslash, as in the WHATWG URL
+// file host state, so a backslash-separated path after "//" keeps its view.
+func fileURIRemainder(v string) (string, bool) {
+	if !isFileURI(v) {
+		return "", false
+	}
+	if _, ok := fileURIPath(v); ok {
+		return "", false
+	}
+	rest := v[len("file:"):]
+	if strings.HasPrefix(rest, "//") {
+		rest = rest[2:]
+		if i := strings.IndexAny(rest, `/\`); i >= 0 {
+			rest = rest[i:]
+		} else {
+			rest = ""
+		}
+	}
+	if rest == "" {
+		return "", false
+	}
+	return rest, true
+}
+
+// hasParentSegment reports whether v has a ".." path segment.
+func hasParentSegment(v string) bool {
+	for _, seg := range strings.FieldsFunc(v, func(r rune) bool { return r == '/' || r == '\\' }) {
+		if seg == ".." {
+			return true
+		}
+	}
+	return false
 }

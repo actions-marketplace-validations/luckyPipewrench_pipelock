@@ -16,6 +16,7 @@ import (
 
 	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/extract"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
@@ -49,7 +50,7 @@ func TestProxyA2ADepthParity(t *testing.T) {
 							responseBody = "data: " + body + "\n\n"
 						}
 						var hits atomic.Int32
-						cfg := config.Defaults()
+						cfg := configtest.Defaults()
 						cfg.Internal = nil
 						cfg.A2AScanning.Enabled = true
 						cfg.A2AScanning.Action = config.ActionBlock
@@ -57,7 +58,7 @@ func TestProxyA2ADepthParity(t *testing.T) {
 						cfg.ResponseScanning.Enabled = false
 						w := httptest.NewRecorder()
 						if transport == "forward" {
-							upstream := newIPv4Server(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+							upstream := newForwardA2ATestBackend(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 								hits.Add(1)
 								w.Header().Set("Content-Type", contentType)
 								_, _ = io.WriteString(w, responseBody)

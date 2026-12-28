@@ -48,14 +48,15 @@ func referenceForDLPSeparateMaps(s string) string {
 	s = referenceDLPControlStrip(s)
 	s = referenceExoticWhitespaceStrip(s)
 	s = norm.NFKC.String(s)
-	s = referenceConfusableToASCII(s)
+	s = referenceDLPControlStrip(s)
 	s = norm.NFD.String(s)
-	return strings.Map(func(r rune) rune {
+	s = strings.Map(func(r rune) rune {
 		if unicode.Is(unicode.Mn, r) {
 			return -1
 		}
 		return r
 	}, s)
+	return referenceConfusableToASCII(s)
 }
 
 func TestDLPFusedMapsReferenceParity(t *testing.T) {

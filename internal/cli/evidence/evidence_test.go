@@ -24,11 +24,15 @@ import (
 	"testing"
 	"time"
 
+	"github.com/luckyPipewrench/pipelock/internal/cliutil"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/coveragecert"
+	"github.com/luckyPipewrench/pipelock/internal/evidence/endproof"
+	"github.com/luckyPipewrench/pipelock/internal/evidence/receiptinput"
 	"github.com/luckyPipewrench/pipelock/internal/evidenceview"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
 	"github.com/luckyPipewrench/pipelock/internal/recorder"
+	"github.com/luckyPipewrench/pipelock/internal/testwait"
 )
 
 const (
@@ -272,6 +276,14 @@ func TestViewCmd_SingleSession_RendersHTML(t *testing.T) {
 	}
 
 	html := stdout.String()
+	for _, want := range []string{
+		"<th>Overall verdict</th>", "<td>https://api.vendor.example</td>",
+		`href="#decision-1"`, `id="decision-1"`, "Overall verdict: block", "Action ID",
+	} {
+		if !strings.Contains(html, want) {
+			t.Errorf("missing receipt lookup text %q", want)
+		}
+	}
 	// Must contain the four bounded scorecard line labels.
 	for _, label := range []string{"Authentic", "Untampered", "Anchored", "Completeness"} {
 		if !strings.Contains(html, label) {
@@ -330,7 +342,9 @@ func TestViewCmd_NonexistentSession_Errors(t *testing.T) {
 func TestViewCmd_MultiSession_OnlySelectedAgent(t *testing.T) {
 	t.Parallel()
 	_, priv := genKey(t)
-	dir := emitMultiSessionDir(t, priv)
+	dir := t.TempDir()
+	writeEvidenceSessionWithTarget(t, dir, priv, "bravo", testActorBravo, "https://api.vendor.example/"+testBravoTargetSecret, 2)
+	writeEvidenceSession(t, dir, priv, "alpha", testActorAlpha, 3)
 
 	var stdout, stderr bytes.Buffer
 	cmd := Cmd()
@@ -354,7 +368,6 @@ func TestViewCmd_MultiSession_OnlySelectedAgent(t *testing.T) {
 	}
 
 	// The rendered HTML must NOT contain the other agent's actor.
-	// "alpha" sorts first, so its actor (agent-alpha) is picked.
 	sessions, err := recorder.ListSessions(dir)
 	if err != nil {
 		t.Fatalf("ListSessions: %v", err)
@@ -362,7 +375,10 @@ func TestViewCmd_MultiSession_OnlySelectedAgent(t *testing.T) {
 	if len(sessions) < 2 {
 		t.Fatalf("expected 2 sessions, got %d", len(sessions))
 	}
-	// "alpha" < "bravo" alphabetically, so sessions[0]="alpha" is rendered.
+	// "alpha" has the latest request and is the only session rendered.
+	if !strings.Contains(html, testActorAlpha) {
+		t.Fatalf("report is missing selected agent %q", testActorAlpha)
+	}
 	// agent-bravo (the other actor) must NOT appear in the HTML.
 	if strings.Contains(html, testActorBravo) {
 		t.Errorf("output should NOT contain non-selected agent %q", testActorBravo)
@@ -584,7 +600,7 @@ func TestServeCmd_NoLicenseRequired(t *testing.T) {
 	var listenLine string
 	select {
 	case listenLine = <-stdout.ch:
-	case <-time.After(5 * time.Second):
+	case <-time.After(testwait.Deadline(5 * time.Second)):
 		t.Fatalf("free serve did not bind without a license; output=%s", stdout.String())
 	}
 	endpoint := strings.TrimSpace(strings.TrimPrefix(listenLine, "pipelock evidence serve listening on "))
@@ -619,7 +635,7 @@ func TestServeCmd_NoLicenseRequired(t *testing.T) {
 		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("serve shutdown error = %v, want context canceled", err)
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(testwait.Deadline(5 * time.Second)):
 		t.Fatal("serve did not shut down after context cancellation")
 	}
 }
@@ -897,6 +913,29 @@ func TestExpireCmd_RetentionDisabledIsNoOp(t *testing.T) {
 	}
 }
 
+func TestExpireCmd_RefusesReceiptProfileDirectory(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	profile := filepath.Join(dir, "stream.receipt-v3.jsonl")
+	content := []byte("{\"kind\":\"example\"}\n")
+	if err := os.WriteFile(profile, content, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	cmd := Cmd()
+	cmd.SetOut(&buf)
+	cmd.SetErr(&buf)
+	cmd.SetArgs([]string{"expire", "--receipt-dir", dir, "--retention-days", "1"})
+	err := cmd.Execute()
+	if !errors.Is(err, receiptinput.ErrUnsupported) || !strings.Contains(err.Error(), "pipelock verify-receipt --chain") {
+		t.Fatalf("expire on a receipt-profile directory = %v, want the unsupported-format refusal with directory verifier guidance", err)
+	}
+	after, readErr := os.ReadFile(filepath.Clean(profile))
+	if readErr != nil || !bytes.Equal(after, content) {
+		t.Fatalf("receipt-profile file changed: %q, %v", after, readErr)
+	}
+}
+
 func writeExpireTestFile(t *testing.T, dir, name string) string {
 	t.Helper()
 	path := filepath.Join(dir, name)
@@ -983,28 +1022,32 @@ func TestViewCmd_NoLicenseRequired(t *testing.T) {
 
 func signTestCert(t *testing.T, pub ed25519.PublicKey, priv ed25519.PrivateKey) []byte {
 	t.Helper()
+	return signTestCertSession(t, pub, priv, coveragecert.SessionCoverage{
+		ID: "proxy.run.0123456789abcdef0123456789abcdef", ReceiptCount: 10,
+		ChainIntact: true, Anchored: "local", CompletenessStatus: "LIMITED", CompletenessReason: "bounded_closed",
+	})
+}
+
+func signTestCertSession(t *testing.T, pub ed25519.PublicKey, priv ed25519.PrivateKey, session coveragecert.SessionCoverage) []byte {
+	t.Helper()
 	now := time.Now().UTC()
+	intact, broken := 1, 0
+	var gaps uint64
+	if !session.ChainIntact {
+		intact, broken, gaps = 0, 1, 1
+	}
 	body := coveragecert.Body{
-		Schema:      coveragecert.Schema,
-		KeyPurpose:  coveragecert.KeyPurpose,
-		Agent:       "agent-alpha",
-		WindowStart: now.Add(-1 * time.Hour),
-		WindowEnd:   now,
-		Sessions: []coveragecert.SessionCoverage{
-			{
-				ID:                 "session-001",
-				ReceiptCount:       10,
-				ChainIntact:        true,
-				Anchored:           "local",
-				CompletenessStatus: "LIMITED",
-				CompletenessReason: "abnormal_end",
-			},
-		},
+		Schema:             coveragecert.Schema,
+		KeyPurpose:         coveragecert.KeyPurpose,
+		Agent:              "agent-alpha",
+		WindowStart:        now.Add(-1 * time.Hour),
+		WindowEnd:          now,
+		Sessions:           []coveragecert.SessionCoverage{session},
 		TotalReceipts:      10,
-		ChainGaps:          0,
+		ChainGaps:          gaps,
 		SessionsCovered:    1,
-		ChainsIntact:       1,
-		ChainsBroken:       0,
+		ChainsIntact:       intact,
+		ChainsBroken:       broken,
 		TrustedSignerKey:   hex.EncodeToString(pub),
 		Boundary:           coveragecert.DefaultBoundary(),
 		StandingExclusions: coveragecert.DefaultStandingExclusions(),
@@ -1113,6 +1156,47 @@ func TestVerifyCertCmd_UntrustedSigner_Reported(t *testing.T) {
 	out := stdout.String()
 	if !strings.Contains(out, "Signer: NOT TRUSTED") {
 		t.Error("output should report untrusted signer")
+	}
+}
+
+func TestVerifyCertCmd_RecordedChainStatus(t *testing.T) {
+	pub, priv := genKey(t)
+	for _, tc := range []struct {
+		name, status, reason, want string
+		intact                     bool
+		code                       int
+	}{
+		{"partial", "LIMITED", "abnormal_end", endproof.Prefix, true, endproof.ExitPrefix},
+		{"broken", "BROKEN", "chain_broken", endproof.Invalid, false, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			data := signTestCertSession(t, pub, priv, coveragecert.SessionCoverage{
+				ID: "proxy.run.0123456789abcdef0123456789abcdef", ReceiptCount: 10,
+				ChainIntact: tc.intact, Anchored: "local", CompletenessStatus: tc.status, CompletenessReason: tc.reason,
+			})
+			path := filepath.Join(t.TempDir(), "cert.json")
+			if err := os.WriteFile(path, data, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			var out bytes.Buffer
+			cmd := Cmd()
+			cmd.SetOut(&out)
+			cmd.SetErr(io.Discard)
+			cmd.SetArgs([]string{"verify-cert", "--cert", path, "--trusted-signer", "inline=" + hex.EncodeToString(pub)})
+			err := cmd.Execute()
+			if err == nil {
+				t.Fatal("incomplete or broken certificate returned success")
+			}
+			if tc.code == endproof.ExitPrefix {
+				var exit *cliutil.ExitError
+				if !errors.As(err, &exit) || exit.Code != tc.code {
+					t.Fatalf("error = %v, want exit %d", err, tc.code)
+				}
+			}
+			if !strings.Contains(out.String(), tc.want) || !strings.Contains(out.String(), "Signature: valid") {
+				t.Fatalf("missing recorded-chain verdict/signature fact: %s", out.String())
+			}
+		})
 	}
 }
 
@@ -1426,6 +1510,17 @@ func TestExpireCmd_ErrorPaths(t *testing.T) {
 			},
 			wantErr: "flight recorder",
 		},
+		{
+			name: "v3_directory",
+			args: func(t *testing.T) []string {
+				dir := t.TempDir()
+				if err := os.WriteFile(filepath.Join(dir, "stream.receipt-v3.jsonl"), nil, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				return []string{"expire", "--receipt-dir", dir, "--retention-days", "0"}
+			},
+			wantErr: "evidence expire: receipt v3 evidence is not supported",
+		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
@@ -1440,6 +1535,33 @@ func TestExpireCmd_ErrorPaths(t *testing.T) {
 			}
 			if !strings.Contains(err.Error(), tt.wantErr) {
 				t.Fatalf("error = %q, want substring %q", err.Error(), tt.wantErr)
+			}
+		})
+	}
+}
+
+func TestEvidenceServeHandlerRefusesNewReceiptProfiles(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		profileAtRoot bool
+	}{{"root", true}, {"location", false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			location := filepath.Join(root, "child")
+			if err := os.Mkdir(location, 0o750); err != nil {
+				t.Fatal(err)
+			}
+			target := location
+			if tc.profileAtRoot {
+				target = root
+			}
+			if err := os.WriteFile(filepath.Join(target, "stream.receipt-v3.jsonl"), nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			response := httptest.NewRecorder()
+			evidenceServeHandler(recorder.EvidenceLocation{Root: root, Dir: location}, "session").ServeHTTP(response, httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/", nil))
+			if response.Code != http.StatusUnprocessableEntity || !strings.Contains(response.Body.String(), "receipt v3 evidence") {
+				t.Fatalf("status %d body %q", response.Code, response.Body.String())
 			}
 		})
 	}

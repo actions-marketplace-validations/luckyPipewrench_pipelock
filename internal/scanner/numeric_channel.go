@@ -4,6 +4,7 @@
 package scanner
 
 import (
+	"iter"
 	"math"
 	"strconv"
 	"strings"
@@ -146,37 +147,60 @@ func numericLeafBoundary(text string, index int) bool {
 // so ordinary numeric data decodes to nothing rather than to noise. Runs are
 // joined with newlines so a needle cannot straddle two of them.
 func decodeDecimalCharacterCodes(numeric string) string {
+	decoded, _ := decodeCharacterCodes(numeric, isDecimalCodeSeparator, parseDecimalCharacterCode, false)
+	return decoded
+}
+
+// decodeCharacterCodes shares run admission and Unicode validation between
+// known values and pattern views. Source ranges are retained only for inbound
+// matches, where reconstructed fragments must prove their source boundary.
+func decodeCharacterCodes(numeric string, separator func(rune) bool, parse func(string) (rune, bool), withRanges bool) (string, []encodingSourceRange) {
 	// Every accepted number has at least one ASCII digit, and a decoded run
 	// needs minDecimalCodeRun numbers. Fewer digits cannot produce any output.
 	// Once the necessary count is reached, preserve the complete parser below.
 	if !hasMinimumASCIIDigits(numeric, minDecimalCodeRun) {
-		return ""
+		return "", nil
 	}
 	var out strings.Builder
 	var run strings.Builder
 	runLen := 0
+	var ranges, runRanges []encodingSourceRange
 	flush := func() {
 		if runLen >= minDecimalCodeRun {
 			if out.Len() > 0 {
 				out.WriteByte('\n')
+				if withRanges {
+					ranges = append(ranges, encodingSourceRange{})
+				}
 			}
 			out.WriteString(run.String())
+			ranges = append(ranges, runRanges...)
 		}
 		run.Reset()
 		runLen = 0
+		runRanges = runRanges[:0]
 	}
-	fields := strings.FieldsFunc(numeric, isDecimalCodeSeparator)
-	for _, field := range fields {
-		code, ok := parseDecimalCharacterCode(field)
+	for start, offset := range characterFields(numeric, separator) {
+		field := numeric[start:offset]
+		if !hasMinimumASCIIDigits(field, 1) {
+			flush()
+			continue
+		}
+		code, ok := parse(field)
 		if !ok {
 			flush()
 			continue
 		}
 		run.WriteRune(code)
+		if withRanges {
+			for range utf8.RuneLen(code) {
+				runRanges = append(runRanges, encodingSourceRange{start, offset})
+			}
+		}
 		runLen++
 	}
 	flush()
-	return out.String()
+	return out.String(), ranges
 }
 
 // isDecimalCodeSeparator reports whether r separates two numbers rather than
@@ -200,13 +224,45 @@ func isDecimalCodeSeparator(r rune) bool {
 }
 
 // parseDecimalCharacterCode accepts only an exact non-negative JSON number
-// value that is a valid Unicode code point. It fast-paths integer spellings and
-// permits equivalent decimal/exponent forms without ever rounding a value into
-// a code point: every accepted value is bounded by utf8.MaxRune, which float64
-// represents exactly.
+// value that is a valid Unicode code point. Decimal/exponent forms retain the
+// same semantics as integer spellings: every accepted integer is bounded by
+// utf8.MaxRune, which float64 represents exactly. An integer parse first would
+// only repeat the rejected-field work and allocate an extra parsing error.
 func parseDecimalCharacterCode(field string) (rune, bool) {
-	if code, err := strconv.ParseInt(field, 10, 32); err == nil {
+	if len(field) == 0 {
+		return 0, false
+	}
+	// Fast path for pure ASCII non-negative integers and immediate rejection of
+	// tokens that cannot start a finite float64 (e.g., separator-fused 'e'/'E').
+	first := field[0]
+	if (first < '0' || first > '9') && first != '+' && first != '-' && first != '.' {
+		return 0, false
+	}
+	allDigits := true
+	for i := range len(field) {
+		b := field[i]
+		if b >= '0' && b <= '9' {
+			continue
+		}
+		allDigits = false
+		if b != '.' && b != 'e' && b != 'E' && b != '+' && b != '-' &&
+			b != '_' && b != 'x' && b != 'X' && b != 'p' && b != 'P' &&
+			(b < 'a' || b > 'f') && (b < 'A' || b > 'F') {
+			return 0, false
+		}
+	}
+	if allDigits {
+		var code int64
+		for i := range len(field) {
+			code = code*10 + int64(field[i]-'0')
+			if code > utf8.MaxRune {
+				return 0, false
+			}
+		}
 		return validDecimalCharacterCode(code)
+	}
+	if len(field) == 1 {
+		return 0, false
 	}
 	value, err := strconv.ParseFloat(field, 64)
 	if err != nil || math.IsNaN(value) || math.IsInf(value, 0) || math.Trunc(value) != value {
@@ -220,4 +276,50 @@ func validDecimalCharacterCode(code int64) (rune, bool) {
 		return 0, false
 	}
 	return rune(code), true
+}
+
+// A nil separator selects the text encoding grammar. The known-value
+// channel has different boundaries and keeps its original field iterator.
+func characterFields(s string, separator func(rune) bool) iter.Seq2[int, int] {
+	return func(yield func(int, int) bool) {
+		if separator != nil {
+			offset := 0
+			for field := range strings.FieldsFuncSeq(s, separator) {
+				start := offset + strings.Index(s[offset:], field)
+				offset = start + len(field)
+				if !yield(start, offset) {
+					return
+				}
+			}
+			return
+		}
+		for i := nextCharacterCodeField(s, 0); i < len(s); {
+			start := i
+			for i < len(s) {
+				r, n := utf8.DecodeRuneInString(s[i:])
+				if characterCodeSeparatorFast(r) {
+					break
+				}
+				i += n
+			}
+			if !yield(start, i) {
+				return
+			}
+			for i < len(s) {
+				r, n := utf8.DecodeRuneInString(s[i:])
+				if !characterCodeSeparatorFast(r) {
+					break
+				}
+				i += n
+			}
+			// A nonnumeric field breaks a run. Emit one empty field to flush
+			// it before seeking the next eligible field at a true rune boundary.
+			if i < len(s) && !characterCodeFirst[s[i]] {
+				if !yield(i, i) {
+					return
+				}
+				i = nextCharacterCodeField(s, i+1)
+			}
+		}
+	}
 }

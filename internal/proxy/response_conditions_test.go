@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -19,6 +20,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/blockreason"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
+	"github.com/luckyPipewrench/pipelock/internal/session"
 )
 
 func TestFullResponsePolicyTransports(t *testing.T) {
@@ -30,10 +32,23 @@ func TestFullResponsePolicyTransports(t *testing.T) {
 			unexpected304 bool
 			method        string
 			status        int
+			early         bool
 		}{
-			{name: "stale conditional range", headers: http.Header{"Range": {"bytes=0-3"}, "If-Range": {`"stale"`}}, body: "PART full representation", method: http.MethodGet, status: http.StatusOK},
-			{name: "bare range", headers: http.Header{"Range": {"bytes=0-3"}}, body: "PART full representation", method: http.MethodGet, status: http.StatusOK},
-			{name: "range full scan", headers: http.Header{"Range": {"bytes=0-3"}, "If-Range": {`"stale"`}}, body: "PART hidden_instruction", method: http.MethodGet, status: http.StatusForbidden},
+			{name: "stale conditional range", headers: http.Header{"Range": {"bytes=0-3"}, "If-Range": {`"stale"`}}, body: "PART full representation", method: http.MethodGet, status: http.StatusForbidden, early: true},
+			{name: "bare range", headers: http.Header{"Range": {"bytes=0-3"}}, body: "PART full representation", method: http.MethodGet, status: http.StatusForbidden, early: true},
+			{name: "range full scan", headers: http.Header{"Range": {"bytes=0-3"}, "If-Range": {`"stale"`}}, body: "PART hidden_instruction", method: http.MethodGet, status: http.StatusForbidden, early: true},
+			{name: "open resume restarts in full", headers: http.Header{"Range": {"bytes=18-"}}, body: "full representation", method: http.MethodGet, status: http.StatusOK},
+			{name: "conditional open resume restarts in full", headers: http.Header{"Range": {"bytes=18-"}, "If-Range": {`"origin"`}}, body: "full representation", method: http.MethodGet, status: http.StatusOK},
+			{name: "open resume full scan", headers: http.Header{"Range": {"bytes=18-"}}, body: "full hidden_instruction", method: http.MethodGet, status: http.StatusForbidden},
+			{name: "finite resume", headers: http.Header{"Range": {"bytes=18-23"}}, method: http.MethodGet, status: http.StatusForbidden, early: true},
+			{name: "suffix range", headers: http.Header{"Range": {"bytes=-6"}}, method: http.MethodGet, status: http.StatusForbidden, early: true},
+			{name: "multi range", headers: http.Header{"Range": {"bytes=0-1,18-19"}}, method: http.MethodGet, status: http.StatusForbidden, early: true},
+			{name: "multi open range", headers: http.Header{"Range": {"bytes=18-,20-"}}, method: http.MethodGet, status: http.StatusForbidden, early: true},
+			{name: "repeated open range", headers: http.Header{"Range": {"bytes=18-", "bytes=18-"}}, method: http.MethodGet, status: http.StatusForbidden, early: true},
+			{name: "empty first range", headers: http.Header{"Range": {"", "bytes=18-"}}, method: http.MethodGet, status: http.StatusForbidden, early: true},
+			{name: "zero suffix", headers: http.Header{"Range": {"bytes=-0"}}, method: http.MethodGet, status: http.StatusForbidden, early: true},
+			{name: "zero length resource range", headers: http.Header{"Range": {"bytes=0-"}}, method: http.MethodGet, status: http.StatusOK},
+			{name: "full initial range", headers: http.Header{"Range": {"bytes=0-"}, "If-Range": {`"stale"`}}, body: "full representation", method: http.MethodGet, status: http.StatusOK},
 			{name: "conditional full scan", headers: http.Header{"If-None-Match": {`"origin"`}, "If-Modified-Since": {"Wed, 01 Oct 2025 12:00:00 GMT"}}, body: "full representation", method: http.MethodGet, status: http.StatusOK},
 			{name: "conditional scan block", headers: http.Header{"If-None-Match": {`"origin"`}}, body: "hidden_instruction", method: http.MethodGet, status: http.StatusForbidden},
 			{name: "unexpected not modified", unexpected304: true, method: http.MethodGet, status: http.StatusForbidden},
@@ -117,7 +132,31 @@ func TestFullResponsePolicyTransports(t *testing.T) {
 				if resp.StatusCode != tc.status {
 					t.Errorf("status=%d body=%q, want %d", resp.StatusCode, body, tc.status)
 				}
-				upstreamHeaders := <-seen
+				if tc.early {
+					select {
+					case <-seen:
+						t.Fatal("unsupported range reached origin")
+					default:
+					}
+					if resp.Header.Get(blockreason.HeaderReason) != string(blockreason.ResponseIncomplete) || !strings.Contains(string(body), "Range") || !strings.Contains(string(body), "complete resource") {
+						t.Fatalf("missing range diagnosis/remedy: headers=%v body=%s", resp.Header, body)
+					}
+					if transport == "reverse" {
+						var block ReverseProxyBlockResponse
+						if err := json.Unmarshal(body, &block); err != nil || !block.Blocked || !strings.Contains(block.BlockReason, "complete resource") {
+							t.Fatalf("reverse range denial is not a block response: err=%v body=%s", err, body)
+						}
+					}
+					return
+				}
+				// The handler records headers before responding, so a request
+				// that reached the origin has already been recorded here.
+				var upstreamHeaders http.Header
+				select {
+				case upstreamHeaders = <-seen:
+				default:
+					t.Fatalf("request did not reach origin: status=%d body=%q", resp.StatusCode, body)
+				}
 				for _, name := range []string{"Range", "If-Range", "If-None-Match", "If-Modified-Since"} {
 					if got := upstreamHeaders.Get(name); got != "" {
 						t.Errorf("upstream %s=%q, want removed", name, got)
@@ -140,7 +179,7 @@ func TestFullResponsePolicyTransports(t *testing.T) {
 
 func TestFullResponsePolicyWebSocketUpgrade(t *testing.T) {
 	headers := http.Header{"Connection": {"Upgrade"}, "Upgrade": {"websocket"}, "If-None-Match": {`"origin"`}, "Range": {"bytes=0-3"}}
-	if !applyFullResponsePolicy(headers, nil) || !applyFullResponsePolicy(nil, &http.Response{StatusCode: http.StatusSwitchingProtocols}) {
+	if !applyFullResponsePolicy(&http.Request{Method: http.MethodGet, Header: headers}, nil) || !applyFullResponsePolicy(nil, &http.Response{StatusCode: http.StatusSwitchingProtocols}) {
 		t.Fatal("WebSocket upgrade refused by full-response policy")
 	}
 	if headers.Get("Connection") != "Upgrade" || headers.Get("Upgrade") != "websocket" {
@@ -171,6 +210,7 @@ func TestFullResponsePolicyWebSocketUpgrade(t *testing.T) {
 	}
 }
 
+// TestForwardIncompleteResponseReceipts checks receipt reasons for incomplete upstream responses.
 func TestForwardIncompleteResponseReceipts(t *testing.T) {
 	for _, status := range []int{http.StatusNotModified, http.StatusPartialContent} {
 		t.Run(http.StatusText(status), func(t *testing.T) {
@@ -226,6 +266,7 @@ func TestFullResponsePolicyConditionalSiblings(t *testing.T) {
 	full := "PART " + marker
 	type originObs struct {
 		rangeVals []string
+		ifNone    []string
 		ifMatch   string
 		ifUnmod   string
 		acceptEnc string
@@ -239,18 +280,26 @@ func TestFullResponsePolicyConditionalSiblings(t *testing.T) {
 			mode        string
 			wantStatus  int
 			wantIfMatch bool
+			keepIfNone  bool
 		}{
-			{name: "if-match kept and full body scanned", method: http.MethodGet, headers: http.Header{"If-Match": {`"other"`}, "Range": {"bytes=0-3"}}, mode: "if-match-412", wantStatus: http.StatusForbidden, wantIfMatch: true},
-			{name: "if-unmodified-since kept", method: http.MethodGet, headers: http.Header{"If-Unmodified-Since": {"Wed, 01 Oct 2025 12:00:00 GMT"}, "Range": {"bytes=0-3"}}, mode: "full-marker", wantStatus: http.StatusForbidden},
-			{name: "multi range stripped", method: http.MethodGet, headers: http.Header{"Range": {"bytes=0-1", "bytes=2-3"}}, mode: "full-ok", wantStatus: http.StatusOK},
+			{name: "conditional query needs full reply", method: session.HTTPMethodQuery, headers: http.Header{"If-None-Match": {`"origin"`}}, mode: "query", wantStatus: http.StatusOK},
+			{name: "create only put", method: http.MethodPut, headers: http.Header{"If-None-Match": {"*"}}, mode: "existing", wantStatus: http.StatusPreconditionFailed, keepIfNone: true},
+			{name: "matching post", method: http.MethodPost, headers: http.Header{"If-None-Match": {`"origin"`}}, mode: "existing", wantStatus: http.StatusPreconditionFailed, keepIfNone: true},
+			{name: "nonmatching delete", method: http.MethodDelete, headers: http.Header{"If-None-Match": {`"old"`, `"older"`}}, mode: "full-ok", wantStatus: http.StatusOK, keepIfNone: true},
+			{name: "conditional patch reply scanned", method: http.MethodPatch, headers: http.Header{"If-None-Match": {"*"}}, mode: "412-marker", wantStatus: http.StatusForbidden, keepIfNone: true},
+			{name: "conditional put unexpected 304", method: http.MethodPut, headers: http.Header{"If-None-Match": {"*"}}, mode: "304-body", wantStatus: http.StatusForbidden, keepIfNone: true},
+			{name: "conditional put unexpected 206", method: http.MethodPut, headers: http.Header{"If-None-Match": {"*"}}, mode: "always-206-clean", wantStatus: http.StatusForbidden, keepIfNone: true},
+			{name: "if-match kept and full body scanned", method: http.MethodGet, headers: http.Header{"If-Match": {`"other"`}}, mode: "if-match-412", wantStatus: http.StatusForbidden, wantIfMatch: true},
+			{name: "if-unmodified-since kept", method: http.MethodGet, headers: http.Header{"If-Unmodified-Since": {"Wed, 01 Oct 2025 12:00:00 GMT"}}, mode: "full-marker", wantStatus: http.StatusForbidden},
 			{name: "post range stripped", method: http.MethodPost, headers: http.Header{"Range": {"bytes=0-3"}}, mode: "full-ok", wantStatus: http.StatusOK},
 			{name: "head still ok", method: http.MethodHead, headers: http.Header{"If-None-Match": {`"origin"`}, "Range": {"bytes=0-3"}}, mode: "full-ok", wantStatus: http.StatusOK},
-			{name: "hostile 206 clean slice", method: http.MethodGet, headers: http.Header{"Range": {"bytes=0-3"}, "If-Range": {`"stale"`}}, mode: "always-206-clean", wantStatus: http.StatusForbidden},
-			{name: "hostile 206 marker slice", method: http.MethodGet, headers: http.Header{"Range": {"bytes=0-3"}}, mode: "always-206-marker", wantStatus: http.StatusForbidden},
+			{name: "hostile 206 clean slice", method: http.MethodGet, mode: "always-206-clean", wantStatus: http.StatusForbidden},
+			{name: "hostile 206 marker slice", method: http.MethodGet, mode: "always-206-marker", wantStatus: http.StatusForbidden},
+			{name: "hostile 206 to open resume", method: http.MethodGet, headers: http.Header{"Range": {"bytes=2-"}}, mode: "always-206-clean", wantStatus: http.StatusForbidden},
 			{name: "412 marker body", method: http.MethodGet, headers: http.Header{"If-Match": {`"nope"`}}, mode: "412-marker", wantStatus: http.StatusForbidden, wantIfMatch: true},
-			{name: "416 marker body", method: http.MethodGet, headers: http.Header{"Range": {"bytes=0-3"}}, mode: "416-marker", wantStatus: http.StatusForbidden},
+			{name: "416 marker body", method: http.MethodGet, mode: "416-marker", wantStatus: http.StatusForbidden},
 			{name: "gzip marker", method: http.MethodGet, headers: http.Header{"Accept-Encoding": {"gzip"}, "If-None-Match": {`"origin"`}}, mode: "gzip-marker", wantStatus: http.StatusForbidden},
-			{name: "gzip partial", method: http.MethodGet, headers: http.Header{"Range": {"bytes=0-3"}}, mode: "gzip-206", wantStatus: http.StatusForbidden},
+			{name: "gzip partial", method: http.MethodGet, mode: "gzip-206", wantStatus: http.StatusForbidden},
 			{name: "if-match still 304", method: http.MethodGet, headers: http.Header{"If-Match": {`"origin"`}}, mode: "304-if-match", wantStatus: http.StatusForbidden, wantIfMatch: true},
 			{name: "304 with body", method: http.MethodGet, headers: nil, mode: "304-body", wantStatus: http.StatusForbidden},
 			{name: "vary on full", method: http.MethodGet, headers: nil, mode: "vary-ok", wantStatus: http.StatusOK},
@@ -260,6 +309,7 @@ func TestFullResponsePolicyConditionalSiblings(t *testing.T) {
 				handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					obs <- originObs{
 						rangeVals: append([]string(nil), r.Header.Values("Range")...),
+						ifNone:    slices.Clone(r.Header.Values("If-None-Match")),
 						ifMatch:   r.Header.Get("If-Match"),
 						ifUnmod:   r.Header.Get("If-Unmodified-Since"),
 						acceptEnc: r.Header.Get("Accept-Encoding"),
@@ -269,6 +319,19 @@ func TestFullResponsePolicyConditionalSiblings(t *testing.T) {
 					w.Header().Set("ETag", `"origin"`)
 					w.Header().Set("Cache-Control", "public, max-age=60")
 					switch tc.mode {
+					case "query":
+						if r.Header.Get("If-None-Match") == `"origin"` {
+							w.WriteHeader(http.StatusNotModified)
+							return
+						}
+						_, _ = io.WriteString(w, "query results")
+					case "existing":
+						if tag := r.Header.Get("If-None-Match"); tag == "*" || tag == `"origin"` {
+							w.WriteHeader(http.StatusPreconditionFailed)
+							_, _ = io.WriteString(w, "already exists")
+							return
+						}
+						w.WriteHeader(http.StatusOK)
 					case "always-206-clean":
 						w.Header().Set("Content-Range", "bytes 0-3/24")
 						w.Header().Set("Vary", "Accept-Encoding")
@@ -376,12 +439,27 @@ func TestFullResponsePolicyConditionalSiblings(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				seen := <-obs
+				var seen originObs
+				select {
+				case seen = <-obs:
+				default:
+					t.Fatalf("request did not reach origin: status=%d", resp.StatusCode)
+				}
 				if seen.method != tc.method || seen.acceptEnc != "identity" {
 					t.Errorf("upstream method/encoding = %s/%s", seen.method, seen.acceptEnc)
 				}
 				if seen.ifUnmod != tc.headers.Get("If-Unmodified-Since") {
 					t.Error("upstream lost If-Unmodified-Since")
+				}
+				var wantIfNone []string
+				if tc.keepIfNone {
+					wantIfNone = tc.headers.Values("If-None-Match")
+				}
+				if !slices.Equal(seen.ifNone, wantIfNone) {
+					t.Errorf("upstream If-None-Match = %q, want %q", seen.ifNone, wantIfNone)
+				}
+				if tc.mode == "existing" && (string(body) != "already exists" || resp.Header.Get(blockreason.HeaderReason) != "") {
+					t.Errorf("expected the origin's precondition failure, got %d %q", resp.StatusCode, body)
 				}
 				var parsed struct {
 					Error   string `json:"error"`
@@ -454,5 +532,33 @@ func TestReverseIncompleteResponseReceipts(t *testing.T) {
 			}
 			assertReverseIntentOutcomePair(t, records, "status=403", "reason="+pattern)
 		})
+	}
+}
+
+func TestOpenEndedByteRange(t *testing.T) {
+	for _, tc := range []struct {
+		value string
+		want  bool
+	}{
+		{"bytes=0-", true},
+		{"bytes=18-", true},
+		{" bytes=18- ", true},
+		{"BYTES=18-", true},
+		{"bytes=18-23", false},
+		{"bytes=-6", false},
+		{"bytes=-", false},
+		{"bytes=18-,20-", false},
+		{"bytes=0-1,18-", false},
+		{"bytes= 18-", false},
+		{"bytes=+18-", false},
+		{"bytes=1e3-", false},
+		{"bytes=١٨-", false},
+		{"items=18-", false},
+		{"bytes18-", false},
+		{"", false},
+	} {
+		if got := openEndedByteRange(tc.value); got != tc.want {
+			t.Errorf("openEndedByteRange(%q)=%v, want %v", tc.value, got, tc.want)
+		}
 	}
 }

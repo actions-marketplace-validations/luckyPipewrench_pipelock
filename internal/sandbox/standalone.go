@@ -12,6 +12,14 @@ import (
 // (with bridge proxy, unlike MCP mode which uses syscall.Exec).
 const standaloneInitEnv = "__PIPELOCK_SANDBOX_STANDALONE"
 
+// The probe uses the standalone init entry point without a target command.
+const (
+	networkProbeArg    = "--pipelock-check-private-network"
+	networkProbeOK     = "loopback ready"
+	networkProbeDenied = "loopback denied"
+	selfNetNS          = "/proc/self/ns/net"
+)
+
 const (
 	standaloneGuardDeclarationEnv = "__PIPELOCK_SANDBOX_GUARD_DECLARATION"
 	standaloneGuardProfileEnv     = "__PIPELOCK_SANDBOX_GUARD_PROFILE"
@@ -22,6 +30,10 @@ const (
 // sandboxSocketEnv carries the parent Unix socket path used by sandbox
 // bridge mode. The child-side loopback proxy forwards connections there.
 const sandboxSocketEnv = "__PIPELOCK_SANDBOX_SOCKET"
+
+// sandboxAuditFileEnv is the audit file the parent already opened. The child
+// checks it against the filesystem grants it adds and does not pass it on.
+const sandboxAuditFileEnv = "__PIPELOCK_SANDBOX_AUDIT_FILE"
 
 // IsStandaloneInitMode returns true if the current process is a re-exec'd
 // standalone sandbox child.

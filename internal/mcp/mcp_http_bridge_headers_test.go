@@ -28,6 +28,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/redact"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/tools"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
@@ -36,7 +37,7 @@ const bridgeHeaderSchema = `{"type":"object","properties":{"region":{"type":"str
 
 func bridgeHeaderOpts(t *testing.T) MCPProxyOpts {
 	t.Helper()
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8", "::1/128"}
 	sc := scanner.MustNew(cfg)
@@ -203,10 +204,11 @@ func headerBaselineForTest(t *testing.T, schema string) *tools.ToolBaseline {
 }
 
 func TestHTTPBridgeHeaderDiscoveryRefuses(t *testing.T) {
-	for _, scenario := range []string{"HTTP error", "malformed", "oversize", "repeated cursor", "absent", "invalid", "input required", "wrong id", "inspection block", "invalid value", "best effort absent", "disabled scanning", "disabled invalid"} {
+	for _, scenario := range []string{"HTTP error", "malformed", "oversize", "repeated cursor", "absent", "invalid", "input required", "wrong id", "inspection block", "invalid value", "best effort absent", "disabled scanning", "disabled invalid", "malformed version", "best effort malformed version"} {
 		t.Run(scenario, func(t *testing.T) {
-			var calls atomic.Int32
+			var calls, lists atomic.Int32
 			up := bridgeHeaderUpstream(t, func(w http.ResponseWriter, _ *http.Request, f MCPFrame) {
+				lists.Add(1)
 				switch scenario {
 				case "HTTP error":
 					w.WriteHeader(http.StatusForbidden)
@@ -235,16 +237,25 @@ func TestHTTPBridgeHeaderDiscoveryRefuses(t *testing.T) {
 			})
 			h := newMCPDecisionReceiptHarness(t)
 			opts := bridgeHeaderOpts(t)
+			opts.TaintCfg = &config.Defaults().Taint
 			opts.InputCfg = newHTTPInputCfg(config.ActionBlock)
 			if scenario == "disabled scanning" || scenario == "disabled invalid" {
 				opts.ToolCfg = nil
 			}
-			opts.ReceiptEmitter, opts.V2ReceiptEmitter, opts.PolicyHash, opts.RequireReceipts = h.v1, h.v2, mcpTestPolicyHash, scenario != "best effort absent"
+			opts.ReceiptEmitter, opts.V2ReceiptEmitter, opts.PolicyHash, opts.RequireReceipts = h.v1, h.v2, mcpTestPolicyHash, !strings.HasPrefix(scenario, "best effort ")
 			args := `{"region":"body"}`
 			if scenario == "invalid value" {
 				args = `{"region":{}}`
 			}
-			out, logs := runBridgeHeaderInput(t, up.URL, bridgeHeaderCall(args), nil, opts)
+			input := bridgeHeaderCall(args)
+			localRefusal := strings.HasSuffix(scenario, "malformed version")
+			if localRefusal {
+				input = strings.Replace(input, currentMCPVersion, "invalid", 1)
+			}
+			out, logs := runBridgeHeaderInput(t, up.URL, input, nil, opts)
+			if localRefusal && lists.Load() != 0 {
+				t.Fatalf("malformed version made %d discovery requests", lists.Load())
+			}
 			if calls.Load() != 0 || !strings.Contains(out, `"code":-32020`) {
 				t.Fatalf("refusal: calls=%d out=%s logs=%s", calls.Load(), out, logs)
 			}
@@ -261,16 +272,35 @@ func TestHTTPBridgeHeaderDiscoveryRefuses(t *testing.T) {
 					outcome = &record
 				}
 			}
-			if !opts.RequireReceipts {
-				// A best-effort allow is single-phase, so nothing may claim to
-				// close it; the completeness verifier would read a broken chain.
-				if intent != nil || outcome != nil {
-					t.Fatalf("best-effort refusal wrote phased receipts: intent=%+v outcome=%+v", intent, outcome)
-				}
-				return
-			}
 			if intent == nil || outcome == nil || intent.ActionID != outcome.ActionID || intent.Verdict != config.ActionAllow || outcome.Verdict != config.ActionBlock || outcome.Layer != mcpReceiptLayerHeaderContract {
 				t.Fatalf("intent=%+v outcome=%+v logs=%s", intent, outcome, logs)
+			}
+		})
+	}
+}
+
+// A sign-in that expires mid-session can be refused on the tool lookup that comes
+// before the call, so that refusal is explained too.
+func TestHTTPBridgeHeaderDiscoveryExplainsRefusedSignIn(t *testing.T) {
+	const marker = "upstream-fixture-text"
+	for _, contentType := range []string{"text/plain", "application/json"} {
+		t.Run(contentType, func(t *testing.T) {
+			var calls atomic.Int32
+			up := bridgeHeaderUpstream(t, func(w http.ResponseWriter, _ *http.Request, _ MCPFrame) {
+				w.Header().Set("Content-Type", contentType)
+				w.Header().Set("WWW-Authenticate", `Bearer realm="`+marker+`"`)
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = io.WriteString(w, `{"error":"`+marker+`"}`)
+			}, func(http.ResponseWriter, *http.Request, MCPFrame) { calls.Add(1) })
+			out, logs := runBridgeHeaderInput(t, up.URL, bridgeHeaderCall(`{"region":"body"}`), nil, bridgeHeaderOpts(t))
+			if calls.Load() != 0 || !strings.Contains(out, `"code":-32020`) {
+				t.Fatalf("call wasn't refused: calls=%d out=%s", calls.Load(), out)
+			}
+			if !strings.Contains(out, "--header-file") || strings.Count(logs, "--header-file") != 1 {
+				t.Errorf("refusal not explained: out=%s logs=%s", out, logs)
+			}
+			if strings.Contains(out+logs, marker) {
+				t.Errorf("upstream text reached the client or the log: out=%s logs=%s", out, logs)
 			}
 		})
 	}
@@ -366,6 +396,9 @@ func TestHTTPBridgeHeaderRoutedNotificationRefused(t *testing.T) {
 				}))
 				defer upstream.Close()
 				opts := bridgeHeaderOpts(t)
+				opts.TaintCfg = &config.Defaults().Taint
+				logger, events := newListenerEventLogger(t)
+				opts.AuditLogger = logger
 				h := openReceiptHarness(t, &opts, required)
 				out, logs := runBridgeHeaderInput(t, upstream.URL, tc.line, nil, opts)
 				want := int32(0)
@@ -379,18 +412,40 @@ func TestHTTPBridgeHeaderRoutedNotificationRefused(t *testing.T) {
 				if tc.forwarded {
 					return
 				}
+				if !required && (!strings.Contains(events.String(), `"scanner":"mcp_protocol"`) || !strings.Contains(events.String(), "MCP bridge routed notification refused") || !strings.Contains(events.String(), "non-null")) {
+					t.Errorf("routed notification diagnostic: %s", events.String())
+				}
 				// An open intent reads only as limited evidence, so check that each
 				// refused notification's intent is closed by a blocked outcome.
 				blocked := make(map[string]bool)
+				headerOutcomes := 0
 				for _, r := range readActionReceipts(t, h.dir) {
 					if a := r.ActionRecord; a.DecisionPhase == "outcome" && a.Verdict == config.ActionBlock {
 						blocked[a.ActionID] = true
+						// The outcome pattern is the receipt's refusal reason; it
+						// must name the bridge-local refusal, not contract discovery.
+						if a.Layer == mcpReceiptLayerHeaderContract {
+							headerOutcomes++
+							if !strings.Contains(a.Pattern, "reason=bridge_routed_notification") {
+								t.Errorf("header-contract outcome pattern = %q", a.Pattern)
+							}
+						}
 					}
 				}
+				intents := 0
 				for _, r := range readActionReceipts(t, h.dir) {
-					if a := r.ActionRecord; a.DecisionPhase == "intent" && !blocked[a.ActionID] {
-						t.Fatalf("intent %s for a refused notification has no blocked outcome", a.ActionID)
+					if a := r.ActionRecord; a.DecisionPhase == "intent" {
+						intents++
+						if !blocked[a.ActionID] {
+							t.Fatalf("intent %s for a refused notification has no blocked outcome", a.ActionID)
+						}
 					}
+				}
+				if strings.HasPrefix(tc.name, "tools_call_") && intents != 1 {
+					t.Errorf("refused tools/call left %d intents, want one", intents)
+				}
+				if intents != headerOutcomes {
+					t.Errorf("intents=%d header-contract outcomes=%d", intents, headerOutcomes)
 				}
 			})
 		}
@@ -804,6 +859,8 @@ func TestHTTPBridgeHeaderReinitialize(t *testing.T) {
 			for _, notification := range []bool{false, true} {
 				t.Run(fmt.Sprintf("required=%t/held=%t/notification=%t", required, held, notification), func(t *testing.T) {
 					opts := bridgeHeaderOpts(t)
+					logger, events := newListenerEventLogger(t)
+					opts.AuditLogger = logger
 					h := openReceiptHarness(t, &opts, required)
 					manager := newDeferKillManager(t)
 					if held {
@@ -927,6 +984,29 @@ func TestHTTPBridgeHeaderReinitialize(t *testing.T) {
 					}
 					if !strings.Contains(out.String(), `"code":-32020`) {
 						t.Fatalf("reinitialize not refused: %s", out.String())
+					}
+					if !strings.Contains(out.String(), "modern bridge is already initialized") || !strings.Contains(events.String(), "MCP bridge re-initialize refused") || !strings.Contains(events.String(), "new bridge") {
+						t.Errorf("reinitialize diagnostic: out=%s events=%s", out.String(), events.String())
+					}
+					// Required recording writes an intent for the second initialize;
+					// its blocked outcome must carry the bridge-local reason. An
+					// unheld notification-form follow-up call is refused with its own.
+					reinitOutcomes := 0
+					for _, r := range readActionReceipts(t, h.dir) {
+						a := r.ActionRecord
+						if a.DecisionPhase != receipt.DecisionPhaseOutcome || a.Layer != mcpReceiptLayerHeaderContract {
+							continue
+						}
+						switch {
+						case a.Verdict == config.ActionBlock && strings.Contains(a.Pattern, "reason=bridge_already_initialized"):
+							reinitOutcomes++
+						case a.Verdict == config.ActionBlock && notification && strings.Contains(a.Pattern, "reason=bridge_routed_notification"):
+						default:
+							t.Errorf("header-contract outcome = %s %q", a.Verdict, a.Pattern)
+						}
+					}
+					if required && reinitOutcomes != 1 {
+						t.Errorf("reinitialize outcomes = %d, want 1", reinitOutcomes)
 					}
 					requireEvidenceNotBroken(t, "bridge", h)
 				})

@@ -12,11 +12,13 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
 	"testing"
 
+	llsys "github.com/landlock-lsm/go-landlock/landlock/syscall"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"golang.org/x/sys/unix"
 )
@@ -53,6 +55,30 @@ func TestPrepareExecutionCAFilesCheckPhysicalFloor(t *testing.T) {
 		return
 	}
 	t.Fatal("CA declaration absent from outcomes")
+}
+
+func TestPrepareExecutionSkipsDirectoryCACandidate(t *testing.T) {
+	root := t.TempDir()
+	directory := filepath.Join(root, "ca-bundle.crt")
+	if err := os.Mkdir(directory, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	original := executionCAPaths
+	executionCAPaths = []string{directory}
+	t.Cleanup(func() { executionCAPaths = original })
+	p, err := PrepareExecution(config.Defaults(), "", root, "", "", os.Getuid())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = p.Close() }()
+	for _, outcome := range p.Outcomes() {
+		if outcome.DeclaredPath == directory {
+			t.Fatalf("directory CA candidate was declared: %+v", outcome)
+		}
+	}
+	if !p.Complete() {
+		t.Fatalf("execution plan incomplete with a directory CA candidate: %+v", p.Outcomes())
+	}
 }
 
 func TestReadExecEnvironmentOwnsInheritedDescriptor(t *testing.T) {
@@ -242,8 +268,13 @@ func (r *trackedReadCloser) Close() error {
 }
 
 func TestRunExecWithAppliesPolicyAndReplacesProcess(t *testing.T) {
-	workspace := t.TempDir()
-	tempDir := t.TempDir()
+	workspace := filepath.Join(t.TempDir(), "workspace")
+	tempDir := filepath.Join(t.TempDir(), "temp")
+	for _, dir := range []string{workspace, tempDir} {
+		if err := os.Mkdir(dir, 0o750); err != nil {
+			t.Fatal(err)
+		}
+	}
 	t.Setenv(execWorkspaceEnv, workspace)
 	t.Setenv(execTempDirEnv, tempDir)
 	t.Setenv(execPolicyHashEnv, "policy-hash")
@@ -466,4 +497,181 @@ func TestPrepareExecutionRejectsMissingConfigAndProfile(t *testing.T) {
 	if _, err := PrepareExecution(cfg, "missing", t.TempDir(), "", "", os.Getuid()); err == nil {
 		t.Fatal("unknown execution profile was accepted")
 	}
+}
+
+// The runtime traceback header exposes the goroutine's thread-lock state
+// (runtime/traceback.go). Checking it avoids a probabilistic migration test:
+// Gosched alone cannot guarantee that an unlocked goroutine changes threads.
+func TestRunExecWithKeepsOuterThreadPinThroughReplacement(t *testing.T) {
+	t.Setenv(execWorkspaceEnv, t.TempDir())
+	t.Setenv(execTempDirEnv, t.TempDir())
+	t.Setenv(execPolicyHashEnv, "policy-hash")
+	t.Setenv(execBinaryEnv, "/usr/bin/true")
+	t.Setenv(execDeclarationEnv, `{}`)
+	t.Setenv(execProfileEnv, "")
+	pinned := func() bool {
+		var stack [1024]byte
+		n := runtime.Stack(stack[:], false)
+		header, _, _ := strings.Cut(string(stack[:n]), "\n")
+		return strings.Contains(header, "locked to thread")
+	}
+	// Calibrate the runtime observation before relying on a negative result.
+	if pinned() {
+		t.Fatal("test starts on an unexpectedly pinned goroutine")
+	}
+	runtime.LockOSThread()
+	observed := pinned()
+	runtime.UnlockOSThread()
+	if !observed || pinned() {
+		t.Fatal("runtime thread-pin observation failed calibration")
+	}
+	var appliedThread int
+	check := func(stage string) {
+		t.Helper()
+		if !pinned() {
+			t.Fatalf("outer thread pin missing at %s", stage)
+		}
+		runtime.Gosched()
+		if got := unix.Gettid(); got != appliedThread {
+			t.Fatalf("thread changed at %s: got %d, want %d", stage, got, appliedThread)
+		}
+	}
+	replaced := false
+	err := runExecWith([]string{"/usr/bin/true"}, nil,
+		func(*PreparedManifest) (EnforcementRecord, error) {
+			// Model ApplyForExec's nested pin and release. The caller's pin must
+			// survive this release through reporting and process replacement.
+			runtime.LockOSThread()
+			appliedThread = unix.Gettid()
+			runtime.UnlockOSThread()
+			check("apply return")
+			return EnforcementRecord{threadTainted: true, State: EnforcementEnforced, Mechanism: "landlock", Coverage: CoverageFull}, nil
+		},
+		func(string, []string, []string) error { check("replacement"); replaced = true; return nil },
+		func(ExecutionProof) error { check("report"); return nil },
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !replaced {
+		t.Fatal("replacement was not reached")
+	}
+	if !pinned() {
+		t.Fatal("modified thread was unlocked after replacement returned")
+	}
+}
+
+// These use fake syscalls: no test thread acquires a real NNP or Landlock
+// restriction. Each subtest exits with any retained pin, retiring that thread.
+func TestRunExecWithThreadRetirement(t *testing.T) {
+	workspace := filepath.Join(t.TempDir(), "workspace")
+	tempDir := filepath.Join(t.TempDir(), "temp")
+	for _, dir := range []string{workspace, tempDir} {
+		if err := os.Mkdir(dir, 0o750); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv(execWorkspaceEnv, workspace)
+	t.Setenv(execTempDirEnv, tempDir)
+	t.Setenv(execPolicyHashEnv, "policy-hash")
+	t.Setenv(execBinaryEnv, "/usr/bin/true")
+	t.Setenv(execDeclarationEnv, `{}`)
+	t.Setenv(execProfileEnv, "")
+	for _, stage := range []string{"create", "add", "no_new_privs", "restrict", "verify", "close", "report", "replace", "replace_report", "success"} {
+		t.Run(stage, func(t *testing.T) {
+			if guardThreadPinned() {
+				t.Fatal("subtest starts pinned")
+			}
+			sentinel := errors.New("injected failure")
+			var appliedThread int
+			reports, replacements := 0, 0
+			checkThread := func() {
+				t.Helper()
+				if !guardThreadPinned() || unix.Gettid() != appliedThread {
+					t.Fatal("modified thread was not retained through exec")
+				}
+			}
+			err := runExecWith([]string{"/usr/bin/true"}, nil,
+				func(p *PreparedManifest) (EnforcementRecord, error) {
+					ops := rulesetOperations{
+						getABI:    func() (int, error) { return SocketMediationABI, nil },
+						getErrata: func() (int, error) { return 0x4, nil },
+						createRuleset: func(*llsys.RulesetAttr, int) (int, error) {
+							if stage == "create" {
+								return -1, sentinel
+							}
+							return 42, nil
+						},
+						addPathRule: func(int, *llsys.PathBeneathAttr, int) error {
+							if stage == "add" {
+								return sentinel
+							}
+							return nil
+						},
+						setNoNewPrivs: func() error {
+							if stage == "no_new_privs" {
+								return sentinel
+							}
+							appliedThread = unix.Gettid()
+							return nil
+						},
+						restrictSelf: func(int, uint32) error {
+							if stage == "restrict" {
+								return sentinel
+							}
+							if stage == "verify" {
+								p.rules[0].resolved = "/absent-guard-test-grant"
+							}
+							return nil
+						},
+						closeFD: func(int) error { return nil },
+					}
+					record, err := p.applyWithOperations(ops, false)
+					if stage == "close" {
+						if closeErr := unix.Close(p.rules[0].fd); closeErr != nil {
+							t.Fatal(closeErr)
+						}
+					}
+					return record, err
+				},
+				func(string, []string, []string) error {
+					checkThread()
+					replacements++
+					if strings.HasPrefix(stage, "replace") {
+						return sentinel
+					}
+					return nil
+				},
+				func(ExecutionProof) error {
+					checkThread()
+					reports++
+					if stage == "report" || stage == "replace_report" && reports == 2 {
+						return sentinel
+					}
+					return nil
+				},
+			)
+			if (err == nil) != (stage == "success") {
+				t.Fatalf("stage %s error = %v", stage, err)
+			}
+			wantPinned := stage != "create" && stage != "add" && stage != "no_new_privs"
+			if got := guardThreadPinned(); got != wantPinned {
+				t.Fatalf("thread pinned after %s = %v, want %v", stage, got, wantPinned)
+			}
+			wantReplace := stage == "success" || strings.HasPrefix(stage, "replace")
+			if (replacements == 1) != wantReplace {
+				t.Fatalf("replacement count = %d", replacements)
+			}
+			if strings.HasPrefix(stage, "replace") && reports != 2 {
+				t.Fatalf("failed exec reports = %d, want 2", reports)
+			}
+		})
+	}
+}
+
+func guardThreadPinned() bool {
+	var stack [1024]byte
+	n := runtime.Stack(stack[:], false)
+	header, _, _ := strings.Cut(string(stack[:n]), "\n")
+	return strings.Contains(header, "locked to thread")
 }

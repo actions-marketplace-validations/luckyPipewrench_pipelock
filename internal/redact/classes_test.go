@@ -45,11 +45,14 @@ func TestDefaultMatcher_StructuredClasses(t *testing.T) {
 		{"web-research-api-key", "token tvly-" + strings.Repeat("A", 24), ClassAIProviderKey},
 		{"huggingface-token", "token hf_" + strings.Repeat("A", 37), ClassHuggingFaceToken},
 		{"replicate-api-token", "token r8_" + strings.Repeat("A", 40), ClassReplicateAPIToken},
-		{"together-ai-key", "token TOK_" + strings.Repeat("A", 40), ClassTogetherAIKey},
+		{"together-ai-key", "token TGP_" + "V1_" + strings.Repeat("A", 43), ClassTogetherAIKey},
 		{"pinecone-api-key", "token pcsk_" + strings.Repeat("A", 40), ClassAIProviderKey},
 		{"groq-api-key", "token gsk_" + strings.Repeat("A", 48), ClassAIProviderKey},
 		{"xai-api-key", "token xai-" + strings.Repeat("A", 80), ClassAIProviderKey},
 		{"hashicorp-vault-token", "token hvs." + strings.Repeat("A", 24), ClassVaultToken},
+		{"hashicorp-vault-service-base64url", "token hvs." + strings.Repeat("A", 13) + "_" + strings.Repeat("B", 20), ClassVaultToken},
+		{"hashicorp-vault-service-upper", "token HVS." + strings.Repeat("A", 13) + "_" + strings.Repeat("B", 20), ClassVaultToken},
+		{"hashicorp-vault-service-hyphen-tail", "token hvs." + strings.Repeat("A", 24) + "-" + strings.Repeat("B", 8), ClassVaultToken},
 		{"supabase-service-key", "token sb_secret_" + strings.Repeat("A", 22) + "_" + strings.Repeat("B", 8), ClassSupabaseKey},
 		{"supabase-service-key-hyphen-checksum", "token sb_secret_" + strings.Repeat("A", 22) + "_" + strings.Repeat("B", 7) + "-", ClassSupabaseKey},
 		{"databricks-pat", "token dapi" + "aabbccddeeff00112233445566778899", ClassDatabricksPAT},
@@ -97,8 +100,8 @@ func TestDefaultMatcher_StructuredClasses(t *testing.T) {
 		{"ad-user", "CONTOSO\\jsmith logged in", ClassADUser},
 		{"ssn", "SSN " + "123-45-" + "6789 on file", ClassSSN},
 		{"credit-card-visa", "card " + "4111 1111 " + "1111 1111", ClassCreditCard},
-		{"credit-card-amex-15digit", "card " + "3782 822463 " + "10005", ClassCreditCard},
-		{"credit-card-amex-dashed", "card " + "3714-496353-" + "98431", ClassCreditCard},
+		{"credit-card-amex-15digit", "card " + "3400 000000 " + "00009", ClassCreditCard},
+		{"credit-card-amex-dashed", "card " + "3700-000000-" + "00002", ClassCreditCard},
 		// Hash classes now require a contextual keyword prefix (sha256/
 		// md5/etc.) so bare 64-hex strings like SaaS-style OAuth
 		// client_secret values do not trigger the matcher. See
@@ -153,8 +156,15 @@ func TestDefaultMatcher_ProviderTokenBoundaries(t *testing.T) {
 		class Class
 	}{
 		{
-			name:  "vault followed by underscore suffix",
-			input: "hvs." + strings.Repeat("A", 24) + "_payload",
+			// Twenty-three body characters stay under the published minimum
+			// even when an underscore makes the old word-boundary branch miss.
+			name:  "vault service token under minimum",
+			input: "hvs." + strings.Repeat("A", 13) + "_" + strings.Repeat("B", 9),
+			class: ClassVaultToken,
+		},
+		{
+			name:  "vault batch wrong case",
+			input: "HVB." + strings.Repeat("A", 13) + "_" + strings.Repeat("B", 20),
 			class: ClassVaultToken,
 		},
 		{
@@ -331,7 +341,7 @@ func TestDefaultMatcher_ProviderKeyGlueParity(t *testing.T) {
 		{"huggingface", "hf_" + strings.Repeat("A", 37), ClassHuggingFaceToken},
 		{"databricks", "dapi" + strings.Repeat("a", 32), ClassDatabricksPAT},
 		{"replicate", "r8_" + strings.Repeat("a", 40), ClassReplicateAPIToken},
-		{"together", "tok_" + strings.Repeat("a", 40), ClassTogetherAIKey},
+		{"together", "tgp_" + "v1_" + strings.Repeat("a", 43), ClassTogetherAIKey},
 		{"pinecone", "pcsk_" + strings.Repeat("A", 40), ClassAIProviderKey},
 		{"groq", "gsk_" + strings.Repeat("A", 48), ClassAIProviderKey},
 		{"xai", "xai-" + strings.Repeat("A", 80), ClassAIProviderKey},

@@ -20,6 +20,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/cli/diag"
@@ -55,30 +56,59 @@ func (b *cliTestBuffer) String() string {
 	return b.buf.String()
 }
 
-func waitForCLIOutput(t *testing.T, buf *cliTestBuffer, errCh <-chan error, cancel context.CancelFunc, want string) {
-	t.Helper()
-	testwait.For(t, 5*time.Second, func() bool {
+// waitForCLIOutputResult polls buf for want until the run exits or the
+// deadline elapses.
+func waitForCLIOutputResult(buf *cliTestBuffer, errCh <-chan error, want string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), testwait.Deadline(5*time.Second))
+	defer cancel()
+	ticker := time.NewTicker(5 * time.Millisecond)
+	defer ticker.Stop()
+	for {
 		if buf.contains(want) {
-			return true
+			return nil
 		}
 		select {
 		case cmdErr := <-errCh:
-			cancel()
-			t.Fatalf("run exited before output %q: %v\nstderr:\n%s", want, cmdErr, buf.String())
-		default:
+			return runExitedError(fmt.Sprintf("before output %q", want), cmdErr, buf)
+		case <-ctx.Done():
+			if buf.contains(want) {
+				return nil
+			}
+			return fmt.Errorf("timed out waiting for CLI output %q\nstderr:\n%s", want, buf.String())
+		case <-ticker.C:
 		}
-		return false
-	}, "CLI output %q\nstderr:\n%s", want, buf.String())
+	}
 }
 
-// reloadWaitBackstop is a generous safety deadline for waitForReloadCycle. It is
-// NOT the gating mechanism (the reload-completed signal fires as soon as the
-// cycle runs); it only guards a genuinely broken fsnotify watcher, so it is set
-// far above any realistic CI reload latency. This is the fix for the
-// reload-test-family flakiness: the old 5s stderr poll made fsnotify delivery
-// latency the failure threshold; an event signal plus a large backstop removes
-// the guess.
+// runExitedError reports an early run exit with cmdErr wrapped.
+func runExitedError(when string, cmdErr error, buf *cliTestBuffer) error {
+	dump := ""
+	if buf != nil {
+		dump = "\nstderr:\n" + buf.String()
+	}
+	if cmdErr == nil {
+		return fmt.Errorf("run exited %s%s", when, dump)
+	}
+	return fmt.Errorf("run exited %s: %w%s", when, cmdErr, dump)
+}
+
+// reloadWaitBackstop bounds a missing reload-completion event. The event,
+// rather than elapsed time, releases the post-reload assertions.
 const reloadWaitBackstop = 30 * time.Second
+
+// prepareConfigReloadResult waits for this command's post-bind config banner
+// before arming the reload waiter. A health response can come from a foreign
+// listener while the command is still loading its initial config. Rewriting
+// the file then can feed startup a truncated config, and a write before the
+// watcher starts produces no reload event. Start establishes the watch and
+// binds the fetch listener before printing this banner.
+func prepareConfigReloadResult(t *testing.T, buf *cliTestBuffer, errCh <-chan error, cfgPath string) (<-chan struct{}, error) {
+	t.Helper()
+	if err := waitForCLIOutputResult(buf, errCh, "  Config: "+cfgPath+" (hot-reload enabled"); err != nil {
+		return nil, err
+	}
+	return installReloadWaiter(t), nil
+}
 
 // installReloadWaiter registers a process-global reload-completion hook and
 // returns a channel that receives once per completed config reload cycle. Call
@@ -97,31 +127,20 @@ func installReloadWaiter(t *testing.T) <-chan struct{} {
 	return ch
 }
 
-// awaitReloadCycle blocks until one config reload cycle completes, the run
-// command exits, or the backstop elapses. Use when the post-reload assertion is
-// an HTTP effect rather than a stderr message.
-func awaitReloadCycle(t *testing.T, reloaded <-chan struct{}, buf *cliTestBuffer, errCh <-chan error, cancel context.CancelFunc) {
-	t.Helper()
-	if err := awaitReloadCycleResult(reloaded, buf, errCh); err != nil {
-		cancel()
-		t.Fatal(err)
-	}
-}
-
+// awaitReloadCycleResult blocks until one config reload cycle completes, the
+// run command exits, or the backstop elapses. Use when the post-reload
+// assertion is an HTTP effect rather than a stderr message.
 func awaitReloadCycleResult(reloaded <-chan struct{}, buf *cliTestBuffer, errCh <-chan error) error {
-	dump := ""
-	if buf != nil {
-		dump = "\nstderr:\n" + buf.String()
-	}
 	select {
 	case <-reloaded:
 		return nil
 	case cmdErr := <-errCh:
-		if cmdErr == nil {
-			return fmt.Errorf("run exited before reload completed%s", dump)
-		}
-		return fmt.Errorf("run exited before reload completed: %w%s", cmdErr, dump)
+		return runExitedError("before reload completed", cmdErr, buf)
 	case <-time.After(reloadWaitBackstop):
+		dump := ""
+		if buf != nil {
+			dump = "\nstderr:\n" + buf.String()
+		}
 		return fmt.Errorf("timed out waiting for config reload cycle%s", dump)
 	}
 }
@@ -136,52 +155,27 @@ func requireCLIOutputAfterReloadResult(reloaded <-chan struct{}, buf *cliTestBuf
 	return nil
 }
 
-func waitForRunHTTP(
-	t *testing.T,
-	ctx context.Context,
-	client *http.Client,
-	errCh <-chan error,
-	cancel context.CancelFunc,
-	url string,
-	check func(*http.Response) bool,
-	label string,
-) {
-	t.Helper()
-	if err := waitForRunHTTPResult(ctx, client, errCh, url, check, label); err != nil {
-		cancel()
-		t.Fatalf("run did not become ready: %v", err)
-	}
+// cliTestRun binds HTTP readiness to this command's output and exit channel.
+// The runtime prints Health only after binding the fetch listener. A response
+// at a selected address alone can come from an unrelated listener.
+type cliTestRun struct {
+	stderr    *cliTestBuffer
+	errCh     <-chan error
+	healthURL string
 }
 
 func waitForRunHTTPResult(
 	ctx context.Context,
 	client *http.Client,
-	errCh <-chan error,
+	run cliTestRun,
 	url string,
 	check func(*http.Response) bool,
 	label string,
 ) error {
-	return waitForRunHTTPWithinResult(5*time.Second, ctx, client, errCh, url, check, "%s", label)
-}
-
-func waitForRunHTTPWithin(
-	t *testing.T,
-	timeout time.Duration,
-	ctx context.Context,
-	client *http.Client,
-	errCh <-chan error,
-	cancel context.CancelFunc,
-	url string,
-	check func(*http.Response) bool,
-	format string,
-	args ...any,
-) {
-	t.Helper()
-	err := waitForRunHTTPWithinResult(timeout, ctx, client, errCh, url, check, format, args...)
-	if err != nil {
-		cancel()
-		t.Fatalf("run did not become ready: %v", err)
+	if err := waitForCLIOutputResult(run.stderr, run.errCh, "  Health: "+run.healthURL+"\n"); err != nil {
+		return err
 	}
+	return waitForRunHTTPWithinResult(5*time.Second, ctx, client, run.errCh, url, check, label)
 }
 
 func waitForRunHTTPWithinResult(
@@ -191,33 +185,12 @@ func waitForRunHTTPWithinResult(
 	errCh <-chan error,
 	url string,
 	check func(*http.Response) bool,
-	format string,
-	args ...any,
+	label string,
 ) error {
 	return waitForRunRequestWithinResult(ctx, timeout, errCh, func(reqCtx context.Context) *http.Request {
 		req, _ := http.NewRequestWithContext(reqCtx, http.MethodGet, url, nil)
 		return req
-	}, client, check, format, args...)
-}
-
-func waitForRunRequestWithin(
-	t *testing.T,
-	ctx context.Context,
-	timeout time.Duration,
-	errCh <-chan error,
-	cancel context.CancelFunc,
-	newReq func(context.Context) *http.Request,
-	client *http.Client,
-	check func(*http.Response) bool,
-	format string,
-	args ...any,
-) {
-	t.Helper()
-	err := waitForRunRequestWithinResult(ctx, timeout, errCh, newReq, client, check, format, args...)
-	if err != nil {
-		cancel()
-		t.Fatalf("run did not become ready: %v", err)
-	}
+	}, client, check, "%s", label)
 }
 
 func waitForRunRequestWithinResult(
@@ -681,6 +654,13 @@ func TestGenerateCmd_OutputToFile(t *testing.T) {
 }
 
 func TestLogsCmd_MissingFile(t *testing.T) {
+	// A saved config that writes no audit file, so the developer's own config
+	// can never supply one.
+	cfgPath := filepath.Join(t.TempDir(), "pipelock.yaml")
+	if err := os.WriteFile(cfgPath, []byte("mode: balanced\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PIPELOCK_CONFIG", cfgPath)
 	cmd := rootCmd()
 	cmd.SetArgs([]string{"logs"})
 
@@ -842,7 +822,7 @@ func TestHealthcheckCmd_RegisteredInHelp(t *testing.T) {
 // TestRunCmd_Integration starts the proxy from a config file and verifies the
 // --mode flag overrides the file's mode (balanced -> strict) in /health.
 func TestRunCmd_Integration(t *testing.T) {
-	testport.WithRetry(t, 1, func(addrs []string) error {
+	testport.WithAddrs(t, 1, func(addrs []string) error {
 		addr := addrs[0]
 
 		// Write a balanced config; the --mode flag will override to strict
@@ -873,7 +853,8 @@ logging:
 		cmd.SetContext(ctx)
 		cmd.SetArgs([]string{"run", "--config", cfgPath, "--mode", "strict"})
 		cmd.SetOut(io.Discard)
-		cmd.SetErr(io.Discard)
+		stderr := &cliTestBuffer{}
+		cmd.SetErr(stderr)
 
 		errCh := make(chan error, 1)
 		go func() {
@@ -883,10 +864,8 @@ logging:
 		// Poll /health until the proxy is ready
 		client := &http.Client{Timeout: time.Second}
 		healthURL := "http://" + addr + "/health"
-		if err := waitForRunRequestWithinResult(ctx, 5*time.Second, errCh, func(reqCtx context.Context) *http.Request {
-			req, _ := http.NewRequestWithContext(reqCtx, http.MethodGet, healthURL, nil)
-			return req
-		}, client, func(resp *http.Response) bool {
+		run := cliTestRun{stderr: stderr, errCh: errCh, healthURL: healthURL}
+		if err := waitForRunHTTPResult(ctx, client, run, healthURL, func(resp *http.Response) bool {
 			return resp.StatusCode == http.StatusOK
 		}, "proxy health"); err != nil {
 			cancel()
@@ -919,9 +898,9 @@ logging:
 		select {
 		case err := <-errCh:
 			if err != nil {
-				t.Errorf("unexpected run error: %v", err)
+				return fmt.Errorf("unexpected run error: %w", err)
 			}
-		case <-time.After(10 * time.Second):
+		case <-time.After(testwait.Deadline(10 * time.Second)):
 			t.Fatal("run command did not shut down within timeout")
 		}
 		return nil
@@ -1038,7 +1017,7 @@ logging:
 }
 
 func TestRunCmd_ListenFlagOverride(t *testing.T) {
-	testport.WithRetry(t, 1, func(addrs []string) error {
+	testport.WithAddrs(t, 1, func(addrs []string) error {
 		addr := addrs[0]
 
 		ctx, cancel := context.WithCancel(context.Background())
@@ -1048,7 +1027,8 @@ func TestRunCmd_ListenFlagOverride(t *testing.T) {
 		cmd.SetContext(ctx)
 		cmd.SetArgs([]string{"run", "--listen", addr})
 		cmd.SetOut(io.Discard)
-		cmd.SetErr(io.Discard)
+		stderr := &cliTestBuffer{}
+		cmd.SetErr(stderr)
 
 		errCh := make(chan error, 1)
 		go func() {
@@ -1058,10 +1038,8 @@ func TestRunCmd_ListenFlagOverride(t *testing.T) {
 		// Poll /health until the proxy is ready
 		client := &http.Client{Timeout: time.Second}
 		healthURL := "http://" + addr + "/health"
-		if err := waitForRunRequestWithinResult(ctx, 5*time.Second, errCh, func(reqCtx context.Context) *http.Request {
-			req, _ := http.NewRequestWithContext(reqCtx, http.MethodGet, healthURL, nil)
-			return req
-		}, client, func(resp *http.Response) bool {
+		run := cliTestRun{stderr: stderr, errCh: errCh, healthURL: healthURL}
+		if err := waitForRunHTTPResult(ctx, client, run, healthURL, func(resp *http.Response) bool {
 			return resp.StatusCode == http.StatusOK
 		}, "proxy health"); err != nil {
 			cancel()
@@ -1072,9 +1050,9 @@ func TestRunCmd_ListenFlagOverride(t *testing.T) {
 		select {
 		case err := <-errCh:
 			if err != nil {
-				t.Errorf("unexpected run error: %v", err)
+				return fmt.Errorf("unexpected run error: %w", err)
 			}
-		case <-time.After(10 * time.Second):
+		case <-time.After(testwait.Deadline(10 * time.Second)):
 			t.Fatal("run command did not shut down within timeout")
 		}
 		return nil
@@ -1204,7 +1182,7 @@ func TestGenerateDockerCompose_OpenhandsToStdout(t *testing.T) {
 }
 
 func TestRunCmd_WithAgentArgs(t *testing.T) {
-	testport.WithRetry(t, 1, func(addrs []string) error {
+	testport.WithAddrs(t, 1, func(addrs []string) error {
 		addr := addrs[0]
 
 		ctx, cancel := context.WithCancel(context.Background())
@@ -1215,7 +1193,8 @@ func TestRunCmd_WithAgentArgs(t *testing.T) {
 		cmd.SetArgs([]string{"run", "--listen", addr, "--", "some-agent", "--flag"})
 
 		cmd.SetOut(io.Discard)
-		cmd.SetErr(io.Discard)
+		stderr := &cliTestBuffer{}
+		cmd.SetErr(stderr)
 
 		errCh := make(chan error, 1)
 		go func() {
@@ -1225,7 +1204,8 @@ func TestRunCmd_WithAgentArgs(t *testing.T) {
 		// Poll until healthy.
 		client := &http.Client{Timeout: time.Second}
 		healthURL := "http://" + addr + "/health"
-		if err := waitForRunHTTPResult(ctx, client, errCh, healthURL, func(resp *http.Response) bool {
+		run := cliTestRun{stderr: stderr, errCh: errCh, healthURL: healthURL}
+		if err := waitForRunHTTPResult(ctx, client, run, healthURL, func(resp *http.Response) bool {
 			return resp.StatusCode == http.StatusOK
 		}, "proxy health"); err != nil {
 			cancel()
@@ -1238,7 +1218,7 @@ func TestRunCmd_WithAgentArgs(t *testing.T) {
 			if err != nil {
 				return fmt.Errorf("unexpected error: %w", err)
 			}
-		case <-time.After(10 * time.Second):
+		case <-time.After(testwait.Deadline(10 * time.Second)):
 			t.Fatal("run did not shut down")
 		}
 
@@ -1250,7 +1230,7 @@ func TestRunCmd_WithAgentArgs(t *testing.T) {
 
 func TestRunCmd_DefaultMode(t *testing.T) {
 	// Run with no config, no flags - should use default balanced mode.
-	testport.WithRetry(t, 1, func(addrs []string) error {
+	testport.WithAddrs(t, 1, func(addrs []string) error {
 		addr := addrs[0]
 
 		ctx, cancel := context.WithCancel(context.Background())
@@ -1260,7 +1240,8 @@ func TestRunCmd_DefaultMode(t *testing.T) {
 		cmd.SetContext(ctx)
 		cmd.SetArgs([]string{"run", "--listen", addr})
 		cmd.SetOut(io.Discard)
-		cmd.SetErr(io.Discard)
+		stderr := &cliTestBuffer{}
+		cmd.SetErr(stderr)
 
 		errCh := make(chan error, 1)
 		go func() {
@@ -1270,7 +1251,8 @@ func TestRunCmd_DefaultMode(t *testing.T) {
 		// Wait until healthy, then check mode.
 		client := &http.Client{Timeout: time.Second}
 		healthURL := "http://" + addr + "/health"
-		if err := waitForRunHTTPResult(ctx, client, errCh, healthURL, func(resp *http.Response) bool {
+		run := cliTestRun{stderr: stderr, errCh: errCh, healthURL: healthURL}
+		if err := waitForRunHTTPResult(ctx, client, run, healthURL, func(resp *http.Response) bool {
 			var health map[string]any
 			_ = json.NewDecoder(resp.Body).Decode(&health)
 			return health["mode"] == config.ModeBalanced
@@ -1285,7 +1267,7 @@ func TestRunCmd_DefaultMode(t *testing.T) {
 			if err != nil {
 				return fmt.Errorf("unexpected error: %w", err)
 			}
-		case <-time.After(10 * time.Second):
+		case <-time.After(testwait.Deadline(10 * time.Second)):
 			t.Fatal("run did not shut down")
 		}
 		return nil
@@ -1319,7 +1301,7 @@ mode: "not-a-mode"
 
 func TestRunCmd_ModeFlag(t *testing.T) {
 	// Test that --mode strict works without a config file.
-	testport.WithRetry(t, 1, func(addrs []string) error {
+	testport.WithAddrs(t, 1, func(addrs []string) error {
 		addr := addrs[0]
 
 		ctx, cancel := context.WithCancel(context.Background())
@@ -1329,7 +1311,8 @@ func TestRunCmd_ModeFlag(t *testing.T) {
 		cmd.SetContext(ctx)
 		cmd.SetArgs([]string{"run", "--mode", "strict", "--listen", addr})
 		cmd.SetOut(io.Discard)
-		cmd.SetErr(io.Discard)
+		stderr := &cliTestBuffer{}
+		cmd.SetErr(stderr)
 
 		errCh := make(chan error, 1)
 		go func() {
@@ -1339,7 +1322,8 @@ func TestRunCmd_ModeFlag(t *testing.T) {
 		// Wait for healthy.
 		client := &http.Client{Timeout: time.Second}
 		healthURL := "http://" + addr + "/health"
-		if err := waitForRunHTTPResult(ctx, client, errCh, healthURL, func(resp *http.Response) bool {
+		run := cliTestRun{stderr: stderr, errCh: errCh, healthURL: healthURL}
+		if err := waitForRunHTTPResult(ctx, client, run, healthURL, func(resp *http.Response) bool {
 			var health map[string]any
 			_ = json.NewDecoder(resp.Body).Decode(&health)
 			return health["mode"] == config.ModeStrict
@@ -1354,7 +1338,7 @@ func TestRunCmd_ModeFlag(t *testing.T) {
 			if err != nil {
 				return fmt.Errorf("unexpected error: %w", err)
 			}
-		case <-time.After(10 * time.Second):
+		case <-time.After(testwait.Deadline(10 * time.Second)):
 			t.Fatal("run did not shut down")
 		}
 		return nil
@@ -1362,7 +1346,7 @@ func TestRunCmd_ModeFlag(t *testing.T) {
 }
 
 func TestRunCmd_WithConfigHotReload(t *testing.T) {
-	testport.WithRetry(t, 1, func(addrs []string) error {
+	testport.WithAddrs(t, 1, func(addrs []string) error {
 		addr := addrs[0]
 
 		dir := t.TempDir()
@@ -1395,9 +1379,16 @@ fetch_proxy:
 		// Wait for healthy.
 		client := &http.Client{Timeout: time.Second}
 		healthURL := "http://" + addr + "/health"
-		if err := waitForRunHTTPResult(ctx, client, errCh, healthURL, func(resp *http.Response) bool {
+		run := cliTestRun{stderr: stderr, errCh: errCh, healthURL: healthURL}
+		if err := waitForRunHTTPResult(ctx, client, run, healthURL, func(resp *http.Response) bool {
 			return resp.StatusCode == http.StatusOK
 		}, "proxy health"); err != nil {
+			cancel()
+			return err
+		}
+
+		reloaded, err := prepareConfigReloadResult(t, stderr, errCh, cfgPath)
+		if err != nil {
 			cancel()
 			return err
 		}
@@ -1415,11 +1406,18 @@ fetch_proxy:
 			t.Fatal(err)
 		}
 
-		waitForRunHTTP(t, ctx, client, errCh, cancel, healthURL, func(resp *http.Response) bool {
+		if err := awaitReloadCycleResult(reloaded, stderr, errCh); err != nil {
+			cancel()
+			return err
+		}
+		if err := waitForRunHTTPResult(ctx, client, run, healthURL, func(resp *http.Response) bool {
 			var health map[string]any
 			_ = json.NewDecoder(resp.Body).Decode(&health)
 			return health["mode"] == config.ModeStrict
-		}, "strict mode after hot reload")
+		}, "strict mode after hot reload"); err != nil {
+			cancel()
+			return err
+		}
 
 		cancel()
 		select {
@@ -1427,7 +1425,7 @@ fetch_proxy:
 			if err != nil {
 				return fmt.Errorf("unexpected error: %w", err)
 			}
-		case <-time.After(10 * time.Second):
+		case <-time.After(testwait.Deadline(10 * time.Second)):
 			t.Fatal("run did not shut down")
 		}
 		return nil
@@ -1462,7 +1460,7 @@ logging:
 }
 
 func TestRunCmd_ReloadToAskMode(t *testing.T) {
-	testport.WithRetry(t, 1, func(addrs []string) error {
+	testport.WithAddrs(t, 1, func(addrs []string) error {
 		addr := addrs[0]
 
 		dir := t.TempDir()
@@ -1497,14 +1495,19 @@ fetch_proxy:
 		// Wait for healthy.
 		client := &http.Client{Timeout: time.Second}
 		healthURL := "http://" + addr + "/health"
-		if err := waitForRunHTTPResult(ctx, client, errCh, healthURL, func(resp *http.Response) bool {
+		run := cliTestRun{stderr: stderr, errCh: errCh, healthURL: healthURL}
+		if err := waitForRunHTTPResult(ctx, client, run, healthURL, func(resp *http.Response) bool {
 			return resp.StatusCode == http.StatusOK
 		}, "proxy health"); err != nil {
 			cancel()
 			return err
 		}
 
-		reloaded := installReloadWaiter(t)
+		reloaded, err := prepareConfigReloadResult(t, stderr, errCh, cfgPath)
+		if err != nil {
+			cancel()
+			return err
+		}
 
 		// Reload config to action: ask and audit mode. The mode change is the
 		// observable signal that the reload carrying ask-mode config landed.
@@ -1526,12 +1529,18 @@ response_scanning:
 		// failure threshold under the heavy -race CI job. Once the cycle has
 		// run, the new config is live, so the health check below confirms the
 		// effect immediately rather than polling against a wall-clock deadline.
-		awaitReloadCycle(t, reloaded, stderr, errCh, cancel)
-		waitForRunHTTPWithin(t, reloadWaitBackstop, ctx, client, errCh, cancel, healthURL, func(resp *http.Response) bool {
+		if err := awaitReloadCycleResult(reloaded, stderr, errCh); err != nil {
+			cancel()
+			return err
+		}
+		if err := waitForRunHTTPWithinResult(reloadWaitBackstop, ctx, client, errCh, healthURL, func(resp *http.Response) bool {
 			var health map[string]any
 			_ = json.NewDecoder(resp.Body).Decode(&health)
 			return health["mode"] == config.ModeAudit
-		}, "%s", "audit ask-mode config after hot reload")
+		}, "audit ask-mode config after hot reload"); err != nil {
+			cancel()
+			return err
+		}
 
 		cancel()
 		select {
@@ -1539,7 +1548,7 @@ response_scanning:
 			if err != nil {
 				return fmt.Errorf("unexpected error: %w", err)
 			}
-		case <-time.After(10 * time.Second):
+		case <-time.After(testwait.Deadline(10 * time.Second)):
 			t.Fatal("run did not shut down")
 		}
 		return nil
@@ -1547,7 +1556,7 @@ response_scanning:
 }
 
 func TestRunCmd_WithAskModeApprover(t *testing.T) {
-	testport.WithRetry(t, 1, func(addrs []string) error {
+	testport.WithAddrs(t, 1, func(addrs []string) error {
 		addr := addrs[0]
 
 		dir := t.TempDir()
@@ -1574,7 +1583,8 @@ response_scanning:
 		cmd.SetContext(ctx)
 		cmd.SetArgs([]string{"run", "--config", cfgPath})
 		cmd.SetOut(io.Discard)
-		cmd.SetErr(io.Discard)
+		stderr := &cliTestBuffer{}
+		cmd.SetErr(stderr)
 
 		errCh := make(chan error, 1)
 		go func() {
@@ -1584,7 +1594,8 @@ response_scanning:
 		// Wait for healthy.
 		client := &http.Client{Timeout: time.Second}
 		healthURL := "http://" + addr + "/health"
-		if err := waitForRunHTTPResult(ctx, client, errCh, healthURL, func(resp *http.Response) bool {
+		run := cliTestRun{stderr: stderr, errCh: errCh, healthURL: healthURL}
+		if err := waitForRunHTTPResult(ctx, client, run, healthURL, func(resp *http.Response) bool {
 			return resp.StatusCode == http.StatusOK
 		}, "proxy health"); err != nil {
 			cancel()
@@ -1598,7 +1609,7 @@ response_scanning:
 			if err != nil {
 				return fmt.Errorf("unexpected error: %w", err)
 			}
-		case <-time.After(10 * time.Second):
+		case <-time.After(testwait.Deadline(10 * time.Second)):
 			t.Fatal("run did not shut down")
 		}
 		return nil
@@ -1606,7 +1617,7 @@ response_scanning:
 }
 
 func TestRunCmd_ForwardProxyBanner(t *testing.T) {
-	testport.WithRetry(t, 1, func(addrs []string) error {
+	testport.WithAddrs(t, 1, func(addrs []string) error {
 		addr := addrs[0]
 
 		dir := t.TempDir()
@@ -1628,12 +1639,12 @@ forward_proxy:
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 
-		var stderrBuf bytes.Buffer
+		stderrBuf := &cliTestBuffer{}
 		cmd := rootCmd()
 		cmd.SetContext(ctx)
 		cmd.SetArgs([]string{"run", "--config", cfgPath})
 		cmd.SetOut(io.Discard)
-		cmd.SetErr(&stderrBuf)
+		cmd.SetErr(stderrBuf)
 
 		errCh := make(chan error, 1)
 		go func() {
@@ -1643,7 +1654,8 @@ forward_proxy:
 		// Wait for healthy.
 		client := &http.Client{Timeout: time.Second}
 		healthURL := "http://" + addr + "/health"
-		if err := waitForRunHTTPResult(ctx, client, errCh, healthURL, func(resp *http.Response) bool {
+		run := cliTestRun{stderr: stderrBuf, errCh: errCh, healthURL: healthURL}
+		if err := waitForRunHTTPResult(ctx, client, run, healthURL, func(resp *http.Response) bool {
 			return resp.StatusCode == http.StatusOK
 		}, "proxy health"); err != nil {
 			cancel()
@@ -1670,7 +1682,7 @@ forward_proxy:
 			if cmdErr != nil {
 				return fmt.Errorf("unexpected error: %w", cmdErr)
 			}
-		case <-time.After(10 * time.Second):
+		case <-time.After(testwait.Deadline(10 * time.Second)):
 			t.Fatal("run did not shut down")
 		}
 
@@ -1682,10 +1694,104 @@ forward_proxy:
 	})
 }
 
+// TestRunExitWaitErrorsReportTheExit checks that every errCh wait helper fails
+// when the run exits and keeps the run's own error.
+func TestRunExitWaitErrorsReportTheExit(t *testing.T) {
+	waits := []struct {
+		name string
+		wait func(errCh <-chan error) error
+	}{
+		{"HTTP startup", func(errCh <-chan error) error {
+			const healthURL = "http://proxy.vendor.example/health"
+			return waitForRunHTTPResult(t.Context(), &http.Client{}, cliTestRun{stderr: &cliTestBuffer{}, errCh: errCh, healthURL: healthURL}, healthURL, func(resp *http.Response) bool {
+				return resp.StatusCode == http.StatusOK
+			}, "owned health")
+		}},
+		{"reload startup", func(errCh <-chan error) error {
+			_, err := prepareConfigReloadResult(t, &cliTestBuffer{}, errCh, "config.yaml")
+			return err
+		}},
+		{"reload cycle", func(errCh <-chan error) error {
+			return awaitReloadCycleResult(make(chan struct{}), &cliTestBuffer{}, errCh)
+		}},
+		{"cli output", func(errCh <-chan error) error {
+			return waitForCLIOutputResult(&cliTestBuffer{}, errCh, "never printed")
+		}},
+	}
+	exits := []struct {
+		name   string
+		cmdErr error
+	}{
+		{"failure", errors.New("config validation failed")},
+		{"clean exit", nil},
+	}
+	for _, w := range waits {
+		for _, e := range exits {
+			t.Run(w.name+"/"+e.name, func(t *testing.T) {
+				errCh := make(chan error, 1)
+				errCh <- e.cmdErr
+				got := w.wait(errCh)
+				if got == nil {
+					t.Fatal("wait returned nil after the run exited")
+				}
+				if e.cmdErr != nil && !errors.Is(got, e.cmdErr) {
+					t.Fatalf("wait error %v lost the run error %v", got, e.cmdErr)
+				}
+			})
+		}
+	}
+}
+
+// TestPrepareConfigReloadResultWaitsForStartupBanner checks that reload
+// preparation stays blocked while the run is alive until this config path's
+// startup banner appears. Earlier startup output and the banner for another
+// path must not release a config rewrite. It runs on synctest's fake clock so
+// the negative check happens only after the output poller has observed the
+// other path's banner, not after a wall-clock window it may never have used.
+func TestPrepareConfigReloadResultWaitsForStartupBanner(t *testing.T) {
+	synctest.Test(t, checkPrepareConfigReloadResultWaitsForStartupBanner)
+}
+
+func checkPrepareConfigReloadResultWaitsForStartupBanner(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "test.yaml")
+	buf := &cliTestBuffer{}
+	errCh := make(chan error, 1)
+	type prepared struct {
+		reloaded <-chan struct{}
+		err      error
+	}
+	done := make(chan prepared, 1)
+	go func() {
+		reloaded, err := prepareConfigReloadResult(t, buf, errCh, cfgPath)
+		done <- prepared{reloaded, err}
+	}()
+
+	_, _ = fmt.Fprintf(buf, "  Listen: 127.0.0.1:0\n  Config: %s.other (hot-reload enabled; rejected security downgrades require restart)\n", cfgPath)
+	// Advance past several poll ticks, then let every goroutine settle, so the
+	// poller has read the buffer before the negative check.
+	<-time.After(50 * time.Millisecond)
+	synctest.Wait()
+	select {
+	case got := <-done:
+		t.Fatalf("reload preparation returned before the startup banner: %+v", got)
+	default:
+	}
+
+	_, _ = fmt.Fprintf(buf, "  Config: %s (hot-reload enabled; rejected security downgrades require restart)\n", cfgPath)
+	select {
+	case got := <-done:
+		if got.err != nil || got.reloaded == nil {
+			t.Fatalf("reload preparation after the startup banner = %+v, want an armed waiter", got)
+		}
+	case <-time.After(testwait.Deadline(5 * time.Second)):
+		t.Fatal("reload preparation did not return after the startup banner")
+	}
+}
+
 // TestRunCmd_ReloadRejectsForwardProxyEnable verifies that enabling forward_proxy
 // via hot reload is rejected and the proxy keeps it disabled.
 func TestRunCmd_ReloadRejectsForwardProxyEnable(t *testing.T) {
-	testport.WithRetry(t, 1, func(addrs []string) error {
+	testport.WithAddrs(t, 1, func(addrs []string) error {
 		addr := addrs[0]
 
 		dir := t.TempDir()
@@ -1714,7 +1820,8 @@ logging:
 		cmd.SetContext(ctx)
 		cmd.SetArgs([]string{"run", "--config", cfgPath})
 		cmd.SetOut(io.Discard)
-		cmd.SetErr(io.Discard)
+		stderr := &cliTestBuffer{}
+		cmd.SetErr(stderr)
 
 		errCh := make(chan error, 1)
 		go func() {
@@ -1724,14 +1831,19 @@ logging:
 		// Wait for healthy.
 		client := &http.Client{Timeout: time.Second}
 		healthURL := "http://" + addr + "/health"
-		if err := waitForRunHTTPResult(ctx, client, errCh, healthURL, func(resp *http.Response) bool {
+		run := cliTestRun{stderr: stderr, errCh: errCh, healthURL: healthURL}
+		if err := waitForRunHTTPResult(ctx, client, run, healthURL, func(resp *http.Response) bool {
 			return resp.StatusCode == http.StatusOK
 		}, "proxy health"); err != nil {
 			cancel()
 			return err
 		}
 
-		reloaded := installReloadWaiter(t)
+		reloaded, err := prepareConfigReloadResult(t, stderr, errCh, cfgPath)
+		if err != nil {
+			cancel()
+			return err
+		}
 
 		// Hot-reload: enable forward_proxy (should be rejected)
 		updatedCfg := fmt.Sprintf(`version: 1
@@ -1754,12 +1866,16 @@ logging:
 		// Gate on the reload-cycle-complete signal so fsnotify delivery latency
 		// is not the failure threshold; the short poll below then only covers
 		// audit-log file flush, which is fast.
-		awaitReloadCycle(t, reloaded, nil, errCh, cancel)
+		if err := awaitReloadCycleResult(reloaded, nil, errCh); err != nil {
+			cancel()
+			return err
+		}
+		var runErr error
 		testwait.For(t, reloadWaitBackstop, func() bool {
 			select {
 			case cmdErr := <-errCh:
-				cancel()
-				t.Fatalf("run exited before rejected reload log: %v", cmdErr)
+				runErr = runExitedError("before rejected reload log", cmdErr, nil)
+				return true
 			default:
 			}
 			logBytes, err := os.ReadFile(filepath.Clean(logPath))
@@ -1768,12 +1884,19 @@ logging:
 			}
 			return strings.Contains(string(logBytes), "forward proxy cannot be enabled via reload")
 		}, "rejected forward proxy reload log")
+		if runErr != nil {
+			cancel()
+			return runErr
+		}
 
-		waitForRunHTTP(t, ctx, client, errCh, cancel, healthURL, func(resp *http.Response) bool {
+		if err := waitForRunHTTPResult(ctx, client, run, healthURL, func(resp *http.Response) bool {
 			var health map[string]any
 			_ = json.NewDecoder(resp.Body).Decode(&health)
 			return health["forward_proxy_enabled"] == false
-		}, "forward proxy remains disabled after rejected reload")
+		}, "forward proxy remains disabled after rejected reload"); err != nil {
+			cancel()
+			return err
+		}
 
 		cancel()
 		select {
@@ -1781,7 +1904,7 @@ logging:
 			if cmdErr != nil {
 				return fmt.Errorf("unexpected error: %w", cmdErr)
 			}
-		case <-time.After(10 * time.Second):
+		case <-time.After(testwait.Deadline(10 * time.Second)):
 			t.Fatal("run did not shut down")
 		}
 		return nil
@@ -1862,7 +1985,7 @@ func TestRunCmd_MCPListenInHelp(t *testing.T) {
 }
 
 func TestRunCmd_MCPListenBanner(t *testing.T) {
-	testport.WithRetry(t, 2, func(addrs []string) error {
+	testport.WithAddrs(t, 2, func(addrs []string) error {
 		fetchAddr := addrs[0]
 		mcpAddr := addrs[1]
 
@@ -1889,7 +2012,8 @@ func TestRunCmd_MCPListenBanner(t *testing.T) {
 		// Wait for fetch proxy health.
 		client := &http.Client{Timeout: time.Second}
 		healthURL := "http://" + fetchAddr + "/health"
-		if err := waitForRunHTTPResult(ctx, client, errCh, healthURL, func(resp *http.Response) bool {
+		run := cliTestRun{stderr: errBuf, errCh: errCh, healthURL: healthURL}
+		if err := waitForRunHTTPResult(ctx, client, run, healthURL, func(resp *http.Response) bool {
 			return resp.StatusCode == http.StatusOK
 		}, "fetch proxy health"); err != nil {
 			cancel()
@@ -1898,12 +2022,18 @@ func TestRunCmd_MCPListenBanner(t *testing.T) {
 
 		// Verify MCP listener health endpoint.
 		mcpHealthURL := "http://" + mcpAddr + "/health"
-		waitForRunHTTP(t, ctx, client, errCh, cancel, mcpHealthURL, func(resp *http.Response) bool {
+		if err := waitForRunHTTPResult(ctx, client, run, mcpHealthURL, func(resp *http.Response) bool {
 			return resp.StatusCode == http.StatusOK
-		}, "MCP listener health")
+		}, "MCP listener health"); err != nil {
+			cancel()
+			return err
+		}
 
 		// Verify banner mentions MCP.
-		waitForCLIOutput(t, errBuf, errCh, cancel, "MCP:")
+		if err := waitForCLIOutputResult(errBuf, errCh, "MCP:"); err != nil {
+			cancel()
+			return err
+		}
 
 		cancel()
 		select {
@@ -1911,7 +2041,7 @@ func TestRunCmd_MCPListenBanner(t *testing.T) {
 			if cmdErr != nil {
 				return fmt.Errorf("unexpected error: %w", cmdErr)
 			}
-		case <-time.After(10 * time.Second):
+		case <-time.After(testwait.Deadline(10 * time.Second)):
 			t.Fatal("run did not shut down")
 		}
 		return nil
@@ -1930,7 +2060,7 @@ func TestRunCmd_MCPListenStartupFailure(t *testing.T) {
 	defer blocker.Close() //nolint:errcheck // test
 	occupiedPort := blocker.Addr().String()
 
-	testport.WithRetry(t, 1, func(addrs []string) error {
+	testport.WithAddrs(t, 1, func(addrs []string) error {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 
@@ -1958,7 +2088,7 @@ func TestRunCmd_MCPListenStartupFailure(t *testing.T) {
 }
 
 func TestRunCmd_MCPListenReloadUsesResolvedConfigForWarnings(t *testing.T) {
-	testport.WithRetry(t, 2, func(addrs []string) error {
+	testport.WithAddrs(t, 2, func(addrs []string) error {
 		fetchAddr := addrs[0]
 		mcpAddr := addrs[1]
 
@@ -1996,14 +2126,19 @@ fetch_proxy:
 
 		client := &http.Client{Timeout: time.Second}
 		healthURL := "http://" + fetchAddr + "/health"
-		if err := waitForRunHTTPResult(ctx, client, errCh, healthURL, func(resp *http.Response) bool {
+		run := cliTestRun{stderr: stderr, errCh: errCh, healthURL: healthURL}
+		if err := waitForRunHTTPResult(ctx, client, run, healthURL, func(resp *http.Response) bool {
 			return resp.StatusCode == http.StatusOK
 		}, "fetch proxy health"); err != nil {
 			cancel()
 			return err
 		}
 
-		reloaded := installReloadWaiter(t)
+		reloaded, err := prepareConfigReloadResult(t, stderr, errCh, cfgPath)
+		if err != nil {
+			cancel()
+			return err
+		}
 
 		updatedCfg := fmt.Sprintf(`version: 1
 mode: strict
@@ -2017,12 +2152,18 @@ fetch_proxy:
 			t.Fatal(err)
 		}
 
-		awaitReloadCycle(t, reloaded, stderr, errCh, cancel)
-		waitForRunHTTPWithin(t, reloadWaitBackstop, ctx, client, errCh, cancel, healthURL, func(resp *http.Response) bool {
+		if err := awaitReloadCycleResult(reloaded, stderr, errCh); err != nil {
+			cancel()
+			return err
+		}
+		if err := waitForRunHTTPWithinResult(reloadWaitBackstop, ctx, client, errCh, healthURL, func(resp *http.Response) bool {
 			var health map[string]any
 			_ = json.NewDecoder(resp.Body).Decode(&health)
 			return health["mode"] == config.ModeStrict
-		}, "%s", "strict mode after hot reload")
+		}, "strict mode after hot reload"); err != nil {
+			cancel()
+			return err
+		}
 
 		cancel()
 		select {
@@ -2030,7 +2171,7 @@ fetch_proxy:
 			if cmdErr != nil {
 				return fmt.Errorf("unexpected error: %w", cmdErr)
 			}
-		case <-time.After(10 * time.Second):
+		case <-time.After(testwait.Deadline(10 * time.Second)):
 			t.Fatal("run did not shut down")
 		}
 
@@ -2049,7 +2190,7 @@ fetch_proxy:
 }
 
 func TestRunCmd_MCPListenReloadStrictAllowsKillSwitchAPIToken(t *testing.T) {
-	testport.WithRetry(t, 2, func(addrs []string) error {
+	testport.WithAddrs(t, 2, func(addrs []string) error {
 		fetchAddr := addrs[0]
 		mcpAddr := addrs[1]
 
@@ -2079,8 +2220,8 @@ fetch_proxy:
 			"--mcp-upstream", "http://localhost:19999",
 		})
 		cmd.SetOut(io.Discard)
-		var stderr bytes.Buffer
-		cmd.SetErr(&stderr)
+		stderr := &cliTestBuffer{}
+		cmd.SetErr(stderr)
 
 		errCh := make(chan error, 1)
 		go func() {
@@ -2089,7 +2230,8 @@ fetch_proxy:
 
 		client := &http.Client{Timeout: time.Second}
 		healthURL := "http://" + fetchAddr + "/health"
-		if err := waitForRunHTTPResult(ctx, client, errCh, healthURL, func(resp *http.Response) bool {
+		run := cliTestRun{stderr: stderr, errCh: errCh, healthURL: healthURL}
+		if err := waitForRunHTTPResult(ctx, client, run, healthURL, func(resp *http.Response) bool {
 			return resp.StatusCode == http.StatusOK
 		}, "fetch proxy health"); err != nil {
 			cancel()
@@ -2097,16 +2239,21 @@ fetch_proxy:
 		}
 
 		statusURL := "http://" + fetchAddr + "/api/v1/killswitch/status"
-		statusReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, statusURL, nil)
-		statusReq.Header.Set("Authorization", "Bearer reload-token")
-		resp, err := client.Do(statusReq)
+		if err := waitForRunRequestWithinResult(ctx, 5*time.Second, errCh, func(reqCtx context.Context) *http.Request {
+			req, _ := http.NewRequestWithContext(reqCtx, http.MethodGet, statusURL, nil)
+			req.Header.Set("Authorization", "Bearer reload-token")
+			return req
+		}, client, func(resp *http.Response) bool {
+			return resp.StatusCode == http.StatusServiceUnavailable
+		}, "kill switch status before reload"); err != nil {
+			cancel()
+			return err
+		}
+
+		reloaded, err := prepareConfigReloadResult(t, stderr, errCh, cfgPath)
 		if err != nil {
 			cancel()
-			t.Fatalf("kill switch status request failed before reload: %v", err)
-		}
-		_ = resp.Body.Close()
-		if resp.StatusCode != http.StatusServiceUnavailable {
-			t.Fatalf("expected 503 before reload, got %d", resp.StatusCode)
+			return err
 		}
 
 		updatedCfg := fmt.Sprintf(`version: 1
@@ -2123,27 +2270,20 @@ kill_switch:
 			t.Fatal(err)
 		}
 
-		lastReloadWrite := time.Now()
-		waitForRunRequestWithin(t, ctx, 15*time.Second, errCh, cancel, func(reqCtx context.Context) *http.Request {
+		if err := awaitReloadCycleResult(reloaded, stderr, errCh); err != nil {
+			cancel()
+			return err
+		}
+		if err := waitForRunRequestWithinResult(ctx, 15*time.Second, errCh, func(reqCtx context.Context) *http.Request {
 			req, _ := http.NewRequestWithContext(reqCtx, http.MethodGet, statusURL, nil)
 			req.Header.Set("Authorization", "Bearer reload-token")
 			return req
 		}, client, func(resp *http.Response) bool {
-			if resp.StatusCode == http.StatusOK {
-				return true
-			}
-			// /health can become reachable before the config watcher has armed.
-			// Rewriting the same target config gives the watcher another observable
-			// event without weakening the reload assertion.
-			if time.Since(lastReloadWrite) >= 250*time.Millisecond {
-				if err := os.WriteFile(cfgPath, []byte(updatedCfg), 0o600); err != nil {
-					cancel()
-					t.Fatalf("rewrite updated config: %v", err)
-				}
-				lastReloadWrite = time.Now()
-			}
-			return false
-		}, "kill switch API token after strict-mode reload")
+			return resp.StatusCode == http.StatusOK
+		}, "kill switch API token after strict-mode reload"); err != nil {
+			cancel()
+			return err
+		}
 
 		cancel()
 		select {
@@ -2151,7 +2291,7 @@ kill_switch:
 			if cmdErr != nil {
 				return fmt.Errorf("unexpected error: %w", cmdErr)
 			}
-		case <-time.After(10 * time.Second):
+		case <-time.After(testwait.Deadline(10 * time.Second)):
 			t.Fatal("run did not shut down")
 		}
 
@@ -2202,8 +2342,8 @@ func TestDemoCmd_Basic(t *testing.T) {
 		t.Fatal(err)
 	}
 	output := buf.String()
-	if !strings.Contains(output, "7/7 attacks blocked") {
-		t.Errorf("expected all 7 attacks blocked, got: %s", output)
+	if !strings.Contains(output, "4/4 attacks blocked") {
+		t.Errorf("expected all 4 attacks blocked, got: %s", output)
 	}
 }
 
@@ -2232,7 +2372,7 @@ func TestGenerateDockerComposeCmd_WriteError(t *testing.T) {
 }
 
 func TestRunCmd_ReloadRejectsMetricsListenChange(t *testing.T) {
-	testport.WithRetry(t, 3, func(addrs []string) error {
+	testport.WithAddrs(t, 3, func(addrs []string) error {
 		mainAddr := addrs[0]
 		metricsAddr := addrs[1]
 		newMetricsAddr := addrs[2]
@@ -2268,14 +2408,19 @@ fetch_proxy:
 		// Wait for healthy.
 		client := &http.Client{Timeout: time.Second}
 		healthURL := "http://" + mainAddr + "/health"
-		if err := waitForRunHTTPResult(ctx, client, errCh, healthURL, func(resp *http.Response) bool {
+		run := cliTestRun{stderr: stderr, errCh: errCh, healthURL: healthURL}
+		if err := waitForRunHTTPResult(ctx, client, run, healthURL, func(resp *http.Response) bool {
 			return resp.StatusCode == http.StatusOK
 		}, "proxy health"); err != nil {
 			cancel()
 			return err
 		}
 
-		reloaded := installReloadWaiter(t)
+		reloaded, err := prepareConfigReloadResult(t, stderr, errCh, cfgPath)
+		if err != nil {
+			cancel()
+			return err
+		}
 
 		// Hot-reload: change metrics_listen (should be rejected).
 		updatedCfg := fmt.Sprintf(`version: 1
@@ -2300,7 +2445,7 @@ fetch_proxy:
 			if cmdErr != nil {
 				return fmt.Errorf("unexpected error: %w", cmdErr)
 			}
-		case <-time.After(10 * time.Second):
+		case <-time.After(testwait.Deadline(10 * time.Second)):
 			t.Fatal("run did not shut down")
 		}
 
@@ -2313,7 +2458,7 @@ fetch_proxy:
 }
 
 func TestRunCmd_ReloadLicenseKeyChange(t *testing.T) {
-	testport.WithRetry(t, 1, func(addrs []string) error {
+	testport.WithAddrs(t, 1, func(addrs []string) error {
 		mainAddr := addrs[0]
 
 		dir := t.TempDir()
@@ -2347,14 +2492,19 @@ fetch_proxy:
 		// Wait for healthy.
 		client := &http.Client{Timeout: time.Second}
 		healthURL := "http://" + mainAddr + "/health"
-		if err := waitForRunHTTPResult(ctx, client, errCh, healthURL, func(resp *http.Response) bool {
+		run := cliTestRun{stderr: stderr, errCh: errCh, healthURL: healthURL}
+		if err := waitForRunHTTPResult(ctx, client, run, healthURL, func(resp *http.Response) bool {
 			return resp.StatusCode == http.StatusOK
 		}, "proxy health"); err != nil {
 			cancel()
 			return err
 		}
 
-		reloaded := installReloadWaiter(t)
+		reloaded, err := prepareConfigReloadResult(t, stderr, errCh, cfgPath)
+		if err != nil {
+			cancel()
+			return err
+		}
 
 		// Hot-reload: change license_key (should warn).
 		updatedCfg := fmt.Sprintf(`version: 1
@@ -2379,7 +2529,7 @@ fetch_proxy:
 			if cmdErr != nil {
 				return fmt.Errorf("unexpected error: %w", cmdErr)
 			}
-		case <-time.After(10 * time.Second):
+		case <-time.After(testwait.Deadline(10 * time.Second)):
 			t.Fatal("run did not shut down")
 		}
 
@@ -2392,7 +2542,7 @@ fetch_proxy:
 }
 
 func TestRunCmd_ReloadLicenseNoSpuriousWarning(t *testing.T) {
-	testport.WithRetry(t, 1, func(addrs []string) error {
+	testport.WithAddrs(t, 1, func(addrs []string) error {
 		mainAddr := addrs[0]
 
 		dir := t.TempDir()
@@ -2426,14 +2576,19 @@ fetch_proxy:
 		// Wait for healthy.
 		client := &http.Client{Timeout: time.Second}
 		healthURL := "http://" + mainAddr + "/health"
-		if err := waitForRunHTTPResult(ctx, client, errCh, healthURL, func(resp *http.Response) bool {
+		run := cliTestRun{stderr: stderr, errCh: errCh, healthURL: healthURL}
+		if err := waitForRunHTTPResult(ctx, client, run, healthURL, func(resp *http.Response) bool {
 			return resp.StatusCode == http.StatusOK
 		}, "proxy health"); err != nil {
 			cancel()
 			return err
 		}
 
-		reloaded := installReloadWaiter(t)
+		reloaded, err := prepareConfigReloadResult(t, stderr, errCh, cfgPath)
+		if err != nil {
+			cancel()
+			return err
+		}
 
 		// Hot-reload: same license_key, change something else (mode).
 		updatedCfg := fmt.Sprintf(`version: 1
@@ -2458,7 +2613,7 @@ fetch_proxy:
 			if cmdErr != nil {
 				return fmt.Errorf("unexpected error: %w", cmdErr)
 			}
-		case <-time.After(10 * time.Second):
+		case <-time.After(testwait.Deadline(10 * time.Second)):
 			t.Fatal("run did not shut down")
 		}
 
@@ -2471,7 +2626,7 @@ fetch_proxy:
 }
 
 func TestRunCmd_ReloadLicenseFileChange(t *testing.T) {
-	testport.WithRetry(t, 1, func(addrs []string) error {
+	testport.WithAddrs(t, 1, func(addrs []string) error {
 		mainAddr := addrs[0]
 
 		dir := t.TempDir()
@@ -2504,7 +2659,8 @@ fetch_proxy:
 		// Wait for healthy.
 		client := &http.Client{Timeout: time.Second}
 		healthURL := "http://" + mainAddr + "/health"
-		if err := waitForRunHTTPResult(ctx, client, errCh, healthURL, func(resp *http.Response) bool {
+		run := cliTestRun{stderr: stderr, errCh: errCh, healthURL: healthURL}
+		if err := waitForRunHTTPResult(ctx, client, run, healthURL, func(resp *http.Response) bool {
 			return resp.StatusCode == http.StatusOK
 		}, "proxy health"); err != nil {
 			cancel()
@@ -2517,7 +2673,11 @@ fetch_proxy:
 			t.Fatal(writeErr)
 		}
 
-		reloaded := installReloadWaiter(t)
+		reloaded, err := prepareConfigReloadResult(t, stderr, errCh, cfgPath)
+		if err != nil {
+			cancel()
+			return err
+		}
 
 		// Hot-reload: add license_file (should warn about license inputs change).
 		updatedCfg := fmt.Sprintf(`version: 1
@@ -2542,7 +2702,7 @@ fetch_proxy:
 			if cmdErr != nil {
 				return fmt.Errorf("unexpected error: %w", cmdErr)
 			}
-		case <-time.After(10 * time.Second):
+		case <-time.After(testwait.Deadline(10 * time.Second)):
 			t.Fatal("run did not shut down")
 		}
 
@@ -2555,7 +2715,7 @@ fetch_proxy:
 }
 
 func TestRunCmd_WebSocketBanner(t *testing.T) {
-	testport.WithRetry(t, 1, func(addrs []string) error {
+	testport.WithAddrs(t, 1, func(addrs []string) error {
 		addr := addrs[0]
 
 		dir := t.TempDir()
@@ -2591,14 +2751,18 @@ websocket_proxy:
 		// Wait for healthy.
 		client := &http.Client{Timeout: time.Second}
 		healthURL := "http://" + addr + "/health"
-		if err := waitForRunHTTPResult(ctx, client, errCh, healthURL, func(resp *http.Response) bool {
+		run := cliTestRun{stderr: stderr, errCh: errCh, healthURL: healthURL}
+		if err := waitForRunHTTPResult(ctx, client, run, healthURL, func(resp *http.Response) bool {
 			return resp.StatusCode == http.StatusOK
 		}, "proxy health"); err != nil {
 			cancel()
 			return err
 		}
 
-		waitForCLIOutput(t, stderr, errCh, cancel, "WebSocket proxy enabled")
+		if err := waitForCLIOutputResult(stderr, errCh, "WebSocket proxy enabled"); err != nil {
+			cancel()
+			return err
+		}
 		if !stderr.contains("WebSocket proxy enabled") {
 			t.Errorf("expected WS banner, got:\n%s", stderr.String())
 		}
@@ -2607,9 +2771,9 @@ websocket_proxy:
 		select {
 		case err := <-errCh:
 			if err != nil {
-				t.Errorf("unexpected run error: %v", err)
+				return fmt.Errorf("unexpected run error: %w", err)
 			}
-		case <-time.After(10 * time.Second):
+		case <-time.After(testwait.Deadline(10 * time.Second)):
 			t.Fatal("run did not shut down")
 		}
 		return nil

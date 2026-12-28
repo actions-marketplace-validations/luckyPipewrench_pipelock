@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -1467,6 +1468,209 @@ func TestDeclaredLoopbackForwardersInstallAndRevoke(t *testing.T) {
 	}
 }
 
+func TestLoopbackInstallDropsStaleRestoreJournal(t *testing.T) {
+	env, _, _ := newFakeEnv(t)
+	configPath := filepath.Join(env.configDir, "pipelock.yaml")
+	unitDir := filepath.Dir(env.proxyForwarderSocketPath)
+	socket := filepath.Join(unitDir, loopbackForwarderUnitBase("127.0.0.1", 9200)+".socket")
+	if err := os.WriteFile(socket, []byte("operator\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	journal := doorwayRestoreJournalPath(env.loopbackForwarderInvPath)
+	if err := os.MkdirAll(filepath.Dir(journal), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(journal, []byte(filepath.Clean(socket)+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	configured := `containment:
+  loopback_services:
+    - host: 127.0.0.1
+      port: 9200
+      owner: search-team
+      reason: local retrieval
+      expires_at: ` + futureExpiryForTest + `
+`
+	if err := os.WriteFile(configPath, []byte(configured), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := stepInstallNetworkNamespace().apply(context.Background(), env); err != nil {
+		t.Fatalf("install = %v", err)
+	}
+	if data, err := os.ReadFile(filepath.Clean(journal)); err == nil && strings.Contains(string(data), filepath.Clean(socket)) {
+		t.Fatalf("journal still lists the rewritten unit: %s", data)
+	}
+	env.restoredBackups = nil
+	env.archivedBackups = nil
+	if err := restoreJournaledBackup(env, env.loopbackForwarderInvPath, socket); err != nil {
+		t.Fatalf("restore after reinstall = %v", err)
+	}
+	got, err := os.ReadFile(filepath.Clean(socket))
+	if err != nil || string(got) != "operator\n" {
+		t.Fatalf("restored socket = %q, %v", got, err)
+	}
+}
+
+func TestLoopbackInstallJournalErrorRestoresUnit(t *testing.T) {
+	env, _, _ := newFakeEnv(t)
+	configPath := filepath.Join(env.configDir, "pipelock.yaml")
+	unitDir := filepath.Dir(env.proxyForwarderSocketPath)
+	socket := filepath.Join(unitDir, loopbackForwarderUnitBase("127.0.0.1", 9200)+".socket")
+	if err := os.WriteFile(socket, []byte("operator\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	journal := doorwayRestoreJournalPath(env.loopbackForwarderInvPath)
+	if err := os.MkdirAll(filepath.Dir(journal), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	other := filepath.Join(unitDir, "other-kept.socket")
+	if err := os.WriteFile(journal, []byte(filepath.Clean(socket)+"\n"+other+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	configured := `containment:
+  loopback_services:
+    - host: 127.0.0.1
+      port: 9200
+      owner: search-team
+      reason: local retrieval
+      expires_at: ` + futureExpiryForTest + `
+`
+	if err := os.WriteFile(configPath, []byte(configured), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	originalWrite := env.writeFile
+	env.writeFile = func(path string, contents []byte, mode os.FileMode) error {
+		if path == journal {
+			return errors.New("journal write failed")
+		}
+		return originalWrite(path, contents, mode)
+	}
+
+	install := stepInstallNetworkNamespace()
+	applied, err := install.apply(context.Background(), env)
+	if err == nil || !strings.Contains(err.Error(), "journal write failed") {
+		t.Fatalf("install = %v, want the journal write failure", err)
+	}
+	if !applied {
+		t.Fatal("written unit was left outside the undo set")
+	}
+	if undoErr := install.undo(context.Background(), env); undoErr != nil {
+		t.Fatalf("undo = %v", undoErr)
+	}
+	got, err := os.ReadFile(filepath.Clean(socket))
+	if err != nil || string(got) != "operator\n" {
+		t.Fatalf("socket after undo = %q, %v", got, err)
+	}
+}
+
+func TestLoopbackInstallUndoRestoresJournalEntry(t *testing.T) {
+	env, _, out := newFakeEnv(t)
+	configPath := filepath.Join(env.configDir, "pipelock.yaml")
+	unitDir := filepath.Dir(env.proxyForwarderSocketPath)
+	socket := filepath.Join(unitDir, loopbackForwarderUnitBase("127.0.0.1", 9200)+".socket")
+	if err := os.WriteFile(socket, []byte("operator\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	journal := doorwayRestoreJournalPath(env.loopbackForwarderInvPath)
+	if err := os.MkdirAll(filepath.Dir(journal), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(journal, []byte(filepath.Clean(socket)+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	configured := `containment:
+  loopback_services:
+    - host: 127.0.0.1
+      port: 9200
+      owner: search-team
+      reason: local retrieval
+      expires_at: ` + futureExpiryForTest + `
+`
+	if err := os.WriteFile(configPath, []byte(configured), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	later := step{
+		name:  "later-failure",
+		apply: func(context.Context, *installEnv) (bool, error) { return false, errors.New("later failed") },
+	}
+	_, err := runSteps(context.Background(), env, out, []step{stepInstallNetworkNamespace(), later})
+	if err == nil || !strings.Contains(err.Error(), "later failed") {
+		t.Fatalf("install = %v", err)
+	}
+	got, err := os.ReadFile(filepath.Clean(socket))
+	if err != nil || string(got) != "operator\n" {
+		t.Fatalf("socket after undo = %q, %v", got, err)
+	}
+	data, err := os.ReadFile(filepath.Clean(journal))
+	if err != nil || !strings.Contains(string(data), filepath.Clean(socket)) {
+		t.Fatalf("journal after undo = %q, %v", data, err)
+	}
+}
+
+func TestLoopbackUndoRecordsJournalWhenArchiveRestoreFails(t *testing.T) {
+	env, _, _ := newFakeEnv(t)
+	configPath := filepath.Join(env.configDir, "pipelock.yaml")
+	unitDir := filepath.Dir(env.proxyForwarderSocketPath)
+	socket := filepath.Join(unitDir, loopbackForwarderUnitBase("127.0.0.1", 9200)+".socket")
+	if err := os.WriteFile(socket, []byte("operator\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(socket+".bak", []byte("older\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	journal := doorwayRestoreJournalPath(env.loopbackForwarderInvPath)
+	if err := os.MkdirAll(filepath.Dir(journal), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(journal, []byte(filepath.Clean(socket)+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	configured := `containment:
+  loopback_services:
+    - host: 127.0.0.1
+      port: 9200
+      owner: search-team
+      reason: local retrieval
+      expires_at: ` + futureExpiryForTest + `
+`
+	if err := os.WriteFile(configPath, []byte(configured), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	install := stepInstallNetworkNamespace()
+	if _, err := install.apply(context.Background(), env); err != nil {
+		t.Fatalf("install = %v", err)
+	}
+	originalRename := env.rename
+	env.rename = func(oldPath, newPath string) error {
+		if strings.Contains(oldPath, ".archived") && strings.HasSuffix(newPath, ".bak") {
+			return errors.New("archive restore failed")
+		}
+		return originalRename(oldPath, newPath)
+	}
+	if err := install.undo(context.Background(), env); err == nil || !strings.Contains(err.Error(), "archive restore failed") {
+		t.Fatalf("undo = %v", err)
+	}
+	got, err := os.ReadFile(filepath.Clean(socket))
+	if err != nil || string(got) != "operator\n" {
+		t.Fatalf("socket after undo = %q, %v", got, err)
+	}
+	data, err := os.ReadFile(filepath.Clean(journal))
+	if err != nil || !strings.Contains(string(data), filepath.Clean(socket)) {
+		t.Fatalf("journal after undo = %q, %v", data, err)
+	}
+	env.restoredBackups = nil
+	env.archivedBackups = nil
+	env.rename = originalRename
+	if err := restoreJournaledBackup(env, env.loopbackForwarderInvPath, socket); err != nil {
+		t.Fatalf("later removal = %v", err)
+	}
+	got, err = os.ReadFile(filepath.Clean(socket))
+	if err != nil || string(got) != "operator\n" {
+		t.Fatalf("socket after later removal = %q, %v", got, err)
+	}
+}
+
 func TestDeclaredLoopbackForwarderRevokeRollsBack(t *testing.T) {
 	env, _, out := newFakeEnv(t)
 	configPath := filepath.Join(env.configDir, "pipelock.yaml")
@@ -1613,6 +1817,51 @@ func TestContainedNetworkNamespaceUnitSharesPrivateTmp(t *testing.T) {
 // an earlier retirement that removed only the socket and service left the
 // in-namespace listener enabled with Requires= on a socket that no longer
 // exists, so it failed on every start.
+func TestRevokeSkipsJournaledLoopbackRestore(t *testing.T) {
+	env, _, _ := newFakeEnv(t)
+	configPath := filepath.Join(env.configDir, "pipelock.yaml")
+	unitDir := filepath.Dir(env.proxyForwarderSocketPath)
+	base := loopbackForwarderUnitBase("127.0.0.1", 9200)
+	socket := filepath.Join(unitDir, base+".socket")
+	service := filepath.Join(unitDir, base+".service")
+	if err := os.WriteFile(socket, []byte("operator\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(service, []byte("managed-service\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	inventory, err := json.Marshal(loopbackForwarderInventory{Services: []loopbackForwarderRecord{{
+		Unit: base, Host: "127.0.0.1", Port: 9200, Owner: "search-team", Reason: "local retrieval", ExpiresAt: futureExpiryForTest,
+	}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(env.loopbackForwarderInvPath), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(env.loopbackForwarderInvPath, inventory, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	journal := doorwayRestoreJournalPath(env.loopbackForwarderInvPath)
+	if err := os.WriteFile(journal, []byte(filepath.Clean(socket)+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(configPath, []byte("containment:\n  loopback_services: []\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := stepInstallNetworkNamespace().apply(context.Background(), env); err != nil {
+		t.Fatalf("install = %v", err)
+	}
+	got, err := os.ReadFile(filepath.Clean(socket))
+	if err != nil || string(got) != "operator\n" {
+		t.Fatalf("journaled socket = %q, %v", got, err)
+	}
+	if _, statErr := os.Stat(service); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("unjournaled service = %v", statErr)
+	}
+}
+
 func TestDeclaredLoopbackOrphanListenerIsRetired(t *testing.T) {
 	env, _, _ := newFakeEnv(t)
 	configPath := filepath.Join(env.configDir, "pipelock.yaml")
@@ -1685,5 +1934,62 @@ func TestLegacyManagedProxyRelay(t *testing.T) {
 				t.Fatalf("legacy ownership=%t, want %t", got, tc.want)
 			}
 		})
+	}
+}
+
+// A process can exit between any two reads. One already open then fails with
+// ESRCH rather than ENOENT, and that must not refuse a launch.
+func TestProcessAuditSkipsProcessesThatExitMidRead(t *testing.T) {
+	procRoot := t.TempDir()
+	root := filepath.Join(procRoot, "101")
+	if err := os.MkdirAll(filepath.Join(root, "ns"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	mustWriteFile(t, filepath.Join(root, "status"), "Name:\tagent\nUid:\t987\t987\t987\t987\n")
+	mustWriteFile(t, filepath.Join(root, "stat"), string(procStatFixture("101", "12345")))
+	// In the host namespace, so the audit fails if it judges this process.
+	if err := os.Symlink("net:[100]", filepath.Join(root, "ns", "net")); err != nil {
+		t.Fatal(err)
+	}
+	const reads = 5
+	for failAt := 0; failAt <= reads; failAt++ {
+		for _, cause := range []error{syscall.ESRCH, syscall.EACCES} {
+			count := 0
+			fail := func(path string) error {
+				if !strings.HasPrefix(path, root) {
+					return nil
+				}
+				count++
+				if count == failAt {
+					return &os.PathError{Op: "read", Path: path, Err: cause}
+				}
+				return nil
+			}
+			env := &probeEnv{
+				agentUserName: "pipelock-agent",
+				procRoot:      procRoot,
+				lookupUser:    func(string) (*user.User, error) { return &user.User{Uid: "987"}, nil },
+				readDir:       os.ReadDir,
+				readFile: func(path string) ([]byte, error) {
+					if err := fail(path); err != nil {
+						return nil, err
+					}
+					return os.ReadFile(filepath.Clean(path))
+				},
+				readLink: func(path string) (string, error) {
+					if err := fail(path); err != nil {
+						return "", err
+					}
+					return os.Readlink(path)
+				},
+			}
+			want := statusFail
+			if failAt > 0 && errors.Is(cause, syscall.ESRCH) {
+				want = statusPass
+			}
+			if status, detail := probeAgentProcessNamespaces(t.Context(), env, "net:[200]"); status != want {
+				t.Errorf("read %d fails with %v: status = %q (%s), want %q", failAt, cause, status, detail, want)
+			}
+		}
 	}
 }

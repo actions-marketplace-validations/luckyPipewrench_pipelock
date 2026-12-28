@@ -24,6 +24,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/audit"
@@ -31,6 +32,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/capture"
 	"github.com/luckyPipewrench/pipelock/internal/certgen"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/contract/proxydecision"
 	contractruntime "github.com/luckyPipewrench/pipelock/internal/contract/runtime"
 	"github.com/luckyPipewrench/pipelock/internal/contract/runtime/contractruntimetest"
@@ -44,6 +46,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 	"github.com/luckyPipewrench/pipelock/internal/session"
 	"github.com/luckyPipewrench/pipelock/internal/shield"
+	"github.com/luckyPipewrench/pipelock/internal/testwait"
 )
 
 const (
@@ -64,7 +67,7 @@ func testInterceptSetup(t *testing.T) (*certgen.CertCache, *x509.CertPool, *conf
 	pool := x509.NewCertPool()
 	pool.AddCert(ca)
 
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil // disable SSRF checks
 	cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8", "::1/128"}
 	cfg.TLSInterception.Enabled = true
@@ -144,7 +147,7 @@ func TestInterceptEmitReceiptOrBlockRequiresReceipt(t *testing.T) {
 }
 
 func TestInterceptEmitReceiptOrBlockRequiresReceiptBlocksV2Failure(t *testing.T) {
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.FlightRecorder.RequireReceipts = true
 	cfg.ApplyDefaults()
 	cfg.Internal = nil
@@ -802,6 +805,7 @@ func interceptAndRequest(
 	return resp
 }
 
+// interceptAndRequestWithProxy sends a request through an intercepted TLS tunnel with the supplied proxy.
 func interceptAndRequestWithProxy(
 	t *testing.T,
 	upstream *httptest.Server,
@@ -825,7 +829,9 @@ func interceptAndRequestWithProxy(
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 
+	done := make(chan struct{})
 	go func() {
+		defer close(done)
 		_ = interceptTunnel(ctx, proxyConn, &InterceptContext{
 			TargetHost: host,
 			TargetPort: port,
@@ -847,13 +853,23 @@ func interceptAndRequestWithProxy(
 	})
 	t.Cleanup(func() { _ = tlsConn.Close() })
 
-	if err := req.Write(tlsConn); err != nil {
+	waitForReceipts := shouldWaitForInterceptReceipts(cfg, proxy, req)
+	sendReq := req
+	if waitForReceipts {
+		reqCopy := *req
+		reqCopy.Close = true
+		sendReq = &reqCopy
+	}
+	if err := sendReq.Write(tlsConn); err != nil {
 		t.Fatalf("write request: %v", err)
 	}
 
-	resp, err := http.ReadResponse(bufio.NewReader(tlsConn), req)
+	resp, err := http.ReadResponse(bufio.NewReader(tlsConn), sendReq)
 	if err != nil {
 		t.Fatalf("read response: %v", err)
+	}
+	if waitForReceipts && resp.StatusCode != http.StatusSwitchingProtocols {
+		waitForInterceptReceipts(t, resp, clientConn, done)
 	}
 	t.Cleanup(func() { _ = resp.Body.Close() })
 	return resp
@@ -864,20 +880,25 @@ type interceptRequestOptions struct {
 	// TargetHost and UpstreamRT let tests preserve the production authority
 	// while routing the socket to a local TLS server. Empty values retain the
 	// historical httptest-server behavior.
-	TargetHost string
-	TargetPort string
-	UpstreamRT http.RoundTripper
-	Cache      *certgen.CertCache
-	Pool       *x509.CertPool
-	Config     *config.Config
-	Scanner    *scanner.Scanner
-	Logger     *audit.Logger
-	Metrics    *metrics.Metrics
-	Request    *http.Request
-	Recorder   session.Recorder
-	Proxy      *Proxy
-	Agent      string
-	ActorAuth  envelope.ActorAuth
+	TargetHost    string
+	TargetPort    string
+	UpstreamRT    http.RoundTripper
+	Cache         *certgen.CertCache
+	Pool          *x509.CertPool
+	Config        *config.Config
+	Scanner       *scanner.Scanner
+	Logger        *audit.Logger
+	Metrics       *metrics.Metrics
+	Request       *http.Request
+	Recorder      session.Recorder
+	Proxy         *Proxy
+	Agent         string
+	ActorAuth     envelope.ActorAuth
+	IssuerRuntime *issuerCookieRuntime
+	// AllowIncompleteResponse returns nil instead of failing the test when
+	// the proxy aborts the client connection before a complete response
+	// header, as it does for a broken unscanned stream.
+	AllowIncompleteResponse bool
 }
 
 // interceptAndRequestWithRecorder is like interceptAndRequest but accepts a
@@ -903,22 +924,25 @@ func interceptAndRequestWithRecorder(t *testing.T, opts interceptRequestOptions)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
+	done := make(chan struct{})
 	go func() {
+		defer close(done)
 		_ = interceptTunnel(ctx, proxyConn, &InterceptContext{
-			TargetHost: host,
-			TargetPort: port,
-			Config:     opts.Config,
-			Scanner:    opts.Scanner,
-			CertCache:  opts.Cache,
-			Logger:     opts.Logger,
-			Metrics:    opts.Metrics,
-			ClientIP:   "10.0.0.1",
-			RequestID:  "test-req-1",
-			UpstreamRT: upstreamRT,
-			Recorder:   opts.Recorder,
-			Proxy:      opts.Proxy,
-			Agent:      opts.Agent,
-			ActorAuth:  opts.ActorAuth,
+			TargetHost:    host,
+			TargetPort:    port,
+			Config:        opts.Config,
+			Scanner:       opts.Scanner,
+			CertCache:     opts.Cache,
+			Logger:        opts.Logger,
+			Metrics:       opts.Metrics,
+			ClientIP:      "10.0.0.1",
+			RequestID:     "test-req-1",
+			UpstreamRT:    upstreamRT,
+			Recorder:      opts.Recorder,
+			Proxy:         opts.Proxy,
+			Agent:         opts.Agent,
+			ActorAuth:     opts.ActorAuth,
+			IssuerRuntime: opts.IssuerRuntime,
 		})
 	}()
 
@@ -928,13 +952,26 @@ func interceptAndRequestWithRecorder(t *testing.T, opts interceptRequestOptions)
 	})
 	t.Cleanup(func() { _ = tlsConn.Close() })
 
-	if err := opts.Request.Write(tlsConn); err != nil {
+	waitForReceipts := shouldWaitForInterceptReceipts(opts.Config, opts.Proxy, opts.Request)
+	sendReq := opts.Request
+	if waitForReceipts {
+		reqCopy := *opts.Request
+		reqCopy.Close = true
+		sendReq = &reqCopy
+	}
+	if err := sendReq.Write(tlsConn); err != nil {
 		t.Fatalf("write request: %v", err)
 	}
 
-	resp, err := http.ReadResponse(bufio.NewReader(tlsConn), opts.Request)
+	resp, err := http.ReadResponse(bufio.NewReader(tlsConn), sendReq)
 	if err != nil {
+		if opts.AllowIncompleteResponse {
+			return nil
+		}
 		t.Fatalf("read response: %v", err)
+	}
+	if waitForReceipts && resp.StatusCode != http.StatusSwitchingProtocols {
+		waitForInterceptReceipts(t, resp, clientConn, done)
 	}
 	t.Cleanup(func() { _ = resp.Body.Close() })
 	return resp
@@ -1163,6 +1200,31 @@ func TestInterceptTunnel_AuthorityMismatch(t *testing.T) {
 	}
 }
 
+func TestInterceptRefusalRespectsEventLookupSetting(t *testing.T) {
+	_, _, cfg, sc, logger, m := testInterceptSetup(t)
+	for _, enabled := range []bool{false, true} {
+		t.Run(strconv.FormatBool(enabled), func(t *testing.T) {
+			p, err := New(cfg, logger, sc, m, WithEventLookupHints(enabled))
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(p.Close)
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "https://other.fixture.example/", nil)
+			newInterceptHandler(&InterceptContext{
+				TargetHost: "fixture.example", TargetPort: "443",
+				Config: p.cfgPtr.Load(), Proxy: p, Logger: logger, Scanner: sc, Metrics: m, RequestID: "req-1",
+			}, nil).ServeHTTP(rec, req)
+			if rec.Code != http.StatusForbidden || rec.Header().Get(blockreason.HeaderRequestID) != "req-1" {
+				t.Fatalf("expected a refusal with a request ID, got status %d", rec.Code)
+			}
+			if got := rec.Header().Get(blockreason.HeaderOperator) != ""; got != enabled {
+				t.Errorf("lookup header present = %v, want %v", got, enabled)
+			}
+		})
+	}
+}
+
 // TestInterceptTunnel_MediaPolicyStripsJPEGMetadata proves the TLS
 // intercept path runs media policy on forwarded responses: a JPEG with
 // an APP1 payload comes back with the EXIF segment elided byte-level.
@@ -1179,6 +1241,7 @@ func TestInterceptTunnel_MediaPolicyStripsJPEGMetadata(t *testing.T) {
 	defer upstream.Close()
 
 	cache, pool, cfg, sc, logger, m := testInterceptSetup(t)
+	cfg.MediaPolicy.StripImageMetadata = ptrBool(true)
 	// Media policy is on by default via config.Defaults(); no extra flip
 	// needed here. We only need to confirm the wire runs on the intercept
 	// path and modifies the body.
@@ -1910,6 +1973,30 @@ func TestWrapBuffered(t *testing.T) {
 	}
 }
 
+func TestBufferedConnCloseWriteWithoutHalfClose(t *testing.T) {
+	server, client := net.Pipe()
+	t.Cleanup(func() { _ = server.Close() })
+	t.Cleanup(func() { _ = client.Close() })
+	conn := &bufferedConn{Conn: server}
+	if err := conn.CloseWrite(); err != nil {
+		t.Fatalf("unsupported half-close: %v", err)
+	}
+	if err := conn.SetWriteDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	readDone := make(chan error, 1)
+	go func() {
+		_, err := io.CopyN(io.Discard, client, 1)
+		readDone <- err
+	}()
+	if _, err := conn.Write([]byte("x")); err != nil {
+		t.Fatalf("unsupported half-close closed the connection: %v", err)
+	}
+	if err := <-readDone; err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestWrapBuffered_NothingBuffered(t *testing.T) {
 	server, client := net.Pipe()
 	defer server.Close() //nolint:errcheck
@@ -1922,6 +2009,59 @@ func TestWrapBuffered_NothingBuffered(t *testing.T) {
 	wrapped := wrapBuffered(server, br)
 	if wrapped != server {
 		t.Error("expected original conn when nothing buffered")
+	}
+}
+
+func TestWrapBufferedReaders_DrainsResizedAndOriginalBuffersThenUsesConn(t *testing.T) {
+	server, client := net.Pipe()
+	defer func() { _ = server.Close() }()
+	defer func() { _ = client.Close() }()
+
+	const staged = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+	writeDone := make(chan error, 1)
+	go func() {
+		if _, err := io.WriteString(client, staged); err != nil {
+			writeDone <- err
+			return
+		}
+		_, err := io.WriteString(client, "next")
+		writeDone <- err
+	}()
+
+	// The prior protocol reader may be unusable after its buffered prefix is
+	// handed off. Later bytes must come directly from the connection.
+	priorReader := io.MultiReader(io.LimitReader(server, int64(len(staged))), iotest.ErrReader(io.ErrClosedPipe))
+	baseReader := bufio.NewReaderSize(priorReader, len(staged)+16)
+	if _, err := baseReader.Peek(len(staged)); err != nil {
+		t.Fatalf("base Peek: %v", err)
+	}
+	// Hide the concrete type so NewReaderSize cannot return baseReader itself.
+	resizedReader := bufio.NewReaderSize(struct{ io.Reader }{baseReader}, 16)
+	if _, err := resizedReader.Peek(8); err != nil {
+		t.Fatalf("resized Peek: %v", err)
+	}
+	if baseReader == resizedReader || baseReader.Buffered() == 0 || resizedReader.Buffered() == 0 {
+		t.Fatalf("expected data in both readers; base=%d resized=%d", baseReader.Buffered(), resizedReader.Buffered())
+	}
+
+	wrapped := wrapBufferedReaders(server, resizedReader, baseReader)
+	got := make([]byte, len(staged))
+	if _, err := io.ReadFull(wrapped, got); err != nil {
+		t.Fatalf("read staged data: %v", err)
+	}
+	if string(got) != staged {
+		t.Fatalf("staged data = %q, want %q", got, staged)
+	}
+
+	next := make([]byte, 4)
+	if _, err := io.ReadFull(wrapped, next); err != nil {
+		t.Fatalf("read directly from connection: %v", err)
+	}
+	if string(next) != "next" {
+		t.Fatalf("direct connection data = %q, want next", next)
+	}
+	if err := <-writeDone; err != nil {
+		t.Fatalf("write staged data: %v", err)
 	}
 }
 
@@ -1967,7 +2107,7 @@ func TestBufferedConn_RemoteAddr(t *testing.T) {
 	defer client.Close() //nolint:errcheck
 
 	br := bufio.NewReaderSize(server, 64)
-	bc := &bufferedConn{Conn: server, r: br}
+	bc := wrapBuffered(server, br)
 
 	// RemoteAddr delegates to the embedded net.Conn.
 	if bc.RemoteAddr() == nil {
@@ -2227,16 +2367,61 @@ func TestInterceptTunnel_HostPortMismatch(t *testing.T) {
 }
 
 func TestInterceptTunnel_CompressedBodyBlocked(t *testing.T) {
-	// When the request body is compressed, scanRequestBody returns nil bytes
-	// (fail-closed). This should block regardless of action/enforce mode.
-	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	// A single gzip body is decoded and scanned. The original compressed
+	// bytes are what the upstream receives.
+	plain := []byte(`{"ok":true}`)
+	wire := gzipRequestBody(t, plain)
+	var got []byte
+	var hits atomic.Int32
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Errorf("read upstream body: %v", err)
+		}
+		got = body
+		if r.Header.Get("Content-Encoding") != "gzip" {
+			t.Errorf("Content-Encoding = %q, want gzip", r.Header.Get("Content-Encoding"))
+		}
 		w.WriteHeader(http.StatusOK)
 	}))
 	defer upstream.Close()
 
 	cache, pool, cfg, _, logger, m := testInterceptSetup(t)
 	cfg.RequestBodyScanning.Enabled = true
-	cfg.RequestBodyScanning.Action = config.ActionWarn // even warn blocks when body is nil
+	cfg.RequestBodyScanning.Action = config.ActionWarn
+	cfg.RequestBodyScanning.MaxBodyBytes = 1024 * 1024
+	sc := scanner.MustNew(cfg)
+	t.Cleanup(func() { sc.Close() })
+
+	addr := upstream.Listener.Addr().String()
+	req, _ := http.NewRequestWithContext(context.Background(), http.MethodPost,
+		"https://"+addr+"/api", bytes.NewReader(wire))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Content-Encoding", "gzip")
+
+	resp := interceptAndRequest(t, upstream, cache, pool, cfg, sc, logger, m, req)
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200 for a clean gzip body", resp.StatusCode)
+	}
+	if hits.Load() != 1 || !bytes.Equal(got, wire) {
+		t.Fatalf("hits=%d forwarded match=%v", hits.Load(), bytes.Equal(got, wire))
+	}
+}
+
+func TestInterceptTunnel_UnsupportedContentEncodingBlocked(t *testing.T) {
+	var hits atomic.Int32
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+
+	cache, pool, cfg, _, logger, m := testInterceptSetup(t)
+	cfg.RequestBodyScanning.Enabled = true
+	cfg.RequestBodyScanning.Action = config.ActionWarn
 	cfg.RequestBodyScanning.MaxBodyBytes = 1024 * 1024
 	sc := scanner.MustNew(cfg)
 	t.Cleanup(func() { sc.Close() })
@@ -2245,13 +2430,16 @@ func TestInterceptTunnel_CompressedBodyBlocked(t *testing.T) {
 	req, _ := http.NewRequestWithContext(context.Background(), http.MethodPost,
 		"https://"+addr+"/api", strings.NewReader("compressed payload"))
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Content-Encoding", "gzip")
+	req.Header.Set("Content-Encoding", "br")
 
 	resp := interceptAndRequest(t, upstream, cache, pool, cfg, sc, logger, m, req)
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusForbidden {
-		t.Errorf("status = %d, want 403 (compressed body should be blocked fail-closed)", resp.StatusCode)
+		t.Fatalf("status = %d, want 403 for an unsupported content coding", resp.StatusCode)
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("upstream hits = %d, want 0", hits.Load())
 	}
 }
 
@@ -2321,15 +2509,19 @@ func TestInterceptTunnel_BodyDLPAuditMode(t *testing.T) {
 // In enforce mode a body prompt injection hard-blocks a non-provider
 // destination even with action warn. With enforce: false it follows the warn
 // action and is forwarded, the same as body DLP in audit mode.
-func TestInterceptTunnel_BodyPromptInjectionHardBlocksNonProviderWarnMode(t *testing.T) {
+// Request-body wording follows request_body_scanning.action on intercepted
+// HTTPS: block refuses, warn logs and forwards, audit mode only observes.
+func TestInterceptTunnel_BodyPromptInjectionFollowsBodyAction(t *testing.T) {
 	for _, tt := range []struct {
 		name       string
 		enforce    bool
+		action     string
 		wantStatus int
 		wantAction string
 	}{
-		{name: "enforced", enforce: true, wantStatus: http.StatusForbidden, wantAction: config.ActionBlock},
-		{name: "audit only", enforce: false, wantStatus: http.StatusOK, wantAction: config.ActionWarn},
+		{name: "enforced block", enforce: true, action: config.ActionBlock, wantStatus: http.StatusForbidden, wantAction: config.ActionBlock},
+		{name: "enforced warn", enforce: true, action: config.ActionWarn, wantStatus: http.StatusOK, wantAction: config.ActionWarn},
+		{name: "audit only", enforce: false, action: config.ActionWarn, wantStatus: http.StatusOK, wantAction: config.ActionWarn},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			var upstreamHit atomic.Bool
@@ -2342,7 +2534,7 @@ func TestInterceptTunnel_BodyPromptInjectionHardBlocksNonProviderWarnMode(t *tes
 			cache, pool, cfg, _, _, m := testInterceptSetup(t)
 			logger, logPath := newAuditModeLogger(t)
 			cfg.RequestBodyScanning.Enabled = true
-			cfg.RequestBodyScanning.Action = config.ActionWarn
+			cfg.RequestBodyScanning.Action = tt.action
 			cfg.RequestBodyScanning.MaxBodyBytes = 1024 * 1024
 			enforce := tt.enforce
 			cfg.Enforce = &enforce
@@ -2359,7 +2551,7 @@ func TestInterceptTunnel_BodyPromptInjectionHardBlocksNonProviderWarnMode(t *tes
 			if resp.StatusCode != tt.wantStatus {
 				t.Fatalf("status = %d, want %d", resp.StatusCode, tt.wantStatus)
 			}
-			if tt.enforce {
+			if tt.wantStatus == http.StatusForbidden {
 				if got := resp.Header.Get(blockreason.HeaderReason); got != string(blockreason.PromptInjection) {
 					t.Fatalf("block reason = %q, want %s", got, blockreason.PromptInjection)
 				}
@@ -2367,7 +2559,7 @@ func TestInterceptTunnel_BodyPromptInjectionHardBlocksNonProviderWarnMode(t *tes
 					t.Fatal("upstream received body prompt injection, want blocked before forwarding")
 				}
 			} else if !upstreamHit.Load() {
-				t.Fatal("audit mode did not forward the request upstream")
+				t.Fatal("a warned request body was not forwarded upstream")
 			}
 			assertInterceptInjectionRecord(t, logger, logPath, tt.wantAction)
 		})
@@ -2590,6 +2782,7 @@ type errorReader struct {
 	err error
 }
 
+// Read waits for pending receipt observation when the response body ends.
 func (e *errorReader) Read(p []byte) (int, error) {
 	if e.n <= 0 {
 		return 0, e.err
@@ -2605,6 +2798,7 @@ func (e *errorReader) Read(p []byte) (int, error) {
 	return n, nil
 }
 
+// Close releases the underlying receipt-waiting response body.
 func (e *errorReader) Close() error { return nil }
 
 func TestInterceptTunnel_ResponseReadError(t *testing.T) {
@@ -3082,6 +3276,76 @@ func TestInterceptTunnel_CEEEntropyDoesNotScore(t *testing.T) {
 	score := sess.ThreatScore()
 	if score != 0 {
 		t.Errorf("entropy-only CEE warning raised threat score to %.1f", score)
+	}
+}
+
+// A cross-request warning is a finding for the exchange, so an intercepted
+// request that trips one earns no clean credit even when its response is clean.
+// The control without cross-request detection shows the same exchange is credited.
+func TestInterceptTunnel_CEEWarnWithholdsCleanCredit(t *testing.T) {
+	for _, ceeOn := range []bool{false, true} {
+		t.Run(fmt.Sprintf("cee=%v", ceeOn), func(t *testing.T) {
+			upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = fmt.Fprint(w, "clean response")
+			}))
+			defer upstream.Close()
+
+			cache, pool, cfg, _, logger, m := testInterceptSetup(t)
+			cfg.AdaptiveEnforcement.Enabled = true
+			cfg.AdaptiveEnforcement.DecayPerCleanRequest = 0.1
+			cfg.AdaptiveEnforcement.EscalationThreshold = 100
+			var et *scanner.EntropyTracker
+			if ceeOn {
+				cfg.CrossRequestDetection.Enabled = true
+				cfg.CrossRequestDetection.Action = config.ActionWarn
+				cfg.CrossRequestDetection.EntropyBudget.Enabled = true
+				cfg.CrossRequestDetection.EntropyBudget.BitsPerWindow = 1
+				cfg.CrossRequestDetection.EntropyBudget.WindowMinutes = 5
+				cfg.CrossRequestDetection.EntropyBudget.Action = config.ActionWarn
+				et = scanner.NewEntropyTracker(1, 300)
+				t.Cleanup(et.Close)
+			}
+			sc := scanner.MustNew(cfg)
+			t.Cleanup(sc.Close)
+			sm := NewSessionManager(&config.SessionProfiling{MaxSessions: 100, SessionTTLMinutes: 30, CleanupIntervalSeconds: 60}, nil, m)
+			t.Cleanup(sm.Close)
+			rec := &interceptMockRecorder{}
+
+			clientConn, proxyConn := net.Pipe()
+			t.Cleanup(func() { _ = clientConn.Close() })
+			host := upstream.Listener.Addr().(*net.TCPAddr).IP.String()
+			port := fmt.Sprintf("%d", upstream.Listener.Addr().(*net.TCPAddr).Port)
+			ctx, cancel := context.WithCancel(context.Background())
+			t.Cleanup(cancel)
+			ic := &InterceptContext{
+				TargetHost: host, TargetPort: port, Config: cfg, Scanner: sc, CertCache: cache,
+				Logger: logger, Metrics: m, ClientIP: "10.0.0.1", RequestID: "test-cee-credit",
+				UpstreamRT: upstream.Client().Transport, SessionMgr: sm, Recorder: rec,
+			}
+			if et != nil {
+				ic.EntropyTracker = et
+			}
+			go func() { _ = interceptTunnel(ctx, proxyConn, ic) }()
+
+			tlsConn := tls.Client(clientConn, &tls.Config{RootCAs: pool, ServerName: host})
+			t.Cleanup(func() { _ = tlsConn.Close() })
+			req, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, "https://"+upstream.Listener.Addr().String()+"/data?key=value", nil)
+			if err := req.Write(tlsConn); err != nil {
+				t.Fatalf("write request: %v", err)
+			}
+			resp, err := http.ReadResponse(bufio.NewReader(tlsConn), req)
+			if err != nil {
+				t.Fatalf("read response: %v", err)
+			}
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("status = %d, want 200", resp.StatusCode)
+			}
+			if rec.cleanCalled == ceeOn {
+				t.Errorf("RecordClean called=%v, want %v", rec.cleanCalled, !ceeOn)
+			}
+		})
 	}
 }
 
@@ -3745,7 +4009,9 @@ func interceptWithRTResult(
 		ic.RequestID = "test-rt"
 	}
 
+	done := make(chan struct{})
 	go func() {
+		defer close(done)
 		_ = interceptTunnel(ctx, proxyConn, ic)
 	}()
 
@@ -3755,15 +4021,81 @@ func interceptWithRTResult(
 	})
 	t.Cleanup(func() { _ = tlsConn.Close() })
 
-	if err := req.Write(tlsConn); err != nil {
+	waitForReceipts := shouldWaitForInterceptReceipts(cfg, ic.Proxy, req)
+	sendReq := req
+	if waitForReceipts {
+		// This helper serves one request. Let the server close after outcome
+		// emission so an EOF reader need not close during the final flush.
+		reqCopy := *req
+		reqCopy.Close = true
+		sendReq = &reqCopy
+	}
+	if err := sendReq.Write(tlsConn); err != nil {
 		t.Fatalf("write request: %v", err)
 	}
-	resp, err := http.ReadResponse(bufio.NewReader(tlsConn), req)
+	resp, err := http.ReadResponse(bufio.NewReader(tlsConn), sendReq)
 	if err != nil {
 		return nil, err
 	}
+	if waitForReceipts && resp.StatusCode != http.StatusSwitchingProtocols {
+		waitForInterceptReceipts(t, resp, clientConn, done)
+	}
 	t.Cleanup(func() { _ = resp.Body.Close() })
 	return resp, nil
+}
+
+func shouldWaitForInterceptReceipts(cfg *config.Config, p *Proxy, req *http.Request) bool {
+	if req != nil && req.Header.Get("Upgrade") != "" {
+		return false
+	}
+	return (cfg != nil && cfg.FlightRecorder.RequireReceipts) || (p != nil && p.v3ReceiptsEnabled())
+}
+
+// Receipt-inspection tests wait for storage separately from HTTP delivery.
+// Timing tests use their own TLS client without this completion barrier.
+func waitForInterceptReceipts(t *testing.T, resp *http.Response, conn net.Conn, done <-chan struct{}) {
+	t.Helper()
+	var once sync.Once
+	resp.Body = &interceptReceiptWaitBody{ReadCloser: resp.Body, wait: func(disconnect bool) {
+		once.Do(func() {
+			if !disconnect {
+				// Keep consuming the final TLS close notification after HTTP
+				// EOF. Closing here would race successful flush cleanup;
+				// waiting without reading would pin the net.Pipe TLS close.
+				_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+				if _, err := io.Copy(io.Discard, conn); err != nil {
+					t.Errorf("intercept connection did not finish after response EOF: %v", err)
+				}
+			}
+			_ = conn.Close()
+			select {
+			case <-done:
+			case <-time.After(testwait.Deadline(5 * time.Second)):
+				t.Error("intercept handler did not finish receipt emission")
+			}
+		})
+	}}
+}
+
+type interceptReceiptWaitBody struct {
+	io.ReadCloser
+	wait func(bool)
+}
+
+// Read waits for pending receipt observation when the response body ends.
+func (b *interceptReceiptWaitBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if err != nil {
+		b.wait(!errors.Is(err, io.EOF))
+	}
+	return n, err
+}
+
+// Close releases the underlying receipt-waiting response body.
+func (b *interceptReceiptWaitBody) Close() error {
+	err := b.ReadCloser.Close()
+	b.wait(true)
+	return err
 }
 
 func TestInterceptTunnel_RequireReceiptsDurabilityFailureBlocksBeforeRoundTrip(t *testing.T) {
@@ -3874,6 +4206,7 @@ func TestInterceptTunnel_RequireReceiptsEmitsIntentBeforeOutcome(t *testing.T) {
 	}
 }
 
+// TestInterceptTunnel_RequireReceiptsIntentIsDurableBeforeRoundTrip checks durable admission before upstream dispatch.
 func TestInterceptTunnel_RequireReceiptsIntentIsDurableBeforeRoundTrip(t *testing.T) {
 	cache, pool, cfg, sc, logger, m := testInterceptSetup(t)
 	cfg.FlightRecorder.RequireReceipts = true
@@ -3920,6 +4253,9 @@ func TestInterceptTunnel_RequireReceiptsIntentIsDurableBeforeRoundTrip(t *testin
 	default:
 		t.Fatal("RoundTrip did not report pre-egress receipt state")
 	}
+	if _, err := io.Copy(io.Discard, resp.Body); err != nil {
+		t.Fatalf("read response body: %v", err)
+	}
 	receipts := rph.findReceipts(t)
 	if len(receipts) != 2 {
 		t.Fatalf("receipt count = %d, want intent/outcome pair", len(receipts))
@@ -3932,6 +4268,7 @@ func TestInterceptTunnel_RequireReceiptsIntentIsDurableBeforeRoundTrip(t *testin
 	}
 }
 
+// TestInterceptTunnel_RequireReceiptsUpstreamErrorEmitsOutcome checks outcome recording after upstream failure.
 func TestInterceptTunnel_RequireReceiptsUpstreamErrorEmitsOutcome(t *testing.T) {
 	cache, pool, cfg, sc, logger, m := testInterceptSetup(t)
 	cfg.FlightRecorder.RequireReceipts = true
@@ -3956,6 +4293,9 @@ func TestInterceptTunnel_RequireReceiptsUpstreamErrorEmitsOutcome(t *testing.T) 
 	if resp.StatusCode != http.StatusBadGateway {
 		t.Fatalf("status = %d, want 502", resp.StatusCode)
 	}
+	if _, err := io.Copy(io.Discard, resp.Body); err != nil {
+		t.Fatalf("read response body: %v", err)
+	}
 	outcome := requireSingleInterceptIntentOutcome(t, rph.findReceipts(t))
 	if outcome.ActionRecord.Verdict != config.ActionBlock {
 		t.Fatalf("outcome verdict = %q, want %q", outcome.ActionRecord.Verdict, config.ActionBlock)
@@ -3966,6 +4306,7 @@ func TestInterceptTunnel_RequireReceiptsUpstreamErrorEmitsOutcome(t *testing.T) 
 	}
 }
 
+// TestInterceptTunnel_SSRFDialBlockEmitsSSRFOutcome checks that the dial block retains its SSRF reason.
 func TestInterceptTunnel_SSRFDialBlockEmitsSSRFOutcome(t *testing.T) {
 	cache, pool, cfg, sc, logger, m := testInterceptSetup(t)
 	cfg.FlightRecorder.RequireReceipts = true
@@ -3994,6 +4335,9 @@ func TestInterceptTunnel_SSRFDialBlockEmitsSSRFOutcome(t *testing.T) {
 	if got := resp.Header.Get(blockreason.HeaderReason); got != string(blockreason.SSRFPrivateIP) {
 		t.Fatalf("%s = %q, want %q", blockreason.HeaderReason, got, blockreason.SSRFPrivateIP)
 	}
+	if _, err := io.Copy(io.Discard, resp.Body); err != nil {
+		t.Fatalf("read response body: %v", err)
+	}
 	outcome := requireSingleInterceptIntentOutcome(t, rph.findReceipts(t))
 	if outcome.ActionRecord.Verdict != config.ActionBlock {
 		t.Fatalf("outcome verdict = %q, want %q", outcome.ActionRecord.Verdict, config.ActionBlock)
@@ -4004,6 +4348,7 @@ func TestInterceptTunnel_SSRFDialBlockEmitsSSRFOutcome(t *testing.T) {
 	}
 }
 
+// TestInterceptTunnel_RequireReceiptsResponseBlockEmitsOutcome checks outcome recording for a denied response.
 func TestInterceptTunnel_RequireReceiptsResponseBlockEmitsOutcome(t *testing.T) {
 	cache, pool, cfg, _, logger, m := testInterceptSetup(t)
 	cfg.FlightRecorder.RequireReceipts = true
@@ -4035,6 +4380,9 @@ func TestInterceptTunnel_RequireReceiptsResponseBlockEmitsOutcome(t *testing.T) 
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusForbidden {
 		t.Fatalf("status = %d, want 403", resp.StatusCode)
+	}
+	if _, err := io.Copy(io.Discard, resp.Body); err != nil {
+		t.Fatalf("read response body: %v", err)
 	}
 	outcome := requireSingleInterceptIntentOutcome(t, rph.findReceipts(t))
 	if outcome.ActionRecord.Verdict != config.ActionBlock {
@@ -5054,6 +5402,55 @@ func TestInterceptTunnel_RecordCleanAfterCleanRequest(t *testing.T) {
 	}
 }
 
+// A clean response from a response-scan-exempt host earns no adaptive credit
+// on the intercept path, the same as on the forward and fetch paths. Exempt
+// hosts normally stream unscanned and never reach the credit decision; declared
+// SVG stays on the buffered scan path, so it is the case that exercises it.
+func TestInterceptTunnel_ExemptHostEarnsNoCleanCredit(t *testing.T) {
+	upstream := httptest.NewTLSServer(svgFixtureHandler(`<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"><rect width="1" height="1"/></svg>`))
+	defer upstream.Close()
+
+	cache, pool, cfg, _, logger, m := testInterceptSetup(t)
+	cfg.AdaptiveEnforcement.Enabled = true
+	cfg.AdaptiveEnforcement.DecayPerCleanRequest = 0.1
+	cfg.AdaptiveEnforcement.EscalationThreshold = 100.0
+	cfg.BrowserShield.Enabled = true
+	cfg.BrowserShield.MaxShieldBytes = 1 << 20
+	cfg.BrowserShield.OversizeAction = config.ShieldOversizeBlock
+	host, _, err := net.SplitHostPort(upstream.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.ResponseScanning.ExemptDomains = []string{host}
+	sc := scanner.MustNew(cfg)
+	t.Cleanup(sc.Close)
+	p, err := New(cfg, logger, sc, m)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(p.Close)
+
+	for _, exempt := range []bool{false, true} {
+		cfg.ResponseScanning.ExemptDomains = nil
+		if exempt {
+			cfg.ResponseScanning.ExemptDomains = []string{host}
+		}
+		rec := &interceptMockRecorder{}
+		req, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, "https://"+upstream.Listener.Addr().String()+"/icon.svg", nil)
+		resp := interceptAndRequestWithRecorder(t, interceptRequestOptions{
+			Upstream: upstream, Cache: cache, Pool: pool, Config: cfg, Scanner: sc,
+			Logger: logger, Metrics: m, Request: req, Recorder: rec, Proxy: p,
+		})
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("exempt=%v: status = %d, want 200 (block reason %q)", exempt, resp.StatusCode, resp.Header.Get("X-Pipelock-Block-Reason"))
+		}
+		if rec.cleanCalled == exempt {
+			t.Errorf("exempt=%v: RecordClean called=%v, want %v", exempt, rec.cleanCalled, !exempt)
+		}
+	}
+}
+
 // TestInterceptContext_ValidateNil verifies that Validate on a nil receiver
 // returns an error instead of panicking.
 func TestInterceptContext_ValidateNil(t *testing.T) {
@@ -5104,9 +5501,10 @@ func TestInterceptTunnel_A2ASSEStreamWarnMode(t *testing.T) {
 	}
 }
 
-// TestInterceptTunnel_ResponseScanStripWithAdaptive exercises the strip action
-// with adaptive enforcement recording (SignalStrip). Exercises ~lines 942-964.
-func TestInterceptTunnel_ResponseScanStripWithAdaptive(t *testing.T) {
+// TestInterceptTunnel_ResponseScanStripAddsNoAdaptiveScore exercises the strip
+// action with adaptive enforcement on: the wording is stripped and the session
+// score does not change.
+func TestInterceptTunnel_ResponseScanStripAddsNoAdaptiveScore(t *testing.T) {
 	injection := testInjectionPayload
 	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = fmt.Fprintf(w, "safe content %s more content", injection)
@@ -5117,7 +5515,7 @@ func TestInterceptTunnel_ResponseScanStripWithAdaptive(t *testing.T) {
 	cfg.ResponseScanning.Enabled = true
 	cfg.ResponseScanning.Action = config.ActionStrip
 
-	// Enable adaptive enforcement so the strip path records SignalStrip.
+	// Enable adaptive enforcement so the strip path would score if it did.
 	cfg.AdaptiveEnforcement.Enabled = true
 	cfg.AdaptiveEnforcement.EscalationThreshold = 100.0
 
@@ -5184,12 +5582,11 @@ func TestInterceptTunnel_ResponseScanStripWithAdaptive(t *testing.T) {
 		t.Error("expected injection content to be stripped from response body")
 	}
 
-	// Verify that the adaptive session recorded a SignalStrip signal.
+	// Upstream wording adds no adaptive score.
 	sessionKey := CeeSessionKey("", "10.0.0.1")
 	sess := sm.GetOrCreate(sessionKey)
-	score := sess.ThreatScore()
-	if score == 0 {
-		t.Error("expected non-zero threat score after strip action (SignalStrip should be recorded)")
+	if score := sess.ThreatScore(); score != 0 {
+		t.Errorf("threat score = %v after upstream wording strip, want 0", score)
 	}
 }
 

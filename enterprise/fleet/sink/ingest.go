@@ -20,6 +20,8 @@ import (
 	"time"
 
 	"github.com/luckyPipewrench/pipelock/enterprise/conductor"
+	"github.com/luckyPipewrench/pipelock/internal/evidence/receiptinput"
+	"github.com/luckyPipewrench/pipelock/internal/jsonscan"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
 
@@ -120,6 +122,10 @@ func (h *Handler) handleIngest(w http.ResponseWriter, r *http.Request) {
 	}
 
 	dlpResult := h.dlpScanner.ScanTextForDLP(r.Context(), string(upload.Payload))
+	if err := dlpResult.Err(); err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
 	if !dlpResult.Clean {
 		writeError(w, http.StatusUnprocessableEntity, fmt.Errorf("%w: %s", ErrDLPRejected, dlpPatternNames(dlpResult.Matches)))
 		return
@@ -161,6 +167,9 @@ func (h *Handler) handleIngest(w http.ResponseWriter, r *http.Request) {
 	if result.Duplicate {
 		status = "duplicate"
 	}
+	// Wire contract: followers strictly decode this reply in auditbatcher
+	// (rejecting unknown fields and responses larger than maxAuditAckBytes).
+	// Keep this JSON field set fixed for compatibility with shipped followers.
 	writeJSON(w, http.StatusAccepted, map[string]any{
 		"status":         status,
 		"batch_id":       result.Summary.BatchID,
@@ -291,6 +300,11 @@ func decodeUpload(w http.ResponseWriter, r *http.Request, maxBytes int64) (uploa
 		return uploadRequest{}, fmt.Errorf("%w: %w", ErrInvalidRequestBody, err)
 	}
 
+	// The follower-signed envelope's signature covers a typed preimage, so a
+	// duplicate or renamed member would still verify; require canonical names.
+	if err := jsonscan.RejectDuplicateFields(body, new(uploadRequest), new(conductor.AuditBatchEnvelope)); err != nil {
+		return uploadRequest{}, fmt.Errorf("%w: %w", ErrInvalidRequestBody, err)
+	}
 	var top map[string]json.RawMessage
 	dec := json.NewDecoder(bytes.NewReader(body))
 	dec.DisallowUnknownFields()
@@ -375,6 +389,8 @@ func statusForError(err error) int {
 		return http.StatusForbidden
 	case errors.Is(err, ErrBatchConflict), errors.Is(err, ErrForkDetected):
 		return http.StatusConflict
+	case errors.Is(err, receiptinput.ErrUnsupported):
+		return http.StatusUnprocessableEntity
 	default:
 		return http.StatusInternalServerError
 	}

@@ -80,6 +80,14 @@ Some `dlp_warn` events do not come from the hook. Pipelock also emits an informa
 
 ## Other false positive tuning techniques
 
+### Nearby keywords
+
+For a loose custom pattern, add nearby labels with `dlp.patterns[].keywords` and an optional `keyword_window`. Test a labeled value and the same value without its label before reloading. The unlabeled value deliberately stops producing that custom finding. A qualifying `action: warn` finding remains observable; an unrelated blocking rule can still refuse the request.
+
+For URL DLP, if a decoded candidate cannot be mapped to an exact source window, a keyword anywhere in the raw URL or its existing decoded and normalized DLP views qualifies, even beyond `keyword_window`. Exact windows still apply when mapping succeeds, and exhausted inspection budgets still refuse inspection.
+
+Keywords reduce noise for accidental leaks and do not stop deliberate exfiltration. Use an existing `validator:` checksum where the format supports one, or enroll actual sensitive values through environment/file-secret scanning. See the [configuration example and exact window rules](../configuration.md#nearby-keywords-for-custom-patterns), including reload restrictions and encoded context. Built-in and core patterns cannot require keywords.
+
 ### Exempt domains
 
 Use `exempt_domains` on a custom, non-core DLP pattern to skip enforcement for
@@ -169,7 +177,7 @@ The detector ships `warn` in the general presets, so out of the box a false
 positive is an audit line, not a block. Entropy-only findings remain visible but
 do not raise the adaptive score or get upgraded in an elevated session. This
 also means a warning does not stop opaque exfiltration; set the entropy action
-to `block` where that traffic must be denied. Concrete DLP, injection, SSRF,
+to `block` where that traffic must be denied. Concrete DLP, SSRF,
 policy, and structural hostname findings still score and upgrade. A session
 already at `block_all` because of concrete evidence denies all traffic.
 Tune before setting
@@ -178,7 +186,7 @@ selecting a blocking preset (strict/hostile presets already block):
 
 - **Narrowest first when the global action is `block`:** for an HTTPS request-body endpoint, add an exact,
   expiring `request_body_scanning.content_entropy_warn_routes` entry. The
-  entropy finding remains visible while DLP, prompt injection, address, body
+  entropy finding remains visible while DLP, wording rules, address, body
   size, and redirect checks keep their normal actions.
 - **Route with a random path segment:** when a service issues a per-request
   path (a bot-challenge POST under `/cdn-cgi/challenge/<random>`, say) and the
@@ -187,8 +195,8 @@ selecting a blocking preset (strict/hostile presets already block):
   instead, for example `path_prefix: /cdn-cgi/challenge/` with
   `content_types: [application/x-www-form-urlencoded, application/json]`. It
   matches on a path-segment boundary and still requires a reason, owner, and an
-  `expires` date within 90 days. A credential or injection phrase inside that
-  textual body is still caught; only the entropy finding is downgraded.
+  `expires` date within 90 days. Credential checks and any enabled wording rules still read that
+  textual body. The route only downgrades the entropy finding.
 - **WebSocket:** use `websocket_proxy.content_entropy_exclusions` for a
   WebSocket-only endpoint. Route warning entries do not affect WebSocket or
   A2A entropy scanning.

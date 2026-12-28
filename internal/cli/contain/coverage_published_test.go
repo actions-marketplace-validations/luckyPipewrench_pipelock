@@ -277,7 +277,7 @@ func TestCovPubRevokeErrors(t *testing.T) {
 		}
 		runner.on(argvFor("systemctl", "disable", "--now", "pipelock-published-viewer.socket"), "", 1, errors.New("dbus down"))
 		empty := []config.ContainmentPublishedService{}
-		if _, err := stepInstallPublishedServices(&empty).apply(context.Background(), env); err == nil || !strings.Contains(err.Error(), "close revoked published endpoint") {
+		if _, err := stepInstallPublishedServices(&empty).apply(context.Background(), env); err == nil || !strings.Contains(err.Error(), "revoke published doorway") {
 			t.Fatalf("err = %v, want disable failure", err)
 		}
 	})
@@ -289,7 +289,7 @@ func TestCovPubRevokeErrors(t *testing.T) {
 		}
 		runner.on(argvFor("systemctl", "stop", "pipelock-published-viewer.service"), "", 1, errors.New("dbus down"))
 		empty := []config.ContainmentPublishedService{}
-		if _, err := stepInstallPublishedServices(&empty).apply(context.Background(), env); err == nil || !strings.Contains(err.Error(), "stop revoked published relay") {
+		if _, err := stepInstallPublishedServices(&empty).apply(context.Background(), env); err == nil || !strings.Contains(err.Error(), "revoke published doorway") {
 			t.Fatalf("err = %v, want stop failure", err)
 		}
 	})
@@ -435,8 +435,8 @@ func TestCovPubInstallPublishedServicesUndoAllBranches(t *testing.T) {
 }
 
 // TestCovPubRemovePublishedServicesPaths covers removePublishedServices: the
-// unconfigured-host no-op, the record-read failure, and the combined
-// systemctl-cleanup and restoreBackup failures collected across both loops.
+// unconfigured-host no-op, the record-read failure, and a failed close that
+// leaves the publication record in place.
 func TestCovPubRemovePublishedServicesPaths(t *testing.T) {
 	t.Run("empty loopback path is a no-op", func(t *testing.T) {
 		env := &installEnv{}
@@ -455,7 +455,7 @@ func TestCovPubRemovePublishedServicesPaths(t *testing.T) {
 		}
 	})
 
-	t.Run("cleanup and restore errors are collected", func(t *testing.T) {
+	t.Run("failed close leaves the publication record", func(t *testing.T) {
 		env, _ := publishedInstallEnv(t, publishedTestConfig)
 		if _, err := stepInstallPublishedServices(nil).apply(context.Background(), env); err != nil {
 			t.Fatalf("install: %v", err)
@@ -463,23 +463,36 @@ func TestCovPubRemovePublishedServicesPaths(t *testing.T) {
 		env.runCmd = func(context.Context, string, ...string) (string, int, error) {
 			return "", 1, errors.New("systemctl denied")
 		}
-		unitDir := filepath.Dir(env.proxyForwarderSocketPath)
 		recordPath := publishedServiceRecordPath(env.loopbackForwarderInvPath)
-		baseLstat := env.lstat
-		env.lstat = func(p string) (os.FileInfo, error) {
-			if p == filepath.Join(unitDir, "pipelock-published-viewer.socket")+".bak" || p == recordPath+".bak" {
-				return nil, errors.New("lstat denied")
-			}
-			return baseLstat(p)
-		}
 		err := removePublishedServices(context.Background(), env)
-		if err == nil {
-			t.Fatal("expected combined cleanup/restore errors")
+		if err == nil || !strings.Contains(err.Error(), "systemctl denied") {
+			t.Fatalf("err = %v, want the close failure", err)
 		}
-		for _, want := range []string{"systemctl denied", "restore", "lstat denied"} {
-			if !strings.Contains(err.Error(), want) {
-				t.Fatalf("err = %v, missing %q", err, want)
+		if _, statErr := os.Stat(recordPath); statErr != nil {
+			t.Fatalf("publication record removed after failed close: %v", statErr)
+		}
+	})
+
+	t.Run("failed unit restore leaves the publication record", func(t *testing.T) {
+		env, _ := publishedInstallEnv(t, publishedTestConfig)
+		if _, err := stepInstallPublishedServices(nil).apply(context.Background(), env); err != nil {
+			t.Fatalf("install: %v", err)
+		}
+		unit := filepath.Join(filepath.Dir(env.proxyForwarderSocketPath), "pipelock-published-viewer.socket")
+		original := env.removeFile
+		env.removeFile = func(path string) error {
+			if path == unit {
+				return errors.New("socket restore failed")
 			}
+			return original(path)
+		}
+		recordPath := publishedServiceRecordPath(env.loopbackForwarderInvPath)
+		err := removePublishedServices(context.Background(), env)
+		if err == nil || !strings.Contains(err.Error(), "socket restore failed") {
+			t.Fatalf("err = %v, want the unit restore failure", err)
+		}
+		if _, statErr := os.Stat(recordPath); statErr != nil {
+			t.Fatalf("publication record removed after failed unit restore: %v", statErr)
 		}
 	})
 }
@@ -735,60 +748,24 @@ func TestCovPubInstallPipelockBinaryQuiesceAndUndoErrors(t *testing.T) {
 	}
 }
 
-// TestCovPubReloadNFTManagedChainLegacyChainListErrors drives the two
-// failure branches around the legacy receiver-chain live query: the command
-// itself erroring, and a nonzero exit whose message is not the recognized
-// "chain absent" diagnostic.
-func TestCovPubReloadNFTManagedChainLegacyChainListErrors(t *testing.T) {
-	env, _, _ := newFakeEnv(t)
-	const operatorUID, proxyUID, agentUID = 1000, 988, 987
-	body := renderNFTRules(operatorUID, proxyUID, agentUID, env.proxyPort, defaultNFTTable, defaultNFTChain)
-
-	t.Run("legacy chain list command errors", func(t *testing.T) {
-		env.runCmd = func(_ context.Context, name string, args ...string) (string, int, error) {
-			if name != testNFT {
-				t.Fatalf("cmd = %s, want nft", name)
-			}
-			joined := strings.Join(args, " ")
-			switch {
-			case strings.HasPrefix(joined, "-n -a list chain"):
-				return "table inet pipelock_containment {\n  chain output_filter { }\n}", 0, nil
-			case strings.Contains(joined, legacyOwnedLoopbackInputChain):
-				return "", 1, errors.New("dbus down")
-			}
-			return "", 0, nil
+// A separate receiver chain is not owned merely because of its name.
+func TestCovPubReloadNFTManagedChainLeavesUnownedReceiver(t *testing.T) {
+	env, m := newReconcileModel("")
+	run := env.runCmd
+	env.runCmd = func(ctx context.Context, name string, args ...string) (string, int, error) {
+		if strings.Contains(strings.Join(args, " "), legacyOwnedLoopbackInputChain) {
+			t.Fatal("an unowned receiver was inspected for deletion")
 		}
-		err := reloadNFTManagedChain(context.Background(), env, body, operatorUID, proxyUID, agentUID)
-		if err == nil || !strings.Contains(err.Error(), "list legacy owned loopback receiver chain for reload") {
-			t.Fatalf("err = %v, want legacy chain list command failure", err)
-		}
-	})
-
-	t.Run("legacy chain list nonzero exit with unexpected message", func(t *testing.T) {
-		env.runCmd = func(_ context.Context, name string, args ...string) (string, int, error) {
-			joined := strings.Join(args, " ")
-			switch {
-			case strings.HasPrefix(joined, "-n -a list chain"):
-				return "table inet pipelock_containment {\n  chain output_filter { }\n}", 0, nil
-			case strings.Contains(joined, legacyOwnedLoopbackInputChain):
-				return "permission denied", 1, nil
-			}
-			return "", 0, nil
-		}
-		err := reloadNFTManagedChain(context.Background(), env, body, operatorUID, proxyUID, agentUID)
-		if err == nil || !strings.Contains(err.Error(), "list legacy owned loopback receiver chain exit=1") {
-			t.Fatalf("err = %v, want legacy chain list exit failure", err)
-		}
-	})
+		return run(ctx, name, args...)
+	}
+	if err := reloadNFTRules(context.Background(), env); err != nil {
+		t.Fatal(err)
+	}
+	if m.applies != 1 {
+		t.Fatal("managed rules were not applied")
+	}
 }
 
-// ---------------------------------------------------------------------------
-// doctor.go
-// ---------------------------------------------------------------------------
-
-// TestCovPubDoctorDoorwaySocketReader drives doctorDoorwaySocketReader
-// directly: an unhonorable declaration, a doorway socket that fails its
-// live probe, and the healthy pass.
 func TestCovPubDoctorDoorwaySocketReader(t *testing.T) {
 	body := "containment:\n  loopback_services:\n  - host: 127.0.0.1\n    port: 9200\n    owner: x\n    reason: y\n    expires_at: \"" +
 		futureExpiryForTest + "\"\n"

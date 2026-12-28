@@ -22,6 +22,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/authlimit"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/contract"
+	"github.com/luckyPipewrench/pipelock/internal/jsonscan"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/policy"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
@@ -229,6 +230,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req Request
+	if err := jsonscan.RejectDuplicateFieldsInValidatedJSON(body, &req); err != nil {
+		h.writeError(w, http.StatusBadRequest, "", "invalid_json", fmt.Sprintf("Invalid request: %v", err), false)
+		return
+	}
 	dec := json.NewDecoder(bytes.NewReader(body))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&req); err != nil {
@@ -364,6 +369,9 @@ func (h *Handler) allowRequestFor(token string, cfg *config.Config) bool {
 	}
 	return lim.limiter.Allow()
 }
+
+const noWordingRulesMessage = "No prompt-injection wording rules are on, so this text can't be checked. " +
+	"Set prompt_injection_detection.enabled: true to use the built-in rules. To use your own, remove prompt_injection_detection and add them under response_scanning.patterns with response_scanning.enabled: true."
 
 func (h *Handler) kindEnabled(kind string) bool {
 	return h.kindEnabledFor(kind, h.currentConfig())

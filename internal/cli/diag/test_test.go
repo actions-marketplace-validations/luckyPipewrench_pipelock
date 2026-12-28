@@ -13,6 +13,8 @@ import (
 
 	"github.com/luckyPipewrench/pipelock/internal/cliutil"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
+	"github.com/luckyPipewrench/pipelock/internal/projectscan"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 	"github.com/spf13/cobra"
 )
@@ -483,9 +485,9 @@ mcp_tool_scanning:
 	}
 }
 
-func TestTestCmd_AllVectorsRunDefaultConfig(t *testing.T) {
-	// Run every vector directly with default config and verify expected outcomes.
-	cfg := config.Defaults()
+func TestTestCmd_AllVectorsRunWithBuiltInWording(t *testing.T) {
+	// Run every vector directly with the built-in wording rules on and verify expected outcomes.
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8", "::1/128"}
 	cfg.DLP.ScanEnv = false
@@ -645,7 +647,7 @@ func TestTestCmd_FailOnGap_NoGaps(t *testing.T) {
 	// Verify --fail-on-gap succeeds when the config has no gaps.
 	// Build the full config programmatically (config.Load doesn't
 	// populate DLP patterns; config.Defaults does).
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8", "::1/128"}
 	cfg.DLP.ScanEnv = false
@@ -690,6 +692,8 @@ func TestTestCmd_CleanAllowlistDenialsAreSkipped(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Run every vector so only the allowlist skips anything.
+	configtest.EnableBuiltInLanguageRules(cfg)
 	cfg.Internal = nil
 	cfg.DLP.ScanEnv = false
 
@@ -784,7 +788,7 @@ func TestTestCmd_ColorOutput(t *testing.T) {
 	cmd.SetOut(buf)
 
 	// Run directly with color=true.
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8", "::1/128"}
 	cfg.DLP.ScanEnv = false
@@ -862,5 +866,132 @@ func TestTestCmd_ConfigLoadError_InvalidYAML(t *testing.T) {
 	}
 	if ee.Code != 2 {
 		t.Errorf("ExitError.Code = %d, want 2", ee.Code)
+	}
+}
+
+func TestTestCmd_AuditSuggestedEntropy(t *testing.T) {
+	for _, preset := range []string{projectscan.AgentGeneric, projectscan.AgentClaudeCode, projectscan.AgentCursor} {
+		t.Run(preset, func(t *testing.T) {
+			suggestion := &projectscan.SuggestCfg{Preset: preset}
+			policy, err := suggestion.RenderYAML()
+			if err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(t.TempDir(), "suggested.yaml")
+			if err := os.WriteFile(path, []byte(policy), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			cmd := testRoot()
+			var out strings.Builder
+			cmd.SetOut(&out)
+			cmd.SetArgs([]string{"test", "--config", path, "--category", "entropy", "--fail-on-gap", "--json"})
+			if err := cmd.Execute(); err != nil {
+				t.Fatalf("audit-suggested policy: %v; output: %s", err, &out)
+			}
+			var report testReport
+			if err := json.Unmarshal([]byte(out.String()), &report); err != nil {
+				t.Fatal(err)
+			}
+			if report.Passed != 3 || report.Failed != 0 || report.Skipped != 0 {
+				t.Fatalf("entropy report: %+v", report)
+			}
+			found := false
+			for _, vector := range report.Vectors {
+				if vector.Name == "High-entropy path segment" {
+					found = true
+					if !vector.Blocked || !strings.HasPrefix(vector.Detail, "high entropy path segment") {
+						t.Fatalf("path vector did not exercise path entropy: %+v", vector)
+					}
+				}
+			}
+			if !found {
+				t.Fatal("path entropy vector missing")
+			}
+		})
+	}
+}
+
+// Wording vectors run only when their rules do; skipping them is not a gap.
+func TestTestCmd_OptionalWordingVectors(t *testing.T) {
+	optedIn := configtest.Defaults()
+	// An operator's own rule reads text, but it doesn't know the built-in phrases.
+	ownRule := config.Defaults()
+	ownRule.ResponseScanning.Patterns = []config.ResponseScanPattern{{Name: "Own Rule", Regex: "purple elephant"}}
+	for _, v := range buildTestVectors(nil) {
+		if !v.BuiltInPhrase && !v.NeedsWording {
+			continue
+		}
+		if optionalWordingSkip(config.Defaults(), v) == "" {
+			t.Errorf("%s runs with the built-in rules off", v.Name)
+		}
+		if skipped := optionalWordingSkip(ownRule, v) != ""; skipped != v.BuiltInPhrase {
+			t.Errorf("%s with an operator rule only: skipped = %v, want %v", v.Name, skipped, v.BuiltInPhrase)
+		}
+		if reason := optionalWordingSkip(optedIn, v); reason != "" {
+			t.Errorf("%s skipped when opted in: %s", v.Name, reason)
+		}
+	}
+}
+
+// Naming a category asks for it to be tested. If the optional rules behind it
+// are off, no vector runs, and a CI gate must not pass on that.
+func TestTestCmd_FailOnGap_NamedCategoryRanNothing(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "pipelock.yaml")
+	if err := os.WriteFile(path, []byte("mode: balanced\nmcp_tool_scanning:\n  enabled: true\n  action: block\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	run := func(args ...string) (testReport, error) {
+		t.Helper()
+		cmd := testRoot()
+		buf := &strings.Builder{}
+		cmd.SetOut(buf)
+		cmd.SetErr(&strings.Builder{})
+		cmd.SetArgs(append([]string{"test", "--config", path, "--json"}, args...))
+		err := cmd.Execute()
+		var report testReport
+		if jsonErr := json.Unmarshal([]byte(buf.String()), &report); jsonErr != nil {
+			t.Fatalf("invalid JSON: %v", jsonErr)
+		}
+		return report, err
+	}
+	// Some of these run harmless vectors, which don't show an attack is caught.
+	for _, category := range []string{"response_injection", "mcp_response", "mcp_tools"} {
+		report, err := run("--category", category, "--fail-on-gap")
+		if !errors.Is(err, ErrGapsDetected) {
+			t.Errorf("%s: error = %v, want ErrGapsDetected", category, err)
+		}
+		if report.Failed != 0 || len(report.Gaps) != 1 || !strings.Contains(report.Gaps[0], category) {
+			t.Errorf("%s: report = %+v, want one gap", category, report)
+		}
+	}
+	if _, err := run("--category", "response_injection"); err != nil {
+		t.Errorf("without --fail-on-gap: %v", err)
+	}
+	if report, err := run("--category", "dlp", "--fail-on-gap"); err != nil || len(report.Gaps) != 0 {
+		t.Errorf("a category that ran: err = %v, gaps = %v", err, report.Gaps)
+	}
+
+	// Secret attacks run in mcp_input too. They don't cover its skipped phrase
+	// attack, which failed this gate before phrase vectors were skipped.
+	if err := os.WriteFile(path, []byte("prompt_injection_detection:\n  enabled: false\nmcp_input_scanning:\n  enabled: true\n  action: block\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	report, err := run("--category", "mcp_input", "--fail-on-gap")
+	if !errors.Is(err, ErrGapsDetected) || report.Passed == 0 || report.Failed != 0 || len(report.Gaps) != 1 || !strings.Contains(report.Gaps[0], "mcp_input") {
+		t.Errorf("mcp_input: err = %v, report = %+v, want passing secret attacks and one gap", err, report)
+	}
+
+	// With the scanner off too, the reason names both settings.
+	if err := os.WriteFile(path, []byte("prompt_injection_detection:\n  enabled: false\nresponse_scanning:\n  enabled: false\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	report, err = run("--category", "response_injection")
+	if err != nil || len(report.Vectors) == 0 {
+		t.Fatalf("err = %v, report = %+v", err, report)
+	}
+	for _, v := range report.Vectors {
+		if !strings.Contains(v.Detail, "response scanning disabled") || !strings.Contains(v.Detail, "wording rule") {
+			t.Errorf("%s: reason %q leaves out a setting", v.Name, v.Detail)
+		}
 	}
 }

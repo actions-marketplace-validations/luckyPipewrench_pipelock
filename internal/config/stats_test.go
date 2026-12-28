@@ -18,7 +18,7 @@ func TestCanonicalStats(t *testing.T) {
 	cfg := Defaults()
 
 	dlpCount := len(cfg.DLP.Patterns)
-	responseCount := len(cfg.ResponseScanning.Patterns)
+	responseCount := len(BuiltInLanguageRules()) // opt-in
 	// Chain patterns are built-in to the matcher, not in config.
 	// Count from the chains package source as a cross-check.
 	chainCount := 10 // builtInPatterns in internal/mcp/chains/matcher.go
@@ -64,8 +64,8 @@ func TestCanonicalStats(t *testing.T) {
 	t.Logf("Direct deps:       %d", directDeps)
 
 	// Guards: fail if counts drop unexpectedly (ratchet, not exact match).
-	if dlpCount < 65 {
-		t.Errorf("DLP patterns dropped below 65: got %d", dlpCount)
+	if dlpCount < 74 {
+		t.Errorf("DLP patterns dropped below 74: got %d", dlpCount)
 	}
 	if responseCount < 25 {
 		t.Errorf("response patterns dropped below 25: got %d", responseCount)

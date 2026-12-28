@@ -61,6 +61,7 @@ func reverseReceiptParitySetupWithPublicKey(t *testing.T, cfg *config.Config, up
 	return proxySrv, dir, closeRecorder, pubKey
 }
 
+// reverseReceiptParitySetupWithCaptureAndShield builds a reverse proxy with receipt, capture, and shield observers.
 func reverseReceiptParitySetupWithCaptureAndShield(t *testing.T, cfg *config.Config, upstreamHandler http.HandlerFunc, obs capture.CaptureObserver, se *shield.Engine, onPublicKey func(ed25519.PublicKey)) (proxySrv *httptest.Server, dir string, closeRecorder func()) {
 	t.Helper()
 
@@ -101,13 +102,23 @@ func reverseReceiptParitySetupWithCaptureAndShield(t *testing.T, cfg *config.Con
 	t.Cleanup(srv.Close)
 
 	return srv, dir, func() {
+		// A flushed response can arrive before deferred outcome recording.
+		// Drain the handler before sealing its evidence store.
+		srv.Close()
 		if err := rec.Close(); err != nil {
 			t.Fatalf("recorder close: %v", err)
 		}
 	}
 }
 
+// waitForReverseOutcomeReceipt waits for reverse outcome storage before inspecting evidence.
 func waitForReverseOutcomeReceipt(t *testing.T, dir string) {
+	t.Helper()
+	waitForTransportOutcomeReceipt(t, dir, TransportReverse)
+}
+
+// waitForTransportOutcomeReceipt waits for the selected transport outcome to reach storage.
+func waitForTransportOutcomeReceipt(t *testing.T, dir, transport string) {
 	t.Helper()
 	testwait.For(t, waitForReceiptTimeout, func() bool {
 		entries, err := os.ReadDir(filepath.Clean(dir))
@@ -123,13 +134,13 @@ func waitForReverseOutcomeReceipt(t *testing.T, dir string) {
 				continue
 			}
 			for _, rcpt := range receipts {
-				if rcpt.ActionRecord.DecisionPhase == receipt.DecisionPhaseOutcome && rcpt.ActionRecord.Transport == TransportReverse {
+				if rcpt.ActionRecord.DecisionPhase == receipt.DecisionPhaseOutcome && rcpt.ActionRecord.Transport == transport {
 					return true
 				}
 			}
 		}
 		return false
-	}, "reverse outcome receipt in %s", dir)
+	}, "%s outcome receipt in %s", transport, dir)
 }
 
 func TestReverseProxy_BlockReceiptHeaderMatchesRecordedAction(t *testing.T) {
@@ -505,8 +516,8 @@ func TestReceiptCoverage_ReverseShieldReceiptScrubsTargetAndLinksParent(t *testi
 	if strings.Contains(r.ActionRecord.Target, "?") {
 		t.Fatalf("reverse shield receipt target retained query string: %q", r.ActionRecord.Target)
 	}
-	if !strings.Contains(r.ActionRecord.Target, "__redacted") {
-		t.Fatalf("reverse shield receipt target did not include path redaction marker: %q", r.ActionRecord.Target)
+	if parsed, err := url.Parse(r.ActionRecord.Target); err != nil || parsed.Host == "" || parsed.Path != "" || strings.Contains(r.ActionRecord.Target, "jsessionid") {
+		t.Fatalf("reverse shield receipt target is not destination-only: %q", r.ActionRecord.Target)
 	}
 }
 
@@ -563,6 +574,7 @@ func TestReverseProxy_RequireReceiptsBlocksMissingEmitterBeforeEgress(t *testing
 	}
 }
 
+// TestReverseProxy_RequireReceiptsSuccessEmitsSingleAllow checks the required admission and outcome records.
 func TestReverseProxy_RequireReceiptsSuccessEmitsSingleAllow(t *testing.T) {
 	var hits atomic.Int32
 	cfg := reverseTestConfig()
@@ -595,6 +607,7 @@ func TestReverseProxy_RequireReceiptsSuccessEmitsSingleAllow(t *testing.T) {
 	}
 
 	waitForReceiptOrTimeout(t, dir)
+	waitForReverseOutcomeReceipt(t, dir)
 	closeRec()
 	receipts := extractReceiptsFromDir(t, dir)
 	var allowCount int
@@ -624,22 +637,15 @@ func TestReverseProxy_RequireReceiptsSuccessEmitsSingleAllow(t *testing.T) {
 	}
 }
 
+// TestReverseProxy_RequireReceiptsUpstreamErrorEmitsOutcome checks outcome recording after upstream failure.
 func TestReverseProxy_RequireReceiptsUpstreamErrorEmitsOutcome(t *testing.T) {
 	cfg := reverseTestConfig()
 	cfg.ResponseScanning.Enabled = false
 	cfg.FlightRecorder.RequireReceipts = true
 
-	var lc net.ListenConfig
-	ln, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
-	upstreamURL, err := url.Parse("http://" + ln.Addr().String())
+	upstreamURL, err := url.Parse("http://upstream.vendor.example")
 	if err != nil {
 		t.Fatalf("parse upstream URL: %v", err)
-	}
-	if err := ln.Close(); err != nil {
-		t.Fatalf("close listener: %v", err)
 	}
 
 	sc := scanner.MustNew(cfg)
@@ -651,13 +657,22 @@ func TestReverseProxy_RequireReceiptsUpstreamErrorEmitsOutcome(t *testing.T) {
 	scPtr.Store(sc)
 
 	handler := NewReverseProxy(upstreamURL, &cfgPtr, &scPtr, audit.NewNop(), metrics.New(), killswitch.New(cfg), nil, nil)
+	var upstreamCalls atomic.Int32
+	handler.proxy.Transport = roundTripperFunc(func(_ *http.Request) (*http.Response, error) {
+		upstreamCalls.Add(1)
+		return nil, &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("upstream connection refused")}
+	})
 	dir := t.TempDir()
 	emitter, rec, _ := newCoverageEmitter(t, dir)
 	var emPtr atomic.Pointer[receipt.Emitter]
 	emPtr.Store(emitter)
 	handler.SetReceiptEmitter(&emPtr)
 
-	proxySrv := newIPv4Server(t, handler)
+	done := make(chan struct{})
+	proxySrv := newIPv4Server(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer close(done)
+		handler.ServeHTTP(w, r)
+	}))
 	t.Cleanup(proxySrv.Close)
 
 	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, proxySrv.URL+"/unreachable", nil)
@@ -675,8 +690,13 @@ func TestReverseProxy_RequireReceiptsUpstreamErrorEmitsOutcome(t *testing.T) {
 	if resp.StatusCode != http.StatusBadGateway {
 		t.Fatalf("status = %d, want 502", resp.StatusCode)
 	}
+	if got := upstreamCalls.Load(); got != 1 {
+		t.Fatalf("upstream transport calls = %d, want 1", got)
+	}
 
-	waitForReceiptOrTimeout(t, dir)
+	// Exact framing lets EOF precede outcome storage. Wait for this handler,
+	// rather than the admission receipt, before closing its recorder.
+	integrityWait(t, done)
 	if err := rec.Close(); err != nil {
 		t.Fatalf("recorder close: %v", err)
 	}
@@ -705,6 +725,7 @@ func TestReverseProxy_RequireReceiptsUpstreamErrorEmitsOutcome(t *testing.T) {
 	}
 }
 
+// TestReverseProxy_RequireReceiptsMediaBlockEmitsOutcome checks the outcome of a media-policy denial.
 func TestReverseProxy_RequireReceiptsMediaBlockEmitsOutcome(t *testing.T) {
 	var hits atomic.Int32
 	cfg := reverseTestConfig()
@@ -738,6 +759,7 @@ func TestReverseProxy_RequireReceiptsMediaBlockEmitsOutcome(t *testing.T) {
 	}
 
 	waitForReceiptOrTimeout(t, dir)
+	waitForReverseOutcomeReceipt(t, dir)
 	closeRec()
 	receipts := extractReceiptsFromDir(t, dir)
 	admission := findReverseAdmissionAllowReceipt(t, receipts)
@@ -824,6 +846,8 @@ func TestReverseProxy_RequireReceiptsMediaPassthroughLabeledUnscanned(t *testing
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			// The proxy reads an image's text, so its record says so.
+			image := strings.HasSuffix(tc.name, "image")
 			var hits atomic.Int32
 			cfg := reverseTestConfig()
 			cfg.FlightRecorder.RequireReceipts = true
@@ -865,6 +889,7 @@ func TestReverseProxy_RequireReceiptsMediaPassthroughLabeledUnscanned(t *testing
 			}
 
 			waitForReceiptOrTimeout(t, dir)
+			waitForReverseOutcomeReceipt(t, dir)
 			closeRec()
 			receipts := extractReceiptsFromDir(t, dir)
 			var outcome receipt.Receipt
@@ -878,6 +903,12 @@ func TestReverseProxy_RequireReceiptsMediaPassthroughLabeledUnscanned(t *testing
 			}
 			if outcomeCount != 1 {
 				t.Fatalf("reverse outcome receipt count = %d, want 1", outcomeCount)
+			}
+			if image {
+				if !strings.Contains(outcome.ActionRecord.Pattern, "reason=complete") {
+					t.Fatalf("reverse outcome pattern = %q, want reason=complete for a scanned image", outcome.ActionRecord.Pattern)
+				}
+				return
 			}
 			if !strings.Contains(outcome.ActionRecord.Pattern, "reason=media_passthrough_unscanned") {
 				t.Fatalf("reverse outcome pattern = %q, want reason=media_passthrough_unscanned", outcome.ActionRecord.Pattern)
@@ -957,17 +988,9 @@ func TestReverseProxy_RequireReceiptsStructuralOutcomeCoverage(t *testing.T) {
 			setup: func(t *testing.T, cfg *config.Config) (*httptest.Server, string, func()) {
 				t.Helper()
 				cfg.ResponseScanning.Enabled = false
-				var lc net.ListenConfig
-				ln, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
-				if err != nil {
-					t.Fatalf("listen: %v", err)
-				}
-				upstreamURL, err := url.Parse("http://" + ln.Addr().String())
+				upstreamURL, err := url.Parse("http://upstream.vendor.example")
 				if err != nil {
 					t.Fatalf("parse upstream URL: %v", err)
-				}
-				if err := ln.Close(); err != nil {
-					t.Fatalf("close listener: %v", err)
 				}
 
 				sc := scanner.MustNew(cfg)
@@ -979,6 +1002,11 @@ func TestReverseProxy_RequireReceiptsStructuralOutcomeCoverage(t *testing.T) {
 				scPtr.Store(sc)
 
 				handler := NewReverseProxy(upstreamURL, &cfgPtr, &scPtr, audit.NewNop(), metrics.New(), killswitch.New(cfg), nil, nil)
+				var upstreamCalls atomic.Int32
+				handler.proxy.Transport = roundTripperFunc(func(_ *http.Request) (*http.Response, error) {
+					upstreamCalls.Add(1)
+					return nil, &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("upstream connection refused")}
+				})
 				dir := t.TempDir()
 				emitter, rec, _ := newCoverageEmitter(t, dir)
 				var emPtr atomic.Pointer[receipt.Emitter]
@@ -988,6 +1016,9 @@ func TestReverseProxy_RequireReceiptsStructuralOutcomeCoverage(t *testing.T) {
 				proxySrv := newIPv4Server(t, handler)
 				t.Cleanup(proxySrv.Close)
 				return proxySrv, dir, func() {
+					if got := upstreamCalls.Load(); got != 1 {
+						t.Errorf("upstream transport calls = %d, want 1", got)
+					}
 					if err := rec.Close(); err != nil {
 						t.Fatalf("recorder close: %v", err)
 					}
@@ -1187,6 +1218,7 @@ func TestReverseProxy_RequireReceiptsV2FailureBlocksBeforeEgress(t *testing.T) {
 	assertMetricsContain(t, m, `pipelock_required_receipt_blocks_total{reason="emit_error",transport="reverse"} 1`)
 }
 
+// TestReverseProxy_RequireReceiptsOutcomeV1FailureLogsReceiptChannelBroken checks evidence-channel failure logging.
 func TestReverseProxy_RequireReceiptsOutcomeV1FailureLogsReceiptChannelBroken(t *testing.T) {
 	var hits atomic.Int32
 	var rec *recorder.Recorder
@@ -1258,6 +1290,7 @@ func TestReverseProxy_RequireReceiptsOutcomeV1FailureLogsReceiptChannelBroken(t 
 	if got := hits.Load(); got != 1 {
 		t.Fatalf("upstream hits = %d, want 1", got)
 	}
+	proxySrv.Close()
 	receipts := extractReceiptsFromDir(t, rph.dir)
 	if len(receipts) != 1 {
 		t.Fatalf("receipt count after outcome failure = %d, want durable intent only", len(receipts))
@@ -1277,6 +1310,7 @@ func TestReverseProxy_RequireReceiptsOutcomeV1FailureLogsReceiptChannelBroken(t 
 	assertMetricsContain(t, m, `pipelock_receipt_emit_failures_total{reason="record"} 1`)
 }
 
+// TestReverseProxy_RequireReceiptsOutcomeV2FailureEmitsGapMarker checks gap evidence after outcome storage failure.
 func TestReverseProxy_RequireReceiptsOutcomeV2FailureEmitsGapMarker(t *testing.T) {
 	var hits atomic.Int32
 	cfg := reverseTestConfig()
@@ -1341,6 +1375,7 @@ func TestReverseProxy_RequireReceiptsOutcomeV2FailureEmitsGapMarker(t *testing.T
 	if got := hits.Load(); got != 1 {
 		t.Fatalf("upstream hits = %d, want 1", got)
 	}
+	proxySrv.Close()
 	marker := requireReceiptEmissionFailedLayer(t, rph.findReceipts(t))
 	if !strings.Contains(marker.ActionRecord.Pattern, "outcome receipt emission failed") {
 		t.Fatalf("marker pattern = %q, want outcome receipt emission failed", marker.ActionRecord.Pattern)

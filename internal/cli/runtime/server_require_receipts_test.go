@@ -6,6 +6,7 @@ package runtime
 import (
 	"context"
 	"crypto/ed25519"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -19,6 +20,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
 	"github.com/luckyPipewrench/pipelock/internal/recorder"
 	"github.com/luckyPipewrench/pipelock/internal/signing"
+	"github.com/luckyPipewrench/pipelock/internal/testwait"
 )
 
 // TestNewServer_RequireReceiptsWithoutEmitterFailsClosed pins the startup
@@ -250,7 +252,7 @@ func TestServer_StartReturnsRequiredReceiptHeartbeatFailure(t *testing.T) {
 		"",
 	}, "\n"))
 
-	s, _ := newTestServer(t, func(o *ServerOpts) {
+	s, _ := newTestServerForStart(t, func(o *ServerOpts) {
 		o.ConfigFile = cfgPath
 		o.Listen = serverTestEphemeralListen
 		o.ListenChanged = true
@@ -261,10 +263,7 @@ func TestServer_StartReturnsRequiredReceiptHeartbeatFailure(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	errCh := make(chan error, 1)
-	go func() {
-		errCh <- s.Start(ctx)
-	}()
+	errCh := runJoined(t, ctx, s.Start, nil)
 
 	select {
 	case err := <-errCh:
@@ -276,7 +275,7 @@ func TestServer_StartReturnsRequiredReceiptHeartbeatFailure(t *testing.T) {
 			!strings.Contains(err.Error(), "recorder is closed") {
 			t.Fatalf("Start error = %q, want required heartbeat recorder-closed failure", err)
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(testwait.Deadline(5 * time.Second)):
 		cancel()
 		t.Fatal("timed out waiting for Start to return required heartbeat failure")
 	}
@@ -703,4 +702,64 @@ func TestServer_Reload_RequireReceiptsDowngradeIsRejected(t *testing.T) {
 	if got := s.proxy.CurrentConfig().FetchProxy.Monitoring.MaxURLLength; got != 4321 {
 		t.Fatalf("positive-control max_url_length reload = %d, want 4321", got)
 	}
+}
+
+func TestServerReloadReceiptSignerDrift(t *testing.T) {
+	s, stderr := newRequireReceiptsReloadServer(t)
+	path := s.proxy.CurrentConfig().FlightRecorder.SigningKeyPath
+	startup, err := signing.LoadPrivateKeyFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	original := s.recorder.SigningKeyHex()
+	if original == "" || s.liveReceiptEmitter().SignerKeyHex() != original {
+		t.Fatal("startup receipt and recorder keys must match")
+	}
+
+	// A heartbeat during staging invalidates the snapshot. The original
+	// emitter must remain usable for the next rotation attempt.
+	e := s.liveReceiptEmitter()
+	snapshot, ok := e.HealthSnapshot()
+	if !ok {
+		t.Fatal("missing receipt snapshot")
+	}
+	if err := e.EmitHeartbeat(); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.RetireNativeAEL(snapshot); err == nil || !strings.Contains(err.Error(), "chain advanced") {
+		t.Fatalf("retiring stale snapshot: %v", err)
+	}
+	if err := e.EmitHeartbeat(); err != nil {
+		t.Fatal(err)
+	}
+
+	reload := func(want string) {
+		t.Helper()
+		stderr.reset()
+		next := s.proxy.CurrentConfig().Clone()
+		next.FetchProxy.TimeoutSeconds++
+		if err := s.Reload(next); err != nil {
+			t.Fatal(err)
+		}
+		if s.liveReceiptEmitter().SignerKeyHex() != want || s.recorder.SigningKeyHex() != original {
+			t.Fatalf("receipt matches requested key: %t, recorder matches startup: %t", s.liveReceiptEmitter().SignerKeyHex() == want, s.recorder.SigningKeyHex() == original)
+		}
+		if stderr.contains("receipt signer differs") != (want != original) {
+			t.Fatal("signer warning does not match effective keys")
+		}
+	}
+	reload(original)
+	pub, replacement, err := signing.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := signing.SavePrivateKey(replacement, path); err != nil {
+		t.Fatal(err)
+	}
+	reload(hex.EncodeToString(pub))
+	reload(hex.EncodeToString(pub))
+	if err := signing.SavePrivateKey(startup, path); err != nil {
+		t.Fatal(err)
+	}
+	reload(original)
 }

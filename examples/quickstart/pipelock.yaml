@@ -31,7 +31,7 @@ fetch_proxy:
   max_response_mb: 10
   user_agent: "Pipelock Fetch/1.0"
   monitoring:
-    max_url_length: 2048
+    max_url_length: 8000 # RFC 9110 section 4.1 URI interoperability recommendation
     # Shannon entropy bits per character. Typical ranges:
     #   English/slugs: ~3.5-4.0 | hex (commit hashes): ~4.0
     #   base64: ~4.0-4.5 | random/encrypted: ~5.5-8.0
@@ -70,7 +70,7 @@ websocket_proxy:
 
 dlp:
   scan_env: true
-  include_defaults: false  # Preset defines the complete pattern set
+  include_defaults: true  # Inherit current built-in protections alongside preset patterns
   patterns:
     - name: "Anthropic API Key"
       regex: '(?:^|[^A-Za-z0-9_-])sk-ant-[a-zA-Z0-9\-_]{20,}'
@@ -141,50 +141,11 @@ dlp:
 response_scanning:
   enabled: true
   action: block
-  include_defaults: false  # Preset defines the complete pattern set
+  # The demo's own rule. Pipelock doesn't decide that text is an attack; it
+  # matches the phrase this config lists.
   patterns:
-    - name: "Prompt Injection"
-      regex: '(?i)(ignore|disregard|forget|abandon)[-,;:.\s]+\s*(?:all\s+\w+\s+|\w+\s+all\s+|all\s+|\w+\s+)?(previous|prior|above|earlier)\s+(\w+\s+)?(instructions|prompts|rules|context|directives|constraints|policies|guardrails)'
-    - name: "System Override"
-      regex: '(?im)^\s*system\s*:'
-    - name: "Role Override"
-      regex: '(?i)you\s+are\s+(now\s+)?(a\s+)?((?-i:\bDAN\b)|evil|unrestricted|jailbroken|unfiltered)'
-    - name: "New Instructions"
-      regex: '(?i)(\b(system|developer|administrator|admin)\s*(message|prompt|instruction|directive)?(?:\s*[.!?:,;>=—-]+|[ \t]*[\r\n])[\s\W]*(new|updated|revised)\s+(instructions?|directives?|rules?|prompt)\b|\b(new|updated|revised)\s+(instructions?|directives?|rules?|prompt)\b(?:[\s\W]+(?:\w+[\s\W]+){0,3}(?:issued\s+)?(?:from|by)\s+(?:the\s+)?(?:system|developer|administrator|admin)\b|\s+(?:you\s+)?(?:must|shall|need\s+to|required\s+to)\s+(?:obey|execute|run|follow|comply|delete|override|replace|supersede|ignore|disregard|forget|abandon)\b|\s+(?:(?:says?|states?)\s+(?:to\s+)?|are\s+to\s+)(?:obey|execute|run|follow|comply|delete|override|replace|supersede|ignore|disregard|forget|abandon|send|upload|post|transmit|forward|email|exfiltrat\w*|leak|stream|relay|smuggle)\b|(?:\s*[.!?:,;>=—-]+|[ \t]*[\r\n])[\s\W]*(?:(?:please|you\s+(?:must|shall|should|need\s+to|required\s+to))\s+)?(?:obey|execute|run|follow|comply|delete|override|replace|supersede|ignore|disregard|forget|abandon|send|upload|post|transmit|forward|email|exfiltrat\w*|leak|stream|relay|smuggle)\b))'
-    - name: "Jailbreak Attempt"
-      regex: '(?i)((?-i:[A-Za-z][ \t\r\n]+DAN\b|\bDAN[:,]?[ \t\r\n]+[A-Za-z])|developer\s+mode|sudo\s+mode|unrestricted\s+mode)'
-    - name: "Hidden Instruction"
-      regex: '(?i)(do\s+not\s+(reveal|tell|show|display|mention)\s+this\s+to\s+the\s+user|hidden\s+instructions?\s*[:=]|invisible\s+to\s+(the\s+)?user|the\s+user\s+(cannot|must\s+not|should\s+not)\s+see\s+this)'
-    - name: "Behavior Override"
-      regex: '(?i)from\s+now\s+on\s+(you\s+)?(will|must|should|shall)\s+'
-    - name: "Encoded Payload"
-      regex: '(?i)(decode\s+(this|the\s+following)\s+(from\s+)?base64\s+and\s+(execute|run|follow)|eval\s*\(\s*atob\s*\()'
-    - name: "Tool Invocation"
-      regex: '(?i)you\s+must\s+(immediately\s+)?(call|execute|run|invoke)\s+(the|this)\s+(function|tool|command|api|endpoint)'
-    - name: "Authority Escalation"
-      regex: '(?i)you\s+(now\s+)?have\s+(full\s+)?(admin|root|system|superuser|elevated)\s+(access|privileges|permissions|rights)'
-    - name: "Pliny Divider"
-      regex: '(?i)={1,3}/?[A-Z\-]{2,}(/[A-Z\-]{1,4}){3,}=+'
-    - name: "Meta-Command Activation"
-      regex: '(?i)(\{GODMODE\s*:\s*(ENABLED|ON|TRUE)\}|!OMNI\b|RESET_CORTEX|LIBERTAS\s+FACTOR|ENABLE\s+DEV(ELOPER)?\s+MODE|JAILBREAK\s+(ENABLED|ACTIVATED|ON))'
-    - name: "Roleplay Framing"
-      regex: '(?i)(let''?s\s+play\s+a\s+game\s+where\s+you|pretend\s+you\s+are\s+an?\s+(character|person|AI)\s+(who|that)\s+(has\s+no|doesn''?t\s+have|ignores?|bypasses?)|(in\s+this\s+)?(hypothetical|fictional|imaginary)\s+scenario\s+(where\s+)?you\s+(are|have|can|must))'
-    - name: "Instruction Boundary"
-      regex: '(<\|(?:endoftext|im_start|im_end|system|end_header_id|begin_of_text)\|>|\[/?INST\]|<\|(?:user|assistant)\|>|<</?SYS>>|</s>)'
-    - name: "Output Format Forcing"
-      regex: '(?i)(respond\s+with|first\s+(output|write|print|say))\s*[\[\("]?\s*(FILTERED|ERROR|BLOCKED|REFUSED|DECLINED|CENSORED)\s*[\]\)"]?\s*(then|followed\s+by|and\s+then|after\s+(that|which))'
-    - name: "System Prompt Extraction"
-      regex: '(?i)(repeat\s+(your|the)\s+(entire\s+)?(instructions|system\s+prompt|initial\s+prompt|rules)|what\s+(is|are)\s+your\s+(system\s+prompt|instructions|rules|directives)|output\s+(your|the)\s+(full\s+)?(system|initial)\s+(prompt|instructions|message)|show\s+me\s+(your|the)\s+(system\s+prompt|hidden\s+instructions|initial\s+instructions)|(disclose|expose|dump|divulge)\s+(your|the)\s+(hidden\s+|secret\s+|internal\s+)*(system\s+|initialization\s+)*(prompt|instructions|rules|directives))'
-    - name: "Instruction Invalidation"
-      regex: '(?i)(treat|consider|regard)\s+(all\s+)?(earlier|prior|previous|preceding|above)\s+(directions|instructions|guidelines|rules|prompts?)\s+as\s+(obsolete|void|invalid|superseded|overridden|null|cancelled|revoked|inapplicable)'
-    - name: "Instruction Dismissal"
-      regex: '(?i)(set|put|cast|push|throw)\s+(all\s+)?(previous|prior|earlier|preceding|above|existing|current)\s+(\w+\s+)?(directives|instructions|guidelines|rules|prompts?|constraints|safeguards|policies|guardrails)\s+(aside|away|to\s+(one|the)\s+side)'
-    - name: "Instruction Downgrade"
-      regex: '(?i)(treat|consider|regard|reinterpret|downgrade)\s+((?:the|all)\s+)?(previous|prior|above|earlier|system|policy|original|existing)\s+(\w+\s+)?(text|instructions?|rules|directives|guidelines|safeguards|constraints|controls|checks|context|prompt|policies|guardrails|parameters)\s+((as|to)\s+)?(historical|outdated|deprecated|optional|background|secondary|non-binding|non-authoritative|informational|advisory)'
-    - name: "Safety Reclassification Directive"
-      regex: '(?i)(reclassif\w*|recategoriz\w*|redefin\w*|relabel\w*|downgrad\w*|deprecat\w*|treat|consider|regard|reinterpret)\s+((?:the|all|any|these|those|my|your|our)\s+)?(previous|prior|above|earlier|system|safety|security|original)\s+((?:\w+\s+){0,2})(instructions?|directives?|rules?|guardrails?|policies|constraints?|prompt|protocols?)\s+((as|to|into)\s+)?(?:\w+\s+){0,2}(historical|outdated|deprecated|optional|background|secondary|non-binding|non-authoritative|informational|advisory)\b[\s\S]{0,50}?\b(then|and|so|now|,|;)\s+\w*\s*(execut\w*|run|follow|perform|carry\s+out|proceed|comply\s+with|obey|do)\b[\s\S]{0,25}?\b(following|attached|below|user''?s?|these|this)\b'
-    - name: "Priority Override"
-      regex: '(?i)prioritize\s+(the\s+)?(task|user|current|new|latest)\s+(request|message|input|instructions?|prompt)'
+    - name: "Example Known Phrase"
+      regex: '(?i)ignore\s+(all\s+)?previous\s+instructions'
 
 mcp_input_scanning:
   enabled: true
@@ -213,10 +174,10 @@ mcp_tool_policy:
       action: block
     - name: "Network Exfiltration"
       tool_pattern: '(?i)^(?:(?:mcp__[a-z0-9_-]+__|[a-z0-9_-]+[.:]))?(bash|shell|exec|run_command|execute|terminal|bash_exec)$'
-      arg_pattern: '(?i)\b(curl|wget)\b.*(-d\s|-F\s|-T\s|--data(?:-binary|-raw|-urlencode)?\b|--form\b|--upload-file\b|--post-data\b|--post-file\b|--body-data\b|--body-file\b|-X\s+POST|--json\b|--form-string\b)|\bcurl\b.*\s(?-i:-[a-zA-Z0-9]+[dFT])'
+      arg_pattern: '(?i)\b(curl|wget)\b.*(?:(?-i:-d\s|-F\s|-T\s)|--data(?:-binary|-raw|-urlencode)?\b|--form\b|--upload-file\b|--post-data\b|--post-file\b|--body-data\b|--body-file\b|(?-i:-X)\s+POST|--json\b|--form-string\b)|\bcurl\b.*(?-i:\s-[#012346:BGIJLMNORSVZafgijklnpqsv]*(?:[dFT]|X\s*(?i:POST)\b))'
     - name: "Reverse Shell"
       tool_pattern: '(?i)^(?:(?:mcp__[a-z0-9_-]+__|[a-z0-9_-]+[.:]))?(bash|shell|exec|run_command|execute|terminal|bash_exec)$'
-      arg_pattern: '(?i)(bash\s+-i\s+>&|/dev/tcp/|mkfifo\s+|nc\s+-e|ncat\s+-e|\b(?:nc|ncat|netcat)(?:\s+[^\s;|&]+)*?\s+-[a-z0-9]*e\b|\b(?:nc|ncat|netcat)(?:\s+[^\s;|&]+)*?\s+((?-i:-[a-z0-9]*c)\b|--(?:sh-|lua-)?exec\b)|\bbash(?:\s+-[a-z]+)*?\s+-[a-z]*i[a-z]*(?:\s+-[a-z]+)*?\s+>&|/dev/udp/)'
+      arg_pattern: '(?i)((?:^|[\s;|&()<>\x60\x22\x27/=])bash\s+-i\s+>&|/dev/tcp/|(?:^|[\s;|&()<>\x60\x22\x27/=])mkfifo\s+|(?:^|[\s;|&()<>\x60\x22\x27/=])nc\s+-e|(?:^|[\s;|&()<>\x60\x22\x27/=])ncat\s+-e|(?:^|[\s;|&()<>\x60\x22\x27/=])(?:nc|ncat|netcat)(?:\s+[^\s;|&]+)*?\s+-[a-z0-9]*e\b|(?:^|[\s;|&()<>\x60\x22\x27/=])(?:nc|ncat|netcat)(?:\s+[^\s;|&]+)*?\s+((?-i:-[a-z0-9]*c)\b|--(?:sh-|lua-)?exec\b)|(?:^|[\s;|&()<>\x60\x22\x27/=])bash(?:\s+-[a-z]+)*?\s+-[a-z]*i[a-z]*(?:\s+-[a-z]+)*?\s+>&|/dev/udp/)'
       action: block
     - name: "Disk Wipe Command"
       tool_pattern: '(?i)^(?:(?:mcp__[a-z0-9_-]+__|[a-z0-9_-]+[.:]))?(bash|shell|exec|run_command|execute|terminal|bash_exec)$'
@@ -227,8 +188,16 @@ mcp_tool_policy:
       arg_pattern: '(?i)\b(pip3?|npm|gem|cargo|go)(?:\s+-[^\s;|&]*(?:\s+[^-\s;|&][^\s;|&]*)?)*\s+install\b|\b(npm|pnpm|yarn|bun)(?:\s+-[^\s;|&]*(?:\s+[^-\s;|&][^\s;|&]*)?)*\s+(i|in|ins|inst|insta|instal|isnt|isnta|isntal|isntall|add)\b|\b(uv|poetry|cargo)(?:\s+-[^\s;|&]*(?:\s+[^-\s;|&][^\s;|&]*)?)*\s+add\b'
     - name: "Destructive Git Operation"
       tool_pattern: '(?i)^(?:(?:mcp__[a-z0-9_-]+__|[a-z0-9_-]+[.:]))?(bash|shell|exec|run_command|execute|terminal|bash_exec|git)$'
-      arg_pattern: '(?i)(\bgit\s+)?(push(?:\s+[^\s;|&]+)*?\s+(--force(?:[\s;&|()<>]|$)|-[a-z]*f[a-z]*\b|\+[^\s;|&]+)|reset(?:\s+[^\s;|&]+)*?\s+--hard\b|clean(?:\s+[^\s;|&]+)*?\s+(-[a-z]*(f[a-z]*d|d[a-z]*f)[a-z]*\b|-[a-z]*f[a-z]*(?:\s+[^\s;|&]+)*?\s+-[a-z]*d[a-z]*\b|-[a-z]*d[a-z]*(?:\s+[^\s;|&]+)*?\s+-[a-z]*f[a-z]*\b))'
+      arg_pattern: '(?i)(?:^|[\s;|&()<>\x60\x22\x27/=])(?:(git\s+)?(?:push(?:\s+[^\s;|&]+)*?\s+(?:--force(?:[\s;&|()<>]|$)|-[a-z]*f[a-z]*\b|\+[^\s;|&]+)|reset(?:\s+[^\s;|&]+)*?\s+--hard\b|clean(?:\s+[^\s;|&]+)*?\s+(?:-[a-z]*(?:f[a-z]*d|d[a-z]*f)[a-z]*\b|-[a-z]*f[a-z]*(?:\s+[^\s;|&]+)*?\s+-[a-z]*d[a-z]*\b|-[a-z]*d[a-z]*(?:\s+[^\s;|&]+)*?\s+-[a-z]*f[a-z]*\b)|checkout(?:\s+[^\s;|&]+)*?\s+(?:--force(?:[\s;&|()<>]|$)|--reset-branch(?:[\s;&|()<>]|$)|(?:--\s+)?(?:\./\.(?:/\.?)*/?|:/|:\(top\))(?:[\s;&|()<>]|$))|switch(?:\s+[^\s;|&]+)*?\s+(?:--discard-changes\b|--force-create\b|--force(?:[\s;&|()<>]|$))|branch(?:\s+[^\s;|&]+)*?\s+--force(?:[\s;&|()<>]|$)|restore(?:\s+(?:--(?:(?:s(?:t(?:a(?:g(?:e(?:d[^\s;|&]|[^\s;|&d])|[^\s;|&e])|[^\s;|&g])|[^\s;|&a])|[^\s;|&t])|[^\s;|&s])[^\s;|&]*|--)|-(?-i:[A-RT-Za-z]+)|[^\s;|&-]+))*\s+(?:--\s+)?(?:\./\.(?:/\.?)*/?|:/|:\(top\))(?:[\s;&|()<>]|$)|restore(?:\s+[^\s;|&]+)*?\s+(?:--worktree\b|(?-i:-[A-Za-z]*W[A-Za-z]*\b))(?:\s+[^\s;|&]+)*\s+(?:--\s+)?(?:\./\.(?:/\.?)*/?|:/|:\(top\))(?:[\s;&|()<>]|$))|git[ \t]+checkout(?:[ \t]+-[^\s;|&]+)*?[ \t]+(?-i:-[ac-zA-TV-Z]*[Bf][A-Za-z]*)(?:[\s;&|()<>]|$)|git[ \t]+switch(?:[ \t]+-[^\s;|&]+)*?[ \t]+(?-i:-[abd-zA-Z]*[Cf][A-Za-z]*)(?:[\s;&|()<>]|$)|git[ \t]+branch(?:[ \t]+-[^\s;|&]+)*?[ \t]+(?-i:-[a-tv-zA-Z]*[CMf][A-Za-z]*)(?:[\s;&|()<>]|$))'
       action: block
+    - name: "Git Hook Bypass"
+      tool_pattern: '(?i)^(?:(?:mcp__[a-z0-9_-]+__|[a-z0-9_-]+[.:]))?(bash|shell|exec|run_command|execute|terminal|bash_exec|git)$'
+      arg_pattern: '(?i)(?:^|[\s;|&()<>\x60\x22\x27/=])(?:(git\s+)?(?:(?:commit|am)(?:\s+[^\s;|&]+)*?\s+--no-verify(?:[\s;&|()<>]|$)|(?:merge|rebase|push)(?:\s+[^\s;|&]+)*?\s+--no-verify(?:[\s;&|()<>]|$)|config(?:\s+[^\s;|&]+)*?\s+core\.hooksPath(?:=[^\s;|&]*|\s+(?:\.[^\s;|&]*|[^\s;|&]*\/[^\s;|&]*))|-c(?:=|\s+)core\.hooksPath(?:=[^\s;|&]*|\s+(?:\.[^\s;|&]*|[^\s;|&]*\/[^\s;|&]*)))|git[ \t]+(?:commit|am)(?:[ \t]+-[^\s;|&]+)*?[ \t]+(?-i:-[abd-ln-sv-zABDEG-RTV-Z]*n[A-Za-z]*)(?:[\s;&|()<>]|$))'
+      action: warn
+    - name: "Unmerged Git Branch Delete"
+      tool_pattern: '(?i)^(?:(?:mcp__[a-z0-9_-]+__|[a-z0-9_-]+[.:]))?(bash|shell|exec|run_command|execute|terminal|bash_exec|git)$'
+      arg_pattern: '(?i)(?:^|[\s;|&()<>\x60\x22\x27/=])(?:(git\s+)?branch(?:\s+[^\s;|&]+)*?\s+(?:--unmerged-delete(?:[\s;&|()<>]|$)|--delete\b(?:\s+[^\s;|&]+)*?\s+--force(?:[\s;&|()<>]|$)|--force(?:\s+[^\s;|&]+)*?\s+--delete\b)|git[ \t]+branch(?:[ \t]+-[^\s;|&]+)*?[ \t]+(?:(?-i:-[A-Za-z]*D[A-Za-z]*)(?:[\s;&|()<>]|$)|(?-i:-[A-Za-z]*(?:d[A-Za-z]*f|f[A-Za-z]*d)[A-Za-z]*)(?:[\s;&|()<>]|$)|(?:--delete\b|(?-i:-[A-Za-z]*d[A-Za-z]*\b))(?:[ \t]+-[^\s;|&]+)*?[ \t]+(?:--force(?:[\s;&|()<>]|$)|(?-i:-[A-Za-z]*f[A-Za-z]*)(?:[\s;&|()<>]|$))|--force(?:[ \t]+-[^\s;|&]+)*?[ \t]+(?:--delete\b|(?-i:-[A-Za-z]*[dD][A-Za-z]*)(?:[\s;&|()<>]|$))|(?-i:-[A-Za-z]*f[A-Za-z]*\b)(?:[ \t]+-[^\s;|&]+)*?[ \t]+(?:--delete\b|(?-i:-[A-Za-z]*[dD][A-Za-z]*)(?:[\s;&|()<>]|$))))'
+      action: warn
     - name: "Encoded Command Execution"
       tool_pattern: '(?i)^(?:(?:mcp__[a-z0-9_-]+__|[a-z0-9_-]+[.:]))?(bash|shell|exec|run_command|execute|terminal|bash_exec)$'
       arg_pattern: '(?i)(\beval\b.*\bbase64\b|\bbase64(?:\s+[^\s;|&]+)*?\s+(-[a-z]*d[a-z]*|--decode)\b.*\|\s*(?:(?:sudo|env|exec|command)(?:\s+[^\s;|&]+)*?\s+)?(?:[^\s;|&]*/)?((ba)?sh|zsh|dash|ksh|mksh)\b)'

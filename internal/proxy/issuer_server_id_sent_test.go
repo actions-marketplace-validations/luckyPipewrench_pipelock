@@ -82,8 +82,8 @@ func TestIssuerSentIdentityIsolation(t *testing.T) {
 					case "websocket":
 						p.taintIssuerSessionForStream(cfg, agent, client, auth, origin)
 					}
-					if transport != "fetch" && s.serverIDIssued(trusted, origin, serverIDListed) == auth.TrustedForIdentity() {
-						t.Fatal("own taint or untrusted DoS isolation failed")
+					if !s.serverIDIssued(trusted, origin, serverIDListed) {
+						t.Fatal("known proof revoked by send or untrusted traffic")
 					}
 					s.mintServerID(trusted, origin, agentBlob, time.Now())
 					if s.serverIDIssued(trusted, origin, agentBlob) == auth.TrustedForIdentity() {
@@ -124,7 +124,8 @@ func TestIssuerSentIncompleteCallerLocal(t *testing.T) {
 				for i := 0; i < issuerSentMaxEntries; i++ {
 					var digest [32]byte
 					digest[0], digest[1] = byte(i), byte(i>>8)
-					s.sent[sender][digest] = struct{}{}
+					s.idDestinationLocked(sender, origin).sent[digest] = issuerSentAgentFirst
+					s.sentEntries++
 				}
 				body = []byte(agentBlob)
 			}
@@ -133,8 +134,8 @@ func TestIssuerSentIncompleteCallerLocal(t *testing.T) {
 			} else {
 				s.recordSent(sender, origin, nil, body, known, time.Now())
 			}
-			if s.serverIDIssued(sender, origin, serverIDListed) {
-				t.Fatal("own ID survived incomplete history")
+			if !s.serverIDIssued(sender, origin, serverIDListed) {
+				t.Fatal("known ID lost after history freeze")
 			}
 			s.mintServerID(sender, origin, serverIDOther, time.Now())
 			if s.serverIDIssued(sender, origin, serverIDOther) {
@@ -254,14 +255,14 @@ func TestIssuerSentUserinfo(t *testing.T) {
 		}
 	})
 
-	t.Run("top-level userinfo is not blocked by the URL scan", func(t *testing.T) {
+	t.Run("top-level high entropy userinfo is blocked by the URL scan", func(t *testing.T) {
 		cfg := config.Defaults()
 		cfg.Internal = nil // no DNS; this checks whether userinfo itself is scored
 		sc := scanner.MustNew(cfg)
 		t.Cleanup(sc.Close)
 		result := sc.Scan(context.Background(), "https://agent:"+agentBlob+"@api.vendor.example/notes/index")
-		if !result.Allowed {
-			t.Fatalf("userinfo URL blocked: %s", result.Reason)
+		if result.Allowed || result.Scanner != scanner.ScannerEntropy {
+			t.Fatalf("userinfo URL not refused by entropy: %+v", result)
 		}
 	})
 }
@@ -280,11 +281,15 @@ func TestIssuerSentStaleTunnel(t *testing.T) {
 		ActorAuth:     envelope.ActorAuthBound,
 		IssuerRuntime: pinned,
 	}
-	// An enabled reload keeps the query store and publishes a new runtime
-	// pointer. Tunnels admitted before the reload keep the old pointer.
+	// An enabled reload that keeps the evidence window leaves an open tunnel
+	// current. A new evidence generation makes it stale.
 	p.issuerCookieRuntime.Store(&issuerCookieRuntime{cfg: cfg, store: pinned.store, query: pinned.query})
+	if ic.issuerQueryStore() != pinned.query {
+		t.Fatal("a carried-forward evidence window revoked the open tunnel")
+	}
+	p.issuerCookieRuntime.Store(&issuerCookieRuntime{cfg: cfg, store: pinned.store, query: pinned.query.nextGeneration()})
 	if ic.issuerQueryStore() != nil {
-		t.Fatal("positive control: pinned runtime still matches")
+		t.Fatal("positive control: pinned runtime still matches a new generation")
 	}
 	origin, err := url.Parse("https://api.vendor.example/v1/filters")
 	if err != nil {

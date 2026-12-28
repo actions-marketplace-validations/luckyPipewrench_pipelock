@@ -29,6 +29,94 @@ const (
 	testABARoutingName  = "ABA Routing Number"
 )
 
+func TestScanTextForDLP_DocumentedProviderCredentials(t *testing.T) {
+	t.Parallel()
+	cfg := testConfig()
+	cfg.DLP.ScanEnv = false
+	s := MustNew(cfg)
+	defer s.Close()
+	for _, fixture := range documentedProviderCredentials() {
+		t.Run(fixture.name, func(t *testing.T) {
+			for carrier, text := range map[string]string{
+				"plain":   fixture.value,
+				"json":    `{"credential":"` + fixture.value + `"}`,
+				"base64":  base64.StdEncoding.EncodeToString([]byte(fixture.value)),
+				"percent": url.QueryEscape(fixture.value),
+				"split":   fixture.value[:len(fixture.value)/2] + " " + fixture.value[len(fixture.value)/2:],
+				"suffix":  fixture.value + "Z",
+			} {
+				t.Run(carrier, func(t *testing.T) {
+					result := s.ScanTextForDLP(context.Background(), text)
+					found := false
+					for _, match := range result.Matches {
+						found = found || match.PatternName == fixture.pattern
+					}
+					if result.Clean || !found {
+						t.Fatalf("expected %s, got %+v", fixture.pattern, result)
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestScanTextForDLP_ProviderCredentialNearMisses(t *testing.T) {
+	t.Parallel()
+	cfg := testConfig()
+	cfg.DLP.ScanEnv = false
+	s := MustNew(cfg)
+	defer s.Close()
+	tests := map[string]string{
+		"1Password short identifier":    "A3-" + strings.Repeat("B", 5) + "-" + strings.Repeat("C", 11) + strings.Repeat("-D7EF8", 3),
+		"1Password short secret":        "A3-" + strings.Repeat("B", 6) + "-" + strings.Repeat("C", 10) + strings.Repeat("-D7EF8", 3),
+		"1Password public identifier":   "A3-" + strings.Repeat("B", 6),
+		"diagram paper size":            "Print this diagram on A3 paper and compare it with A4.",
+		"1Password short kit group":     "A3-" + strings.Repeat("B", 6) + "-" + strings.Repeat("C", 5) + strings.Repeat("-D7EF8", 4),
+		"Doppler too short":             "dp.pt." + strings.Repeat("aB3x", 9) + "abc",
+		"Doppler wrong kind":            "dp.unknown." + strings.Repeat("aB3x", 10),
+		"Doppler invalid alphabet":      "dp.pt." + strings.Repeat("_", 40),
+		"Doppler short environment":     "dp.st.a." + strings.Repeat("aB3x", 10),
+		"Doppler long environment":      "dp.st." + strings.Repeat("a", 36) + "." + strings.Repeat("aB3x", 10),
+		"age too short":                 "AGE-SECRET-KEY-1" + strings.Repeat("Q", 57),
+		"age invalid alphabet":          "AGE-SECRET-KEY-1" + strings.Repeat("I", 58),
+		"age public recipient":          "age1" + strings.Repeat("Q", 58),
+		"PyPI too short":                "pypi-" + strings.Repeat("B", 84),
+		"PyPI project names":            "Install the pypi-client and read the pypi-package release notes for the next deployment.",
+		"Sentry too short":              "sntrys_" + strings.Repeat("Q", 20) + "_" + strings.Repeat("R", 42),
+		"Sentry personal too short":     "sntryu_" + strings.Repeat("ab", 31),
+		"Sentry prose":                  "The sntrys_ prefix identifies organization tokens. Store them securely and rotate them regularly.",
+		"Sentry personal prose":         "The sntryu_ prefix identifies personal tokens. Store them securely and rotate them regularly.",
+		"Doppler prose":                 "The dp.pt. prefix identifies personal tokens. The dp.st. prefix identifies service tokens.",
+		"age prose":                     "Keep your AGE-SECRET-KEY-1 identity offline. Share only the public recipient with collaborators.",
+		"Vault batch token too short":   "hvb." + strings.Repeat("A", 23),
+		"Vault batch wrong case":        "HVB." + strings.Repeat("A", 24),
+		"Vault batch label":             "hvb.string",
+		"Vault recovery too short":      "hvr." + strings.Repeat("A", 23),
+		"Vault recovery wrong case":     "HVR." + strings.Repeat("A", 20) + "-b_c",
+		"Vault recovery label":          "hvr.string",
+		"Vault service token too short": "hvs." + strings.Repeat("A", 13) + "_" + strings.Repeat("B", 9),
+		"OpenAI admin key too short":    "sk-" + "admin-" + strings.Repeat("A", 19),
+		"Slack refresh too short":       "xoxe-" + strings.Repeat("A", 14),
+		"Slack workflow too short":      "xwfp-" + strings.Repeat("A", 14),
+		"Heroku token wrong case":       "hrku-" + strings.Repeat("Ab3_", 15),
+		"Heroku token too short":        "HRKU-" + strings.Repeat("Ab3_", 14) + "Ab3",
+		"Heroku short uuid":             "HRKU-" + "01234567-89ab-cdef-0123-" + "456789abcde",
+		"Heroku version label":          "HRKU-1.2.3",
+		"Bedrock long-term too short":   "ABSK" + "QmVkcm9j" + "a0FQSU" + "tleS",
+		"Bedrock long-term wrong case":  "absk" + "QmVkcm9j" + "a0FQSU" + "tleS" + strings.Repeat("Ab", 4),
+		"Bedrock long-term lookalike":   "ABSK" + strings.Repeat("A", 24),
+		"Bedrock short-term wrong case": "BEDROCK-" + "API-KEY-" + bedrockShortPreamble() + "Ab9",
+		"Bedrock short-term lookalike":  "bedrock-" + "api-key-" + strings.Repeat("A", 24),
+	}
+	for name, text := range tests {
+		t.Run(name, func(t *testing.T) {
+			if result := s.ScanTextForDLP(context.Background(), text); !result.Clean {
+				t.Fatalf("non-credential was flagged: %+v", result.Matches)
+			}
+		})
+	}
+}
+
 func TestScanTextForDLP_ProviderKeyOutboundCarriers(t *testing.T) {
 	t.Parallel()
 	s := MustNew(testConfig())
@@ -748,12 +836,6 @@ func TestScanTextForDLP(t *testing.T) {
 			wantClean:   false,
 			wantPattern: "JWT Token",
 		},
-		{
-			name:        "Google OAuth Client ID",
-			text:        "123456789012" + "-abcdefghij1234567890abcdefghij12" + ".apps.googleusercontent.com",
-			wantClean:   false,
-			wantPattern: "Google OAuth Client ID",
-		},
 		// Crypto private key patterns
 		{
 			name: "Bitcoin WIF Private Key in text",
@@ -765,7 +847,7 @@ func TestScanTextForDLP(t *testing.T) {
 		},
 		{
 			name:        "Extended Private Key (xprv) in text",
-			text:        "Master key: xprv" + strings.Repeat("A", 107),
+			text:        "Master key: " + syntheticBIP32ExtendedKey(0x0488ADE4, 0x00, 0x11),
 			wantClean:   false,
 			wantPattern: "Extended Private Key",
 		},
@@ -908,8 +990,8 @@ func TestScanTextForDLP(t *testing.T) {
 			wantClean: true,
 		},
 		{
-			name:      "FP: Together token followed by underscore suffix",
-			text:      "tok_" + strings.Repeat("a", 40) + "_payload",
+			name:      "FP: Together prefix with short suffix",
+			text:      "tgp_" + "v1_" + strings.Repeat("a", 39),
 			wantClean: true,
 		},
 		{
@@ -973,7 +1055,7 @@ func TestScanTextForDLP(t *testing.T) {
 		},
 		{
 			name:        "raw DLP pattern match - Together AI Key",
-			text:        "My token is " + "tok_" + strings.Repeat("c", 40),
+			text:        "My token is " + "tgp_" + "v1_" + strings.Repeat("c", 43),
 			wantClean:   false,
 			wantPattern: "Together AI Key",
 		},
@@ -1292,7 +1374,7 @@ func TestScanTextForDLP_DecodesDeepHTMLEntitySecret(t *testing.T) {
 }
 
 func TestDecodeHTMLEntitiesSingleEncodedResolvesInOnePass(t *testing.T) {
-	decoded, passes := decodeHTMLEntitiesWithPassCount("safe &amp; sound")
+	decoded, passes, _ := decodeHTMLEntitiesBounded("safe &amp; sound")
 	if decoded != "safe & sound" {
 		t.Fatalf("decoded = %q, want %q", decoded, "safe & sound")
 	}
@@ -3296,13 +3378,13 @@ func TestScanTextForDLP_CreditCard_Amex465Format(t *testing.T) {
 	defer s.Close()
 
 	// Amex 4-6-5 display format with spaces - should match.
-	result := s.ScanTextForDLP(context.Background(), "Pay with 3782 822463 10005")
+	result := s.ScanTextForDLP(context.Background(), "Pay with "+"3400 000000 "+"00009")
 	if result.Clean {
 		t.Error("expected Amex 4-6-5 space format to be detected in text DLP")
 	}
 
 	// Amex 4-6-5 display format with dashes - should match.
-	result2 := s.ScanTextForDLP(context.Background(), "Pay with 3782-822463-10005")
+	result2 := s.ScanTextForDLP(context.Background(), "Pay with "+"3400-000000-"+"00009")
 	if result2.Clean {
 		t.Error("expected Amex 4-6-5 dash format to be detected in text DLP")
 	}
@@ -4079,5 +4161,60 @@ func TestCheckSecretsInText_PartialMatchSkipsLowEntropyWindows(t *testing.T) {
 	}
 	if r := s.ScanTextForDLP(context.Background(), "secret is "+secret); r.Clean {
 		t.Fatal("whole secret must still be detected")
+	}
+}
+
+// Contiguous token shapes are ambiguous without provenance. In particular, a
+// prefix character is not evidence that an AWS-shaped substring is non-secret.
+func TestPartitionInboundAWSContiguousTokens(t *testing.T) {
+	t.Parallel()
+	cfg := testConfig()
+	cfg.DLP.ScanEnv = false
+	s := MustNew(cfg)
+	t.Cleanup(s.Close)
+	key := "AKIA" + "IOSFODNN7EXAMPLE"
+	tests := []struct{ name, text string }{
+		{"ULID", "task 01HQ" + "A3T" + "X7K9M2PQRSTVWXYZ012 updated"},
+		{"standalone IAM shape", "id ANPA" + "5JZK8Q2W4E6R7T9Y1 done"},
+		{"lowercase region slug", "msgid asia" + "pacificsupport2024teamlist"},
+		{"mixed case region slug", "Asia" + "PacificSupport2024TeamList"},
+		{"standalone key", key},
+		{"lowercase key", strings.ToLower(key)},
+		{"delimiter after key", key + ";"},
+		{"prefix wrapped key", "x" + key},
+		{"suffix wrapped key", key + "x"},
+		{"both wrapped key", "x" + key + "x"},
+		{"credential context", "aws access key id x" + key},
+		{"base64 key", base64.StdEncoding.EncodeToString([]byte(key))},
+		{"whitespace split key", strings.Join([]string{"AKIA", "IOSFODNN7", "EXAMPLE"}, " ")},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result := s.ScanTextForDLPInbound(t.Context(), tt.text)
+			enforceable, low := PartitionInboundTextDLPMatches(tt.text, result.Matches)
+			found := false
+			for _, match := range enforceable {
+				found = found || match.PatternName == patternNameAWSAccessID
+			}
+			if !found {
+				t.Fatalf("AWS-shaped token must remain enforceable: enforceable=%+v low=%+v", enforceable, low)
+			}
+			for _, match := range low {
+				if match.Encoded != "whitespace" {
+					t.Fatalf("only whitespace evidence may be low confidence: %+v", match)
+				}
+			}
+		})
+	}
+}
+
+func TestProtocolSuffixAfterExampleRedaction(t *testing.T) {
+	t.Parallel()
+	s := MustNew(testConfig())
+	t.Cleanup(s.Close)
+	key := "AKIA" + "IOSFODNN7" + "EXAMPLE"
+	field := "Example credentials: aws_access_key_id = " + key + "\nhttps://www.propertydirectory24.example"
+	if result := s.ScanTextForDLPWithProtocolSuffix(t.Context(), field, "2.0"); !result.Clean {
+		t.Fatalf("documentation URL acquired a protocol suffix: %v", result.Findings())
 	}
 }

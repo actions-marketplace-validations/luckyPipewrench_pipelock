@@ -16,6 +16,10 @@ func standaloneChildTempDir(pid int) string {
 	return "/tmp/pipelock-sandbox-" + strconv.Itoa(pid)
 }
 
+func (cfg StandaloneLaunchConfig) requiresNetworkNamespace() bool {
+	return cfg.RequireNetNS || !cfg.BestEffort
+}
+
 // StandaloneLaunchConfig configures the standalone sandbox launcher.
 type StandaloneLaunchConfig struct {
 	// Ctx controls the child's lifetime.
@@ -24,6 +28,10 @@ type StandaloneLaunchConfig struct {
 	Command []string
 	// Workspace is the resolved absolute workspace path.
 	Workspace string
+	// AuditFile is the absolute audit log the parent records to, or empty
+	// when this launch does not record one. The child rechecks it against
+	// the grants added after the parent check.
+	AuditFile string
 	// Policy overrides the default sandbox policy.
 	Policy *Policy
 	// Strict enables strict containment.

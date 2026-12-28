@@ -1,14 +1,16 @@
 # Pipelock Helm chart
 
-Pipelock is an agent firewall: a network proxy that sits between AI agents and the internet and scans every HTTP, WebSocket, and MCP message for credential leaks, prompt injection, SSRF, and tool poisoning. This chart deploys the proxy by default and also supports Enterprise Conductor, standalone fleet-sink, and Conductor follower topologies.
+Pipelock is an agent firewall: a network proxy that sits between AI agents and the internet and checks HTTP, WebSocket, and MCP traffic that is routed through it for credential leaks, blocked destinations, and tool rules you set. It doesn't detect prompt injection. Phrase rules are opt-in. This chart deploys the proxy by default and also supports Enterprise Conductor, standalone fleet-sink, and Conductor follower topologies.
 
 ## TL;DR
 
 ```bash
-helm install pipelock oci://ghcr.io/luckypipewrench/charts/pipelock
+helm install pipelock oci://ghcr.io/pipelab-org/charts/pipelock
 ```
 
 The chart is published as an OCI artifact to the same registry as the images it deploys, so there is no repository to add. Installing a specific revision takes `--version`, which selects the chart version; Pipelock intentionally keeps that version equal to its release version. To install from a checkout instead, point Helm at the directory: `helm install pipelock ./charts/pipelock`.
+
+For this release, images and charts use the `pipelab-org` namespace. Update explicit repository overrides and registry policies, and select a matching image digest if your values pin one. Historical releases retain their original addresses. Read the [upgrade guide](https://github.com/pipelab-org/pipelock/blob/main/docs/guides/upgrading-to-3.8.md) before replacing an existing deployment.
 
 Pipelock runs as a non-root container with a read-only root filesystem, drops all Linux capabilities, and binds the standard Pipelock proxy on port 8888.
 
@@ -28,9 +30,15 @@ Enterprise examples:
 
 ```bash
 helm install pipelock-conductor ./charts/pipelock -f charts/pipelock/examples/values-enterprise-conductor.yaml
-helm install pipelock-follower ./charts/pipelock -f charts/pipelock/examples/values-enterprise-follower.yaml
+helm install pipelock-follower ./charts/pipelock -f charts/pipelock/examples/values-enterprise-follower.yaml --set replicaCount=1
 helm install pipelock-fleet-sink ./charts/pipelock -f charts/pipelock/examples/values-enterprise-devfleet.yaml
 ```
+
+The follower example sets two replicas on a single identity and audit queue.
+Keep the single-writer override above on upgrade. Use separate releases with
+distinct identities, keys and volumes for more followers. Preserve the recorder
+files before replacing a pod (`recorder-evidence` uses `emptyDir`) and stop
+the previous writer before starting its replacement.
 
 ## Values
 
@@ -40,7 +48,7 @@ The chart is configured by passing values to `helm install -f values.yaml`. The 
 
 | Key | Default | Description |
 |---|---|---|
-| `image.repository` | `ghcr.io/luckypipewrench/pipelock` | Image repository |
+| `image.repository` | `ghcr.io/pipelab-org/pipelock` | Image repository |
 | `image.tag` | `""` | Tag used when `image.digest` is empty. Falls through to `.Chart.AppVersion` if also empty. |
 | `image.digest` | `""` | Optional multi-arch manifest digest. When set, the chart renders `repository@digest` for pinning |
 | `image.pullPolicy` | `IfNotPresent` | Image pull policy |
@@ -182,6 +190,19 @@ render that would expose a Service port where Pipelock is not listening.
 Enterprise modes require `networkPolicy.enabled=true`. Use `networkPolicy.ingress` and `networkPolicy.egress` to name the allowed namespaces and pod selectors for followers, operators, DNS, KMS/HSM signing, and other deployment-local dependencies. The chart makes complete mediation deployable, but mediation completeness remains deployment-enforced: agents must not have a path around their local Pipelock follower.
 
 `podMonitor.enabled` is supported for proxy and Conductor modes. The standalone fleet-sink server exposes `/health` but not a Prometheus metrics endpoint, so the chart rejects `podMonitor.enabled=true` in `mode: fleetSink`.
+
+### Resources and memory
+
+| Key | Default | Description |
+|---|---|---|
+| `resources.requests.cpu` | `25m` | CPU the scheduler reserves per replica |
+| `resources.requests.memory` | `160Mi` | Memory the scheduler reserves per replica |
+| `resources.limits.cpu` | `200m` | CPU cap per replica |
+| `resources.limits.memory` | `256Mi` | Memory cap per replica; the container is OOM-killed above it |
+
+These defaults come from enforced-limit load tests with receipts required and small requests. Working memory was a median 133-147 MiB at 1-4 clients, so each replica reserves 160Mi; three replicas reserve 480Mi of node memory. Peaks reached 194 MiB at 64 clients. At a 128 MiB limit the proxy was OOM-killed within its first requests and lost receipts.
+
+**Large responses take turns.** Scanning a response needs far more memory than the response itself, so the proxy scans large ones in turn to limit memory use. Several at once are slower, and one that waits longer than `fetch_proxy.timeout_seconds` is refused with HTTP 503. The limit is soft, and one very large response can still need more than a small container has. If agents often fetch large responses in parallel, raise `resources.limits.memory` or lower `pipelock.fetch_proxy.max_response_mb`. See [Deployment sizing](../../docs/performance.md#deployment-sizing).
 
 ### High availability
 

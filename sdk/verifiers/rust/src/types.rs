@@ -95,6 +95,10 @@ pub struct ChainResult {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct AuditPacketReport {
+    pub integrity: String,
+    pub end_proof: EndProof,
+    pub scope: String,
+    pub status: String,
     pub path: String,
     pub verdict: String,
     pub trusted: bool,
@@ -158,6 +162,8 @@ pub struct ReceiptReport {
     pub policy_hash: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub chain_seq: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_span_count: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }

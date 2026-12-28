@@ -17,7 +17,7 @@ import (
 
 func TestNormalizationMemoPreservesDepthAndMixedInputs(t *testing.T) {
 	var memo decodingMemo
-	inputs := []string{"", "first body", "second body", "\xff\x00", "Ａ\u00a0Ｂ", "\uffa0", "e\u0301", "first body"}
+	inputs := []string{"", "first body", "second body", "\xff\x00", "Ａ\u00a0Ｂ", "\uffa0", "\u0401", "e\u0301", "first body"}
 	for _, input := range inputs {
 		for range 3 {
 			want := normalize.ForDLP(input)
@@ -32,9 +32,11 @@ func TestNormalizationMemoPreservesDepthAndMixedInputs(t *testing.T) {
 			input = want
 		}
 	}
-	first := normalize.ForDLP("\uffa0")
-	if first == normalize.ForDLP(first) {
-		t.Fatal("depth fixture did not exercise a second changing normalization pass")
+	// U+0401 settles in one pass: mark removal exposes a mapped base letter.
+	// The memo still keys each input separately, including that settled form.
+	first := normalize.ForDLP("\u0401")
+	if first != "E" || normalize.ForDLP(first) != first {
+		t.Fatalf("depth fixture = %q", first)
 	}
 	if len(memo.views) == 0 || len(memo.normalized) == 0 {
 		t.Fatal("mixed memo did not retain both kinds of pure view")

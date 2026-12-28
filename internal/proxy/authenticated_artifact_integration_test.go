@@ -22,6 +22,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/blockreason"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
 	domrules "github.com/luckyPipewrench/pipelock/internal/rules"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
@@ -57,7 +58,7 @@ func installArtifactOfficialKey(t *testing.T) ed25519.PrivateKey {
 }
 
 func artifactConfig() *config.Config {
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	cfg.APIAllowlist = nil
 	cfg.ResponseScanning.Enabled = true
@@ -333,8 +334,9 @@ func TestForwardHTTPAdaptiveCleanRecordsOnlyScannedResponses(t *testing.T) {
 		name        string
 		contentType string
 		body        []byte
+		assessed    bool
 	}{
-		{name: "buffered response", contentType: "text/plain", body: []byte("clean response")},
+		{name: "buffered response", contentType: "text/plain", body: []byte("clean response"), assessed: true},
 		{name: "SSE response", contentType: "text/event-stream", body: []byte("data: clean response\n\n")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -363,8 +365,8 @@ func TestForwardHTTPAdaptiveCleanRecordsOnlyScannedResponses(t *testing.T) {
 			if w.Code != http.StatusOK {
 				t.Fatalf("status=%d body=%q", w.Code, w.Body.String())
 			}
-			if got := rec.ThreatScore(); got >= before {
-				t.Fatalf("clean scanned response did not reduce adaptive score: before=%v after=%v", before, got)
+			if got := rec.ThreatScore(); (got < before) != tc.assessed {
+				t.Fatalf("assessment=%v: score before=%v after=%v", tc.assessed, before, got)
 			}
 		})
 	}

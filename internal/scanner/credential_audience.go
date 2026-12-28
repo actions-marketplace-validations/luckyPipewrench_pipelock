@@ -25,6 +25,38 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/normalize"
 )
 
+// Built-in qualified credential-audience rules that authorize a credential
+// only under stricter per-request checks than the pattern's ordinary host list.
+const (
+	AudienceRuleGitHubAttestationBundleSAS = "github_attestation_bundle_sas"
+	AudienceRuleGitHubActionsResultsSAS    = "github_actions_results_sas"
+	AudienceRuleSignInBearer               = "provider_signin_bearer"
+)
+
+// BuiltInQualifiedAudienceHostMatches reports whether host is one of
+// the published destinations eligible for a scanner-qualified built-in rule.
+func BuiltInQualifiedAudienceHostMatches(rule, host string) bool {
+	switch rule {
+	case AudienceRuleGitHubAttestationBundleSAS:
+		return destination.MatchesDomainList(host, githubAttestationBundleHosts)
+	case AudienceRuleGitHubActionsResultsSAS:
+		return destination.MatchesDomainList(host, githubActionsResultsHosts)
+	case AudienceRuleSignInBearer:
+		dest, err := destination.New(destination.NetworkTCP, host, 443)
+		if err != nil {
+			return false
+		}
+		for _, route := range signInBearerRoutes {
+			if dest.Host == route.host {
+				return true
+			}
+		}
+		return false
+	default:
+		return false
+	}
+}
+
 // CredentialAudienceAllow records a DLP match deliberately allowed because a
 // compiled-in provider credential was presented to that provider's declared
 // audience. It never carries matched credential bytes.
@@ -32,6 +64,10 @@ type CredentialAudienceAllow struct {
 	PatternName string `json:"pattern_name"`
 	Surface     string `json:"surface"`
 	Destination string `json:"destination"`
+	// QualifiedRule identifies the built-in qualified scanner rule when the
+	// grant came from a stricter per-request check rather than the pattern's
+	// ordinary host allowlist. Omitted from JSON to keep wire formats stable.
+	QualifiedRule string `json:"-"`
 }
 
 // CredentialAudienceMismatch is explanatory metadata for a provider-bound DLP
@@ -49,10 +85,38 @@ type credentialAudienceCandidate struct {
 	patternName       string
 	hosts             []string
 	authorizationOnly bool
-	carrierMask       uint16
+	carrierMask       uint32
 	gitHosts          []string
 	registryHosts     []string
+	requestMethod     string
 	headerValue       string
+	valueIdentity     [32]byte
+	hasValueIdentity  bool
+	// encoded is the decoding view the match came from; empty for the raw
+	// value. A carrier that reads claims from the header value can only bind
+	// them to a match found in that raw value.
+	encoded string
+	// bearer, when set, is headerValue already parsed once for every
+	// candidate that shares it; nil parses on demand.
+	bearer *parsedBearer
+}
+
+// parsedBearer is an Authorization value split into the Bearer scheme and its
+// single token, with the token's SHA-256 identity. Matches of one header share
+// it so binding a match costs one comparison instead of reparsing and
+// rehashing the whole value for every match.
+type parsedBearer struct {
+	token  string
+	digest [32]byte
+	ok     bool
+}
+
+func parseBearer(headerValue string) *parsedBearer {
+	fields := strings.Fields(headerValue)
+	if len(fields) != 2 || !strings.EqualFold(fields[0], "Bearer") {
+		return &parsedBearer{}
+	}
+	return &parsedBearer{token: fields[1], digest: sha256.Sum256([]byte(fields[1])), ok: true}
 }
 
 // CredentialAudienceAuthorizationHeaderSurface distinguishes Authorization from other
@@ -68,11 +132,16 @@ const (
 	credentialAudienceAuthorizationOtherSurface = "authorization_header_other"
 	credentialAudiencePrivateTokenSurface       = "header_private_token"
 	credentialAudienceJobTokenSurface           = "header_job_token"
+	credentialAudienceXKeySurface               = "header_x_api_key"      // #nosec G101 -- scanner surface identifier, not a credential
+	credentialAudienceKeySurface                = "header_api_key"        // #nosec G101 -- scanner surface identifier, not a credential
+	credentialAudienceGoogleKeySurface          = "header_x_goog_api_key" // #nosec G101 -- scanner surface identifier, not a credential
+	credentialAudienceAuthorizationBotSurface   = "authorization_header_bot"
 	// credentialAudienceURLQuerySurface is the decision surface for a match
 	// that lives only in the URL query. It reports as the existing "url"
 	// telemetry surface. The scanner earns it per match (see
 	// urlDLPAudienceSurface); a bare "url" match never carries it.
-	credentialAudienceURLQuerySurface = "url_query"
+	credentialAudienceURLQuerySurface       = "url_query"
+	credentialAudienceDiscordGatewaySurface = "discord_gateway_auth"
 )
 
 // CredentialAudienceHeaderSurface classifies the header that carried a match.
@@ -92,11 +161,19 @@ func CredentialAudienceHeaderSurface(headerName, value string) string {
 			return CredentialAudienceAuthorizationHeaderSurface
 		case strings.EqualFold(fields[0], "token"):
 			return credentialAudienceAuthorizationTokenSurface
+		case strings.EqualFold(fields[0], "Bot"):
+			return credentialAudienceAuthorizationBotSurface
 		case strings.EqualFold(fields[0], "Basic"):
 			return credentialAudienceAuthorizationBasicSurface
 		default:
 			return credentialAudienceAuthorizationOtherSurface
 		}
+	case strings.EqualFold(headerName, "X-Api-Key"):
+		return credentialAudienceXKeySurface
+	case strings.EqualFold(headerName, "Api-Key"):
+		return credentialAudienceKeySurface
+	case strings.EqualFold(headerName, "X-Goog-Api-Key"):
+		return credentialAudienceGoogleKeySurface
 	case strings.EqualFold(headerName, "Private-Token"):
 		return credentialAudiencePrivateTokenSurface
 	case strings.EqualFold(headerName, "Job-Token"):
@@ -106,7 +183,7 @@ func CredentialAudienceHeaderSurface(headerName, value string) string {
 	}
 }
 
-func audienceSurfacePermitted(surface string, authorizationOnly bool, mask uint16) bool {
+func audienceSurfacePermitted(surface string, authorizationOnly bool, mask uint32) bool {
 	if !authorizationOnly && mask == 0 {
 		return true
 	}
@@ -121,8 +198,18 @@ func audienceSurfacePermitted(surface string, authorizationOnly bool, mask uint1
 		return mask&config.CredentialAudienceCarrierPrivateToken != 0
 	case credentialAudienceJobTokenSurface:
 		return mask&config.CredentialAudienceCarrierJobToken != 0
+	case credentialAudienceXKeySurface:
+		return mask&config.CredentialAudienceCarrierXAPIKey != 0
+	case credentialAudienceKeySurface:
+		return mask&config.CredentialAudienceCarrierAPIKey != 0
+	case credentialAudienceGoogleKeySurface:
+		return mask&config.CredentialAudienceCarrierGoogleAPIKey != 0
+	case credentialAudienceAuthorizationBotSurface:
+		return mask&config.CredentialAudienceCarrierAuthorizationBot != 0
+	case credentialAudienceDiscordGatewaySurface:
+		return mask&config.CredentialAudienceCarrierDiscordGateway != 0
 	case credentialAudienceURLQuerySurface:
-		return mask&config.CredentialAudienceCarrierURLQuery != 0
+		return mask&(config.CredentialAudienceCarrierURLQuery|config.CredentialAudienceCarrierAPIKeyQuery) != 0
 	default:
 		return false
 	}
@@ -159,27 +246,45 @@ func filterCredentialAudienceAt(candidates []credentialAudienceCandidate, target
 
 	var allows []CredentialAudienceAllow
 	for i, candidate := range candidates {
-		restAllowed := audienceSurfacePermitted(surface, candidate.authorizationOnly, candidate.carrierMask) &&
-			len(candidate.hosts) > 0 && destination.MatchesDomainList(host, candidate.hosts)
+		// The body carrier is earned by parsing the provider's OAuth request.
+		// It cannot grant body carriage to another Bearer-enabled pattern.
+		oauthAllowed := surface == credentialAudienceAnthropicOAuthSurface &&
+			candidate.patternName == "Anthropic API Key" &&
+			candidate.carrierMask&config.CredentialAudienceCarrierAuthorizationBearer != 0
+		restAllowed := (audienceSurfacePermitted(surface, candidate.authorizationOnly, candidate.carrierMask) || oauthAllowed) &&
+			len(candidate.hosts) > 0 && destination.MatchesDomainList(host, candidate.hosts) &&
+			audienceAPIEndpointAllowed(candidate, host, target, surface)
+		qualifiedRule := ""
 		if !restAllowed && !gitTransportAllowed(candidate, host, target, surface) &&
 			!releaseGrantSASCandidateAllowed(candidate, host, target, surface, now) &&
 			!registryBasicAllowed(candidate, host, target, surface) &&
-			!registryBearerAllowed(candidate, host, target, surface) &&
-			!githubBlobSASCandidateAllowed(candidate, host, target, surface, now) {
-			continue
+			!registryBearerAllowed(candidate, host, target, surface) {
+			if signInBearerAllowed(candidate, host, target, surface) {
+				qualifiedRule = AudienceRuleSignInBearer
+			} else {
+				qualifiedRule = githubBlobSASCandidateRule(candidate, host, target, surface, now)
+			}
+			if qualifiedRule == "" {
+				continue
+			}
 		}
 		keep[i] = false
 		recordSurface := surface
 		switch surface {
-		case CredentialAudienceAuthorizationHeaderSurface, credentialAudienceAuthorizationTokenSurface, credentialAudienceAuthorizationBasicSurface, credentialAudiencePrivateTokenSurface, credentialAudienceJobTokenSurface:
+		case CredentialAudienceAuthorizationHeaderSurface, credentialAudienceAuthorizationTokenSurface, credentialAudienceAuthorizationBasicSurface, credentialAudiencePrivateTokenSurface, credentialAudienceJobTokenSurface, credentialAudienceXKeySurface, credentialAudienceKeySurface, credentialAudienceGoogleKeySurface, credentialAudienceAuthorizationBotSurface:
 			recordSurface = "header"
 		case credentialAudienceURLQuerySurface:
 			recordSurface = "url"
+		case credentialAudienceDiscordGatewaySurface:
+			recordSurface = "websocket_frame"
+		case credentialAudienceAnthropicOAuthSurface:
+			recordSurface = "body"
 		}
 		allows = append(allows, CredentialAudienceAllow{
-			PatternName: candidate.patternName,
-			Surface:     recordSurface,
-			Destination: host,
+			PatternName:   candidate.patternName,
+			Surface:       recordSurface,
+			Destination:   host,
+			QualifiedRule: qualifiedRule,
 		})
 	}
 	return keep, deduplicateCredentialAudienceAllows(allows)
@@ -330,11 +435,25 @@ func registryBearerAllowed(candidate credentialAudienceCandidate, host, target, 
 	if err != nil || !strings.EqualFold(parsed.Scheme, "https") {
 		return false
 	}
-	fields := strings.Fields(candidate.headerValue)
-	if len(fields) != 2 || !strings.EqualFold(fields[0], "Bearer") {
-		return false
+	token, ok := matchedBearerToken(candidate)
+	return ok && registryJWTAudienceMatches(token, host)
+}
+
+// matchedBearerToken binds claims to the bytes that produced the DLP finding.
+// Findings retain a SHA-256 value identity rather than credential text. Missing
+// identity, a substring, or a different token must never borrow this bearer.
+func matchedBearerToken(candidate credentialAudienceCandidate) (string, bool) {
+	if !candidate.hasValueIdentity {
+		return "", false
 	}
-	return registryJWTAudienceMatches(fields[1], host)
+	bearer := candidate.bearer
+	if bearer == nil {
+		bearer = parseBearer(candidate.headerValue)
+	}
+	if !bearer.ok || bearer.digest != candidate.valueIdentity {
+		return "", false
+	}
+	return bearer.token, true
 }
 
 // registryJWTAudienceMatches reports whether token is a registry JWT whose
@@ -584,6 +703,10 @@ func attestationBundlePath(u *url.URL) bool {
 }
 
 func attestationBundleSASQueryValid(parsed *url.URL, now time.Time) bool {
+	return githubBlobSASQueryValid(parsed, now, attestationBundleSASMaxLifetime)
+}
+
+func githubBlobSASQueryValid(parsed *url.URL, now time.Time, maxLifetime time.Duration) bool {
 	query := parsed.Query()
 	for _, name := range attestationBundleSASSignedParams {
 		values := query[name]
@@ -606,14 +729,24 @@ func attestationBundleSASQueryValid(parsed *url.URL, now time.Time) bool {
 	if err != nil || !expiry.After(start) {
 		return false
 	}
-	return expiry.Sub(start) <= attestationBundleSASMaxLifetime && grantValidityWindowValid(start, expiry, now)
+	return expiry.Sub(start) <= maxLifetime && grantValidityWindowValid(start, expiry, now)
 }
 
 func githubBlobSASCandidateAllowed(candidate credentialAudienceCandidate, host, target, surface string, now time.Time) bool {
+	return githubBlobSASCandidateRule(candidate, host, target, surface, now) != ""
+}
+
+func githubBlobSASCandidateRule(candidate credentialAudienceCandidate, host, target, surface string, now time.Time) string {
 	if surface != credentialAudienceURLQuerySurface || candidate.carrierMask&config.CredentialAudienceCarrierReleaseGrantSAS == 0 {
-		return false
+		return ""
 	}
-	return githubBlobSASAllowed(host, target, now)
+	if attestationBundleSASAllowed(host, target, now) {
+		return AudienceRuleGitHubAttestationBundleSAS
+	}
+	if actionsResultsSASAllowed(host, target, now) {
+		return AudienceRuleGitHubActionsResultsSAS
+	}
+	return ""
 }
 
 // exemptsHost reports whether the operator's exempt_domains skips this pattern
@@ -637,14 +770,14 @@ func (s *Scanner) credentialAudienceAllows(pattern *compiledPattern, target, sur
 }
 
 func (s *Scanner) credentialAudienceAllowsAt(pattern *compiledPattern, target, surface string, now time.Time) (CredentialAudienceAllow, bool) {
-	return s.credentialAudienceAllowsWithHeaderAt(pattern, target, surface, "", now)
+	return s.credentialAudienceAllowsWithHeaderAt(pattern, target, surface, "", "", now)
 }
 
-func (s *Scanner) credentialAudienceAllowsWithHeader(pattern *compiledPattern, target, surface, headerValue string) (CredentialAudienceAllow, bool) {
-	return s.credentialAudienceAllowsWithHeaderAt(pattern, target, surface, headerValue, s.currentTime())
+func (s *Scanner) credentialAudienceAllowsWithHeaderAt(pattern *compiledPattern, target, surface, headerValue, matchedValue string, now time.Time) (CredentialAudienceAllow, bool) {
+	return s.credentialAudienceAllowsWithBearerAt(pattern, target, surface, headerValue, nil, matchedValue, "", now)
 }
 
-func (s *Scanner) credentialAudienceAllowsWithHeaderAt(pattern *compiledPattern, target, surface, headerValue string, now time.Time) (CredentialAudienceAllow, bool) {
+func (s *Scanner) credentialAudienceAllowsWithBearerAt(pattern *compiledPattern, target, surface, headerValue string, bearer *parsedBearer, matchedValue, requestMethod string, now time.Time) (CredentialAudienceAllow, bool) {
 	if pattern == nil {
 		return CredentialAudienceAllow{}, false
 	}
@@ -655,7 +788,11 @@ func (s *Scanner) credentialAudienceAllowsWithHeaderAt(pattern *compiledPattern,
 		carrierMask:       pattern.credentialAudienceCarrierMask,
 		gitHosts:          pattern.credentialAudienceGitHosts,
 		registryHosts:     pattern.credentialAudienceRegistryHosts,
+		requestMethod:     requestMethod,
 		headerValue:       headerValue,
+		valueIdentity:     sha256.Sum256([]byte(matchedValue)),
+		hasValueIdentity:  matchedValue != "",
+		bearer:            bearer,
 	}}, target, surface, now)
 	if len(keep) != 1 || keep[0] || len(allows) != 1 {
 		return CredentialAudienceAllow{}, false
@@ -746,21 +883,27 @@ func CredentialAudienceMismatchExplanation(mismatches []CredentialAudienceMismat
 // destination-free surfaces (notably MCP stdio and MCP HTTP/SSE input) must not
 // call it and therefore remain fail-closed.
 func (s *Scanner) FilterTextDLPMatchesForDestination(matches []TextDLPMatch, target, surface string) ([]TextDLPMatch, []CredentialAudienceAllow) {
-	return s.filterTextDLPMatchesForDestination(matches, target, surface, "")
+	return s.filterTextDLPMatchesForDestination(matches, target, surface, "", "")
 }
 
 // FilterHeaderDLPMatches applies the audience rule to one header value.
 // Registry Basic and registry bearer need that value; without it those
 // carriers fail closed. Other carriers ignore it.
 func (s *Scanner) FilterHeaderDLPMatches(matches []TextDLPMatch, target, headerName, value string) ([]TextDLPMatch, []CredentialAudienceAllow) {
-	return s.filterTextDLPMatchesForDestination(matches, target, CredentialAudienceHeaderSurface(headerName, value), value)
+	return s.FilterHTTPHeaderDLPMatches(matches, target, headerName, value, "")
 }
 
-func (s *Scanner) filterTextDLPMatchesForDestination(matches []TextDLPMatch, target, surface, headerValue string) ([]TextDLPMatch, []CredentialAudienceAllow) {
+// FilterHTTPHeaderDLPMatches also checks the upstream method for method-bound audiences.
+func (s *Scanner) FilterHTTPHeaderDLPMatches(matches []TextDLPMatch, target, headerName, value, requestMethod string) ([]TextDLPMatch, []CredentialAudienceAllow) {
+	return s.filterTextDLPMatchesForDestination(matches, target, CredentialAudienceHeaderSurface(headerName, value), value, requestMethod)
+}
+
+func (s *Scanner) filterTextDLPMatchesForDestination(matches []TextDLPMatch, target, surface, headerValue, requestMethod string) ([]TextDLPMatch, []CredentialAudienceAllow) {
 	if len(matches) == 0 {
 		return matches, nil
 	}
 	candidates := make([]credentialAudienceCandidate, len(matches))
+	bearer := parseBearer(headerValue)
 	for i, match := range matches {
 		candidates[i].patternName = match.PatternName
 		candidates[i].hosts = match.credentialAudienceHosts
@@ -768,7 +911,12 @@ func (s *Scanner) filterTextDLPMatchesForDestination(matches []TextDLPMatch, tar
 		candidates[i].carrierMask = match.credentialAudienceCarrierMask
 		candidates[i].gitHosts = match.credentialAudienceGitHosts
 		candidates[i].registryHosts = match.credentialAudienceRegistryHosts
+		candidates[i].requestMethod = requestMethod
 		candidates[i].headerValue = headerValue
+		candidates[i].valueIdentity = match.valueIdentity
+		candidates[i].hasValueIdentity = match.hasValueIdentity
+		candidates[i].encoded = match.Encoded
+		candidates[i].bearer = bearer
 	}
 	keep, allows := filterCredentialAudienceAt(candidates, target, surface, s.currentTime())
 	filtered := make([]TextDLPMatch, 0, len(matches))
@@ -787,6 +935,12 @@ func (s *Scanner) filterTextDLPMatchesForDestination(matches []TextDLPMatch, tar
 // as an unowned header and blocks it. The scrubbed copy decides only the
 // Authorization-only patterns; see MergeJoinedHeaderMatches.
 func (s *Scanner) ScrubAuthorizedCredentialFromJoinedHeaders(headerName, value, target string) string {
+	return s.ScrubAuthorizedHTTPHeaderForJoinedScan(headerName, value, target, "")
+}
+
+// ScrubAuthorizedHTTPHeaderForJoinedScan uses the outbound request method for
+// method-bound audiences.
+func (s *Scanner) ScrubAuthorizedHTTPHeaderForJoinedScan(headerName, value, target, requestMethod string) string {
 	surface := CredentialAudienceHeaderSurface(headerName, value)
 	if surface == "header" {
 		return value
@@ -799,10 +953,15 @@ func (s *Scanner) ScrubAuthorizedCredentialFromJoinedHeaders(headerName, value, 
 		if !pattern.credentialAudienceCarrierRestricted() {
 			continue
 		}
-		if _, ok := s.credentialAudienceAllowsWithHeader(pattern, target, surface, value); !ok {
-			continue
-		}
-		value = pattern.re.ReplaceAllString(value, authorizedCredentialPlaceholder)
+		headerValue := value
+		bearer := parseBearer(headerValue)
+		now := s.currentTime()
+		value = pattern.re.ReplaceAllStringFunc(value, func(matchedValue string) string {
+			if _, ok := s.credentialAudienceAllowsWithBearerAt(pattern, target, surface, headerValue, bearer, matchedValue, requestMethod, now); ok {
+				return authorizedCredentialPlaceholder
+			}
+			return matchedValue
+		})
 	}
 	return s.scrubAuthorizedEncodedFields(value, target, surface)
 }
@@ -843,7 +1002,7 @@ func (s *Scanner) scrubAuthorizedEncodedFields(value, target, surface string) st
 		if len(restricted) == 0 {
 			continue
 		}
-		kept, allows := s.filterTextDLPMatchesForDestination(restricted, target, surface, field)
+		kept, allows := s.filterTextDLPMatchesForDestination(restricted, target, surface, field, "")
 		if len(kept) == 0 && len(allows) > 0 {
 			value = strings.Replace(value, field, authorizedCredentialPlaceholder, 1)
 		}
@@ -879,7 +1038,7 @@ func deduplicateCredentialAudienceAllows(allows []CredentialAudienceAllow) []Cre
 	seen := make(map[string]struct{}, len(allows))
 	unique := make([]CredentialAudienceAllow, 0, len(allows))
 	for _, allow := range allows {
-		key := allow.PatternName + "\x00" + allow.Surface + "\x00" + allow.Destination
+		key := allow.PatternName + "\x00" + allow.Surface + "\x00" + allow.Destination + "\x00" + allow.QualifiedRule
 		if _, ok := seen[key]; ok {
 			continue
 		}
@@ -914,6 +1073,12 @@ func (s *Scanner) queryValueIsAudienceCredentialAt(target, value string, now tim
 		if p.credentialAudienceCarrierMask&config.CredentialAudienceCarrierURLQuery != 0 {
 			host, ok := canonicalCredentialAudienceDestination(target)
 			if !ok || !downloadGrantClaimsMatch(value, host, now) {
+				continue
+			}
+		}
+		if p.credentialAudienceCarrierMask&config.CredentialAudienceCarrierAPIKeyQuery != 0 {
+			u, err := url.Parse(target)
+			if err != nil || !apiKeyQueryAllowed(p, u) || u.Query().Get("key") != value {
 				continue
 			}
 		}
@@ -1072,7 +1237,7 @@ func (s *Scanner) queryLessURLScansClean(parsed *url.URL, memo *queryLessDLPMemo
 	withoutQuery := *parsed
 	withoutQuery.RawQuery = ""
 	withoutQuery.ForceQuery = false
-	var decodes decodingMemo
+	decodes := decodingMemo{urlAccounting: true, inbound: memo != nil && memo.inbound}
 	result, _ := s.checkDLPWithDecodesAt(&withoutQuery, &decodes, s.queryScanTime(memo))
 	if memo != nil {
 		memo.done, memo.clean = true, result.Allowed
@@ -1088,6 +1253,7 @@ type queryAudienceSurfaceKey struct {
 }
 
 type queryLessDLPMemo struct {
+	inbound  bool
 	surfaces map[queryAudienceSurfaceKey]string
 	now      time.Time
 	nowSet   bool
@@ -1112,7 +1278,7 @@ func (s *Scanner) queryScanTime(memo *queryLessDLPMemo) time.Time {
 func (s *Scanner) urlDLPAudienceSurface(p *compiledPattern, parsed *url.URL, memo *queryLessDLPMemo) string {
 	now := s.queryScanTime(memo)
 	const bareURLSurface = "url"
-	const queryCarrierMask = config.CredentialAudienceCarrierURLQuery | config.CredentialAudienceCarrierReleaseGrantSAS
+	const queryCarrierMask = config.CredentialAudienceCarrierURLQuery | config.CredentialAudienceCarrierReleaseGrantSAS | config.CredentialAudienceCarrierAPIKeyQuery
 	if p == nil || p.credentialAudienceCarrierMask&queryCarrierMask == 0 ||
 		parsed == nil || parsed.RawQuery == "" {
 		return bareURLSurface
@@ -1123,6 +1289,20 @@ func (s *Scanner) urlDLPAudienceSurface(p *compiledPattern, parsed *url.URL, mem
 		return bareURLSurface
 	}
 	if !s.queryLessURLScansClean(parsed, memo) {
+		return bareURLSurface
+	}
+	if p.credentialAudienceCarrierMask&config.CredentialAudienceCarrierAPIKeyQuery != 0 {
+		if apiKeyQueryAllowed(p, parsed) {
+			remaining := *parsed
+			query := parsed.Query()
+			query.Del("key")
+			remaining.RawQuery = query.Encode()
+			decodes := decodingMemo{urlAccounting: true, inbound: memo != nil && memo.inbound}
+			if result, _ := s.checkDLPWithDecodesAt(&remaining, &decodes, now); !result.Allowed {
+				return bareURLSurface
+			}
+			return credentialAudienceURLQuerySurface
+		}
 		return bareURLSurface
 	}
 	// The views mirror every query view checkDLP scans, keys included, so a
@@ -1229,18 +1409,35 @@ func (s *Scanner) urlDLPAudienceSurface(p *compiledPattern, parsed *url.URL, mem
 }
 
 // candidateTokensAreGrants reports whether every match of p in text is a
-// download grant for target's host. A target that does not parse, or text
+// download grant for target's host, or, for an API-key query carrier, exactly
+// the URL's single admitted `key` value. A target that does not parse, or text
 // with no match, is false.
 func candidateTokensAreGrants(p *compiledPattern, text, target string, now time.Time) bool {
 	parsed, err := url.Parse(target)
 	if err != nil {
 		return false
 	}
-	grants := validatedQueryGrants(parsed, now)
 	locs := p.re.FindAllStringIndex(text, -1)
 	if len(locs) == 0 {
 		return false
 	}
+	// An API key carried as the URL's one whole `key` value has already been
+	// admitted on the url_query surface. A joined view can place it next to
+	// another value's text; a match that is still exactly that key is the
+	// same credential, not a new token built from the join.
+	if p.credentialAudienceCarrierMask&config.CredentialAudienceCarrierAPIKeyQuery != 0 {
+		if !apiKeyQueryAllowed(p, parsed) {
+			return false
+		}
+		key := parsed.Query().Get("key")
+		for _, loc := range locs {
+			if text[loc[0]:loc[1]] != key {
+				return false
+			}
+		}
+		return true
+	}
+	grants := validatedQueryGrants(parsed, now)
 	for _, loc := range locs {
 		if !startsWithGrant(text[loc[0]:loc[1]], grants) {
 			return false
@@ -1568,17 +1765,18 @@ const (
 	githubActionsValidityNote       = "GitHub Actions results SAS outside its validity window; check the host clock or obtain a current log or artifact URL"
 )
 
-// queryGrantValidityNote names a validity window as the cause of a URL DLP
-// block. A grant outside its window at now nominates a time inside that
+// queryGrantValidityNoteWithMode names a validity window as the cause of a URL
+// DLP block. A grant outside its window at now nominates a time inside that
 // window, and the note is returned only when DLP at that time allows the URL.
 // A block that any other match causes keeps its own reason and guidance, so
 // the clock advice is never attached to a block the clock cannot clear.
-func (s *Scanner) queryGrantValidityNote(parsed *url.URL, now time.Time) string {
+// inbound keeps the inbound decode-work accounting for the recheck.
+func (s *Scanner) queryGrantValidityNoteWithMode(parsed *url.URL, now time.Time, inbound bool) string {
 	note, at, ok := queryGrantValidityCandidate(parsed, now)
 	if !ok {
 		return ""
 	}
-	var decodes decodingMemo
+	decodes := decodingMemo{urlAccounting: true, inbound: inbound}
 	if result, _ := s.checkDLPWithDecodesAt(parsed, &decodes, at); !result.Allowed {
 		return ""
 	}
@@ -1612,9 +1810,9 @@ func queryGrantValidityCandidate(parsed *url.URL, now time.Time) (string, time.T
 		}
 	}
 	if destination.MatchesDomainList(host, githubActionsResultsHosts) && actionsResultsPath(parsed) &&
-		!attestationBundleSASQueryValid(parsed, now) {
+		!actionsResultsSASQueryValid(parsed, now) {
 		start, err := time.Parse(time.RFC3339, query.Get("st"))
-		if err == nil && attestationBundleSASQueryValid(parsed, start) {
+		if err == nil && actionsResultsSASQueryValid(parsed, start) {
 			return githubActionsValidityNote, start, true
 		}
 	}

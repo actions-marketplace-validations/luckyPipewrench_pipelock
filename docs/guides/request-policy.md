@@ -31,8 +31,9 @@ then the predicate is evaluated against the operation extracted from its body.
 ```yaml
 request_policy:
   enabled: true
-  on_parse_error: block         # block (default) | warn | allow
-  on_opaque_operation: block    # block (default) | warn | allow
+  on_parse_error: block              # block (default) | warn | allow
+  on_opaque_operation: block         # block (default) | warn | allow
+  on_undecodable_encoding: block     # block (default) | warn | allow
   rules:
     - name: "block-graphql-account-mutations"
       action: block
@@ -65,25 +66,34 @@ dangerous operation cannot hide behind a benign sibling.
 
 ## The fail-closed model (the important part)
 
-The two top-level knobs decide what happens when a rule's route matches but the
-operation **cannot be inspected**. Both default to `block`.
+Three top-level knobs decide what happens when a rule's route matches but the
+operation can't be inspected. Each defaults to `block`.
 
 | Knob | Fires when | Default |
 |------|------------|---------|
 | `on_parse_error` | The body is read but has a JSON syntax or shape error for the configured predicate, or a contained GraphQL query fails to parse. GraphQL key-integrity failures always block, independently of this setting. | `block` |
 | `on_opaque_operation` | The route matches but there is no inspectable operation: a GraphQL Automatic Persisted Query that ships only a hash, an empty/missing `query`, or a non-string discriminator value. | `block` |
+| `on_undecodable_encoding` | The body uses a `Content-Encoding` Pipelock doesn't decode: an unknown coding, a stacked coding, or a supported coding that doesn't finish. | `block` |
 
-Leaving these at `block` is the safe posture: an attacker cannot smuggle a
-dangerous operation past a rule by making it unparseable or opaque. Set them to
-`warn` only during rollout, and to `allow` only for an endpoint you have decided is
-out of scope.
+Leaving these at `block` is the safe posture: a caller can't smuggle a dangerous
+operation past a rule by making it unparseable, opaque, or wrapped in a coding
+Pipelock doesn't decode. Set a knob to `warn` only during rollout, and to `allow`
+only for an endpoint you have decided is out of scope.
 
-Several conditions are **always** unclassifiable and fail closed regardless of the
-two knobs: duplicate GraphQL fragment names, fragment cycles, unresolved fragment
+On upgrade, a body in a coding Pipelock doesn't decode is blocked even when
+`on_parse_error` is `warn` or `allow`. Set `on_undecodable_encoding: allow` to
+permit those bodies through this check. `warn` records a warning and permits them;
+other checks can still block them. A single
+`gzip`, `x-gzip`, or `deflate` body that finishes is still matched on the decoded
+text. An `except` rule still blocks.
+
+Several conditions are always unclassifiable and fail closed regardless of the
+parse and opaque knobs: duplicate GraphQL fragment names, fragment cycles, unresolved fragment
 spreads, expansion-budget exhaustion, and a duplicated top-level discriminator key
-(including case-insensitive aliases, where JSON parsers disagree on which value wins). GraphQL JSON bodies always block exact duplicate keys at any depth, noncanonical aliases of `query` and `operationName`, and invalid UTF-8 with reason `invalid_graphql_json_keys`, independently of `on_parse_error`. Keys in `variables` and `extensions` remain case-sensitive. If a route-matched body is
-**uninspectable** (unread, over `request_body_scanning.max_body_bytes` default
-5 MiB, or a read error), it is blocked outright before the two knobs even apply.
+(including case-insensitive aliases, where JSON parsers disagree on which value wins). GraphQL JSON bodies always block exact duplicate keys at any depth, noncanonical aliases of `query` and `operationName`, and invalid UTF-8 with reason `invalid_graphql_json_keys`, independently of `on_parse_error`. Those key checks run on a body Pipelock decoded, or on a body with no content coding. They don't run on bytes left inside a coding Pipelock refused to decode. Keys in `variables` and `extensions` remain case-sensitive. If a route-matched body is
+uninspectable (unread, over `request_body_scanning.max_body_bytes` default
+5 MiB, or a read error), it is blocked outright before these knobs apply. A request
+with no body, and a rule that doesn't inspect a body, still skip the read.
 
 ## Non-GraphQL JSON APIs: the discriminator predicate
 
@@ -163,6 +173,40 @@ operation bodies.
 
 ## Rolling out safely
 
+An enforced block rule can carry `except.requests` entries for operator-approved
+JSON requests. Each entry requires `url`, `method`, `body_sha256`, `expires_at`,
+`owner`, and `reason`. This mode cannot be combined with the existing
+`except.field` and `except.values` string exception.
+
+The URL must be absolute HTTPS with the escaped path and query spelling the
+client will send. Scheme and host case and the default port `:443` are
+normalized on both sides ([RFC 3986 scheme-based normalization](https://www.rfc-editor.org/rfc/rfc3986)), so an approval matches an
+intercepted tunnel that always carries `host:443`; any other port is part of the
+approval. The method must be an uppercase body-carrying HTTP
+method. `body_sha256` is the lowercase SHA-256 digest of the complete JSON body
+bytes after any in-path redaction. Inspect those bytes before approving their
+digest; the digest alone doesn't describe or validate the requested action.
+Whitespace and serialization changes require a new approval. `expires_at` is an
+RFC 3339 timestamp checked on each request; an expired entry grants no relief
+even without a reload. An entry can be reused until expiry or removal. It isn't
+a single-use approval token, a client identity check, or an interactive approval
+API.
+
+Only a fully inspected `application/json` request can use this exception.
+Malformed JSON, duplicate object keys at any depth, method-override headers,
+batch envelopes and extracted batch sub-requests cannot use it. Other block
+rules, DLP, SSRF, entropy, kill switches and contracts still apply. Adding an
+entry or extending its expiry produces a security-downgrade reload warning;
+strict or required-receipt deployments require a validated restart for that
+expansion. Removing an entry revokes it for subsequent request evaluations.
+
+Reload also warns when a named enforcing block rule is removed, renamed, changed to warn or shadow mode, or disabled with the policy. This check tracks named enforcement; it does not infer whether changed route or predicate constraints weaken protection.
+
+Deploy a binary that recognizes this configuration before loading it. Older
+binaries reject the unknown fields. The operator must approve the actual
+operation separately; adding a matching configuration entry records that
+decision but doesn't provide or expand its authority.
+
 Start a new rule in shadow before you enforce it:
 
 ```yaml
@@ -215,7 +259,7 @@ absent from the list still reaches the host: `TRACE` and `OPTIONS` are accepted 
 validation, and any verb the validator does not recognise is rejected at load rather than
 silently blocked. A rule naming the write verbs a registry actually uses is the posture
 this rail can express today. If you need a true fetch-only boundary, terminate it where
-an allow-list exists, such as the registry's own credentials or an upstream gateway, and
+an allowlist exists, such as the registry's own credentials or an upstream gateway, and
 treat this rule as defence in depth rather than the boundary itself.
 
 

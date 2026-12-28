@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Package proxy implements the Pipelock fetch proxy HTTP server.
-// The fetch proxy runs in an unprivileged zone with NO access to secrets.
+// The fetch proxy should run with only the access its configured functions need; leak detection can retain sensitive values in memory.
 // It receives URL requests from the agent, scans them, fetches content,
 // and returns extracted text.
 package proxy
@@ -39,14 +39,17 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/certgen"
 	"github.com/luckyPipewrench/pipelock/internal/cliutil"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/contract/egresswriter"
 	"github.com/luckyPipewrench/pipelock/internal/contract/proxydecision"
 	contractruntime "github.com/luckyPipewrench/pipelock/internal/contract/runtime"
 	"github.com/luckyPipewrench/pipelock/internal/decide"
 	"github.com/luckyPipewrench/pipelock/internal/dialfallback"
 	"github.com/luckyPipewrench/pipelock/internal/edition"
+	"github.com/luckyPipewrench/pipelock/internal/egressevidence"
+	"github.com/luckyPipewrench/pipelock/internal/egressobserve"
 	"github.com/luckyPipewrench/pipelock/internal/envelope"
 	"github.com/luckyPipewrench/pipelock/internal/health"
-	"github.com/luckyPipewrench/pipelock/internal/hitl"
+	"github.com/luckyPipewrench/pipelock/internal/httpstream"
 	"github.com/luckyPipewrench/pipelock/internal/identitykey"
 	"github.com/luckyPipewrench/pipelock/internal/killswitch"
 	"github.com/luckyPipewrench/pipelock/internal/mcp"
@@ -79,6 +82,7 @@ const (
 	ctxKeyAgentConfig  // per-agent resolved config for redirect scanning
 	ctxKeyAgentScanner // per-agent resolved scanner for redirect scanning
 	ctxKeyAgentContractLoader
+	ctxKeyIssuerRuntime
 	ctxKeyCorrelation // vetted emit.correlation_header tag (audit.CorrelationID)
 
 	// ctxKeyReverseEnvelopeOpts stores the envelope.BuildOpts that the
@@ -113,6 +117,8 @@ const (
 	// into ModifyResponse so required response passthrough allow receipts can
 	// reuse the same action identity before client egress.
 	ctxKeyReverseActionID
+	// ctxKeyReverseCancelReceipt carries the best-effort admission for cancellation.
+	ctxKeyReverseCancelReceipt
 	// ctxKeyReverseOutcome carries the per-request reverse-proxy outcome
 	// tracker. httputil.ReverseProxy completes through callbacks, so ServeHTTP
 	// owns final emission while callbacks only record status/bytes/reason.
@@ -121,6 +127,10 @@ const (
 	// httputil.ReverseProxy's ModifyResponse boundary. Buffered response blocks
 	// replace the upstream response after an admission receipt was exposed.
 	ctxKeyReverseResponseReceipt
+	// ctxKeyReverseIssuerSend carries the admitted caller identity and the
+	// exact buffered body so the reverse transport records the actual
+	// upstream request into issuer ID history after Director and signing.
+	ctxKeyReverseIssuerSend
 
 	// ctxKeyEnvelopeEmitter snapshots the fetch/forward envelope emitter
 	// decision, including an explicit nil when signing was off at
@@ -140,6 +150,15 @@ const (
 	// recorder into CheckRedirect so policy is re-evaluated against the same
 	// identity and state on every hop.
 	ctxKeyRedirectSessionRecorder
+	// ctxKeyRedirectNoCleanCredit carries a *atomic.Bool that
+	// CheckRedirect sets when a hop is denied or adaptive-neutral. Deferred
+	// clean credit skips the exchange even when the initial URL was clean.
+	ctxKeyRedirectNoCleanCredit
+	// ctxKeyRequestPolicyObserved carries a *atomic.Bool set when the admitted
+	// request, or a redirect hop, observed a configured request-policy block
+	// or a configured git-push allowlist mismatch. Clean adaptive credit skips
+	// that request.
+	ctxKeyRequestPolicyObserved
 	// ctxKeyRedirectAirlockSession carries the adaptive session key into
 	// CheckRedirect so every hop admits airlock against the same state the
 	// writer raised. Request-controlled identities use the folded CEE-safe key;
@@ -194,6 +213,11 @@ const (
 	mediationEnvelopeBlockReason = "mediation envelope signing failed"
 	blockLayerReceiptEmission    = "receipt_emission"
 	receiptEmissionBlockReason   = "receipt emission failed"
+	// blockLayerConnectPort and blockPatternConnectPort label a CONNECT
+	// refused by forward_proxy.connect_ports in audit, metrics and receipts.
+	blockLayerConnectPort   = "connect_port"
+	blockPatternConnectPort = "connect_port_not_allowed"
+	connectPortHint         = "This port is not allowed for CONNECT tunnels. Use an allowed port, or ask the operator to add it to forward_proxy.connect_ports."
 )
 
 // blockedRequestError signals a fail-closed block in a request path that still
@@ -206,8 +230,31 @@ type blockedRequestError struct {
 	detail string
 	target string
 	taint  *taintDecision
+	hint   string
 	// receiptPattern retains the decisive pattern when reason includes diagnostics.
 	receiptPattern string
+	// auditClass qualifies the audit record only; the layer, the response
+	// and the receipt do not change with it.
+	auditClass string
+	// code identifies a fetch or redirect receipt refusal, or a reverse request
+	// refused after admission. The reverse path can also supply its receipt ID.
+	code      blockreason.Reason
+	receiptID string
+}
+
+// logAudit writes the block record with the class the refusal carries.
+func (e *blockedRequestError) logAudit(logger *audit.Logger, ctx audit.LogContext) {
+	logger.LogBlockedDetail(ctx, e.layer, e.detail, redirectBlockDetail(e.auditClass, e.detail))
+}
+
+// redirectBlockDetail replaces the layer's tuning hint when the check did not
+// finish: suppressing a pattern cannot complete a scan that stopped.
+func redirectBlockDetail(class, reason string) audit.BlockDetail {
+	detail := audit.BlockDetail{Class: class}
+	if class == audit.BlockClassInfrastructureError {
+		detail.RemediationHint = scanner.OperatorHintForResult(scanner.ScannerContext, reason)
+	}
+	return detail
 }
 
 func (e *blockedRequestError) decisivePattern() string {
@@ -259,9 +306,22 @@ func newRedirectBlockedRequest(originLayer, reason string) *blockedRequestError 
 	return newBlockedRequestError(layer, fullReason, fullReason)
 }
 
+// redirectBlockHint explains a refused redirect by the check that refused it.
+// A redirect may stay on the same site, so the hint must not claim otherwise.
+func redirectBlockHint(blockedErr *blockedRequestError) string {
+	if !strings.HasPrefix(blockedErr.reason, "redirect blocked:") {
+		return ""
+	}
+	if hint := scanner.HintForScanner(blockedErr.layer); hint != "" {
+		return hint
+	}
+	return "The request was redirected, and the redirect target was refused."
+}
+
 func newRedirectTaintBlockedRequest(decision taintDecision, reason string) *blockedRequestError {
 	blockedErr := newRedirectBlockedRequest("taint_policy", reason)
 	blockedErr.taint = &decision
+	blockedErr.hint = taintUnavailableHintFor(reason, decision.ActionClass, session.TaintRemedyUnsupportedSurface)
 	return blockedErr
 }
 
@@ -290,7 +350,24 @@ func newReceiptEmissionBlockedRequest(err error) *blockedRequestError {
 	)
 }
 
+func fetchReceiptBlockedRequest(req *http.Request, err error) *blockedRequestError {
+	blocked := newReceiptEmissionBlockedRequest(err)
+	blocked.code = blockreason.ReceiptEmissionFailed
+	// net/http supplies the previous response on a redirect. The first
+	// service has already received the request, even if the next hop has not.
+	if req.Response != nil {
+		blocked.code = blockreason.ResponseReceiptFailed
+	}
+	return blocked
+}
+
 func redirectBlockedInfo(blockedErr *blockedRequestError) blockreason.Info {
+	if blockedErr != nil && blockedErr.code != "" {
+		return blockInfoFor(blockedErr.code, blockedErr.layer)
+	}
+	if blockedErr != nil && blockedErr.layer == "kill_switch" {
+		return blockInfoFor(blockreason.KillSwitchActive, "kill_switch")
+	}
 	if blockedErr != nil && blockedErr.layer == blockLayerContract {
 		reason := strings.TrimPrefix(blockedErr.reason, "redirect blocked: ")
 		if info, ok := contractBlockInfo(reason); ok {
@@ -547,19 +624,48 @@ type httpAuditEvent struct {
 // request context where one exists; pass context.Background() only where none
 // genuinely does, which yields the fail-closed unknown grade explicitly.
 func newHTTPAuditContext(reqCtx context.Context, logger *audit.Logger, ev httpAuditEvent) audit.LogContext {
-	grade := agentAuthFromContext(reqCtx)
 	ctx, err := audit.NewHTTPLogContext(ev.Method, ev.TargetURL, ev.ClientIP, ev.RequestID, ev.Agent)
 	if err != nil {
 		// Build the fallback once and grade it before logging. Logging an
 		// ungraded fallback and returning a graded one would make the error
 		// event itself the only record claiming unknown provenance.
-		fallback := audit.NewMethodLogContext(ev.Method).WithActorAuth(grade).WithCorrelation(correlationFromContext(reqCtx))
+		fallback := withRequestAuditFields(reqCtx, audit.NewMethodLogContext(ev.Method))
 		if logger != nil {
 			logger.LogError(fallback, err)
 		}
 		return fallback
 	}
-	return ctx.WithActorAuth(grade).WithCorrelation(correlationFromContext(reqCtx))
+	return withRequestAuditFields(reqCtx, ctx)
+}
+
+type attributionKey struct{}
+
+// withResolvedAgent records the resolver result once, before any transport
+// can lose the distinction between a label and the policy it runs under.
+func withResolvedAgent(ctx context.Context, id edition.AgentIdentity, resolved *edition.ResolvedAgent) context.Context {
+	a := id.AttributionFor(resolved)
+	if verified, _ := ctx.Value(verifiedChildCredentialKey{}).(bool); verified {
+		a = a.WithChildProxyCredential()
+	}
+	return withAgentProvenance(ctx, id.Auth, a)
+}
+
+func withAgentProvenance(ctx context.Context, auth envelope.ActorAuth, a edition.Attribution) context.Context {
+	ctx = context.WithValue(ctx, ctxKeyAgentAuth, string(auth))
+	return context.WithValue(ctx, attributionKey{}, a)
+}
+
+// AttributionFromContext returns the unsigned routing snapshot for local
+// audit hooks. A context without a resolved request carries no attribution.
+func AttributionFromContext(ctx context.Context) edition.Attribution {
+	a, _ := ctx.Value(attributionKey{}).(edition.Attribution)
+	return a
+}
+
+func withRequestAuditFields(reqCtx context.Context, ctx audit.LogContext) audit.LogContext {
+	return ctx.WithActorAuth(agentAuthFromContext(reqCtx)).
+		WithAttribution(AttributionFromContext(reqCtx)).
+		WithCorrelation(correlationFromContext(reqCtx))
 }
 
 // agentAuthFromContext returns the provenance grade recorded alongside the
@@ -578,16 +684,15 @@ func agentAuthFromContext(ctx context.Context) string {
 // grade has to ride the context or every CONNECT event silently reports
 // unknown provenance.
 func newConnectAuditContext(reqCtx context.Context, logger *audit.Logger, target, clientIP, requestID, agent string) audit.LogContext {
-	grade := agentAuthFromContext(reqCtx)
 	ctx, err := audit.NewConnectLogContext(target, clientIP, requestID, agent)
 	if err != nil {
-		fallback := audit.NewMethodLogContext(http.MethodConnect).WithActorAuth(grade).WithCorrelation(correlationFromContext(reqCtx))
+		fallback := withRequestAuditFields(reqCtx, audit.NewMethodLogContext(http.MethodConnect))
 		if logger != nil {
 			logger.LogError(fallback, err)
 		}
 		return fallback
 	}
-	return ctx.WithActorAuth(grade).WithCorrelation(correlationFromContext(reqCtx))
+	return withRequestAuditFields(reqCtx, ctx)
 }
 
 const defaultVersion = "0.0.0-dev.unknown"
@@ -614,13 +719,25 @@ func resolvedVersion(version, cliVersion string) string {
 // editionSnapshot wraps an Edition for atomic pointer storage.
 type editionSnapshot struct{ edition.Edition }
 
+type contextDialer interface {
+	DialContext(context.Context, string, string) (net.Conn, error)
+}
+
 // Proxy is the Pipelock fetch proxy server.
 type Proxy struct {
+	httpEgressRun    *atomic.Pointer[egresswriter.Run]
+	httpEgressRotate func(*egresswriter.Run) (*egresswriter.Run, func(), error)
+
+	receiptEffects       proxyReceiptEffects
 	cfgPtr               atomic.Pointer[config.Config]
 	issuerCookieRuntime  atomic.Pointer[issuerCookieRuntime]
 	scannerPtr           atomic.Pointer[scanner.Scanner]
 	editionPtr           atomic.Pointer[editionSnapshot]
-	sessionMgrPtr        atomic.Pointer[SessionManager]         // nil when profiling disabled
+	sessionMgrPtr        atomic.Pointer[SessionManager] // nil when taint and profiling are both disabled
+	taintRecorder        session.Recorder               // optional invocation-owned state shared with an MCP sandbox
+	tlsCRLMu             sync.Mutex
+	tlsCRLAddr           string
+	tlsCRLWarnOnce       sync.Once
 	certCachePtr         atomic.Pointer[certgen.CertCache]      // nil when TLS interception disabled
 	entropyTrackerPtr    atomic.Pointer[scanner.EntropyTracker] // nil when entropy budget disabled
 	fragmentBufferPtr    atomic.Pointer[scanner.FragmentBuffer] // nil when fragment reassembly disabled
@@ -631,30 +748,43 @@ type Proxy struct {
 	contractWatch        contractWatchState                     // active-manifest watcher for the published loader
 	authorityVerifier    authority.Verifier                     // nil preserves pre-authority forwarding behavior
 	logger               *audit.Logger
+	omitEventLookupHints bool
+	// eventLookupHintsSet records an explicit WithEventLookupHints choice.
+	// Without one, refusals offer the explain command only when the audit
+	// logger appends blocked events to a JSON file explain event can open.
+	eventLookupHintsSet  bool
 	metrics              *metrics.Metrics
 	ks                   *killswitch.Controller
 	ksAPI                *killswitch.APIHandler
 	sessionAPI           *SessionAPIHandler
-	dialer               *net.Dialer
+	dialer               contextDialer
+	egressProxy          egressProxyRoute
+	childForwardIdentity *edition.AgentIdentity // set only on an invocation-owned child helper
+	childForwardAgent    edition.ResolvedAgent
+	wsTLSConfig          *tls.Config
+	wsEgressRunPtr       *atomic.Pointer[egresswriter.Run]
+	wsEgressRotateFn     func(*egresswriter.Run) (*egresswriter.Run, func(), error)
 	client               *http.Client
 	tlsTransport         *http.Transport // shared Transport for TLS interception upstream connections
 	server               *http.Server
-	agentServers         []*http.Server // per-agent listeners (managed by CLI)
+	agentServers         []httpstream.GatedServer // per-agent listeners (managed by CLI)
+	shutdownGrace        time.Duration            // graceful shutdown bound; zero means defaultShutdownGrace
 	startTime            time.Time
-	reloadSerialMu       sync.Mutex   // serializes staging by concurrent Reload calls
-	reloadMu             sync.RWMutex // serializes publication and coherent request-time runtime snapshots
-	ceeAdmissionLocked   func()       // test hook: called while a CEE admission owns reloadMu.RLock
-	connectCEEReady      func()       // test hook: between CONNECT's CEE snapshot and signal recording
-	reloadLocked         func()       // test hook: called after Reload owns reloadMu.Lock
-	approver             *hitl.Approver
+	reloadSerialMu       sync.Mutex        // serializes staging by concurrent Reload calls
+	reloadMu             sync.RWMutex      // serializes publication and coherent request-time runtime snapshots
+	ceeAdmissionLocked   func()            // test hook: called while a CEE admission owns reloadMu.RLock
+	connectCEEReady      func()            // test hook: between CONNECT's CEE snapshot and signal recording
+	reloadLocked         func()            // test hook: called after Reload owns reloadMu.Lock
 	a2aCardBaseline      *mcp.CardBaseline // Agent Card drift detection across requests
 	captureObs           capture.CaptureObserver
 	sizeExemptScanBudget sizeExemptScanBudget
 	recorder             *recorder.Recorder                    // flight recorder for tamper-evident evidence (nil = disabled)
 	session              string                                // recorder session this process records under; "proxy" when unset (see WithSession)
 	recoveredSession     atomic.Pointer[string]                // fresh run session adopted after torn-tail recovery; overrides session
+	reloadTailCheck      receipt.TailCheckCache                // evidence shards reload already validated; each reload re-checks only changed bytes
 	receiptEmitterPtr    atomic.Pointer[receipt.Emitter]       // v1 action receipt emitter (nil = disabled)
 	v2EmitterPtr         atomic.Pointer[proxydecision.Emitter] // v2 proxy_decision emitter, dual-emitted with v1 (nil = disabled)
+	v2EmitFailLog        receipt.FailureLog                    // rate-limits the repeated error line from a latched v2 emitter; reset on reload
 	receiptGroupPtr      atomic.Pointer[receiptGroupRuntime]   // paired per-shard emitters; nil uses the legacy single chain
 	receiptKeyPath       string                                // active signing key path, for reload comparison
 	receiptKeysMu        sync.Mutex                            // guards receiptKeysHeld
@@ -665,7 +795,6 @@ type Proxy struct {
 	shieldEngine         *shield.Engine                        // browser shield HTML/JS rewriter (nil = not initialized)
 	frozenTools          *FrozenToolRegistry                   // frozen tool inventories for airlock hard tier
 	wd                   *health.Watchdog                      // wedge-detection watchdog (nil = disabled)
-	metricsSuppressed    bool                                  // never publish /metrics or /stats on this listener
 	probeInflight        atomic.Bool                           // singleflight guard for scannerProbe (prevents goroutine leak when scanner wedges)
 	metricsTargetPtr     atomic.Pointer[metricsDialTarget]     // resolved metrics listener; rebuilt when MetricsListen changes
 	lookupMetricsHost    func(context.Context, string) ([]string, error)
@@ -684,14 +813,32 @@ func (p *Proxy) responseScanBodyLimit(cfg *config.Config) int64 {
 // Option configures optional Proxy behavior.
 type Option func(*Proxy)
 
-// WithApprover sets a HITL approver for response-scan and taint "ask" decisions.
-func WithApprover(a *hitl.Approver) Option {
-	return func(p *Proxy) { p.approver = a }
+// WithEventLookupHints overrides whether refusals offer the explain command.
+// By default New offers it only when the logger appends blocked events to a JSON file.
+func WithEventLookupHints(enabled bool) Option {
+	return func(p *Proxy) {
+		p.omitEventLookupHints = !enabled
+		p.eventLookupHintsSet = true
+	}
 }
 
 // WithKillSwitch sets the emergency deny-all kill switch controller.
 func WithKillSwitch(ks *killswitch.Controller) Option {
 	return func(p *Proxy) { p.ks = ks }
+}
+
+// WithChildForwardIdentity binds the helper to an already resolved MCP policy.
+// Requests to this dedicated Proxy must be served by ChildForwardHandler.
+func WithChildForwardIdentity(identity edition.AgentIdentity, agent *edition.ResolvedAgent) Option {
+	return func(p *Proxy) {
+		p.childForwardIdentity = &identity
+		p.childForwardAgent = edition.ResolvedAgent{Name: identity.Profile, Budget: edition.NoopBudget}
+		if agent != nil {
+			p.childForwardAgent.Budget = agent.Budget
+			p.childForwardAgent.LicenseRevoked = agent.LicenseRevoked
+			p.childForwardAgent.LicenseExpiresAt = agent.LicenseExpiresAt
+		}
+	}
 }
 
 // WithKillSwitchAPI sets the kill switch API handler for registering routes.
@@ -816,22 +963,6 @@ func WithHealthWatchdog(wd *health.Watchdog) Option {
 	return func(p *Proxy) { p.wd = wd }
 }
 
-// WithMetricsSuppressed stops the proxy publishing /metrics and /stats on its
-// own listener.
-//
-// The proxy serves those two routes itself only when metrics_listen is empty,
-// which normally means "no dedicated port, so use this one". A contained
-// runtime that refuses an unsafe metrics configuration reaches the same empty
-// value by a different route, and there the fallback is exactly wrong: the
-// proxy port is the one the contained agent can reach, so falling back hands
-// the agent the endpoints the refusal was meant to withhold.
-//
-// The caller decides, because only the caller knows which of those two
-// situations produced the empty value.
-func WithMetricsSuppressed() Option {
-	return func(p *Proxy) { p.metricsSuppressed = true }
-}
-
 // FetchResponse is the JSON response returned by the /fetch endpoint.
 type FetchResponse struct {
 	URL         string `json:"url"`
@@ -852,21 +983,32 @@ type FetchResponse struct {
 const shieldRewriteHeader = "X-Pipelock-Shield-Rewrite"
 
 const (
-	adaptiveEnforcementLayer = "adaptive_enforcement"
-	adaptiveRecoverHint      = "wait for auto-recovery or run pipelock session reset <key>"
-	adaptiveBlockedReason    = "blocked by adaptive enforcement"
-	adaptiveRecoveryTimer    = "time_based_recovery"
-	adaptiveRecoveryClean    = "clean_request_recovery"
+	adaptiveEnforcementLayer        = "adaptive_enforcement"
+	adaptiveRecoverHint             = "wait for auto-recovery or run pipelock session reset <key>"
+	invocationAdaptiveRecoverHint   = "wait for auto-recovery (invocation sessions cannot be reset via the admin API; signed --adaptive-reset-file applies only to local subprocess MCP servers)"
+	adaptiveBlockedReason           = "blocked by adaptive enforcement"
+	adaptiveRecoveryResidualExpired = "residual_score_expired"
+	adaptiveRecoveryTimer           = "time_based_recovery"
+	adaptiveRecoveryClean           = "clean_request_recovery"
 )
 
 // New creates a new fetch proxy from config.
 func New(cfg *config.Config, logger *audit.Logger, sc *scanner.Scanner, m *metrics.Metrics, opts ...Option) (*Proxy, error) {
-	p := &Proxy{
-		logger:          logger,
-		metrics:         m,
-		startTime:       time.Now(),
-		a2aCardBaseline: mcp.NewCardBaseline(1000), // 1000-entry LRU for Agent Card drift detection
+	parentAddr, parentErr := cfg.EgressProxy.DialAddress()
+	if parentErr != nil {
+		return nil, parentErr
 	}
+	if err := refuseLiteralEgressProxyTarget(parentAddr); err != nil {
+		return nil, err
+	}
+	p := &Proxy{
+		sizeExemptScanBudget: sizeExemptScanBudget{responses: processResponses.Load()},
+		logger:               logger,
+		metrics:              m,
+		startTime:            time.Now(),
+		a2aCardBaseline:      mcp.NewCardBaseline(1000), // 1000-entry LRU for Agent Card drift detection
+	}
+	p.egressProxy.addr = parentAddr
 	for _, opt := range opts {
 		opt(p)
 	}
@@ -883,7 +1025,10 @@ func New(cfg *config.Config, logger *audit.Logger, sc *scanner.Scanner, m *metri
 			logger.LogError(audit.NewMethodLogContext("ISSUER_COOKIE"), fmt.Errorf("issuer cookie state reset failed: %w", removeErr))
 		}
 	}
-	p.issuerCookieRuntime.Store(&issuerCookieRuntime{cfg: cfg, store: issuerStore, query: p.newObservedIssuerQueryStore()})
+	p.issuerCookieRuntime.Store(&issuerCookieRuntime{
+		cfg: cfg, store: issuerStore, query: p.newObservedIssuerQueryStore(),
+		replay: nextIssuerQueryReplayStore(nil, cfg, 0),
+	})
 	p.scannerPtr.Store(sc)
 	p.refreshMetricsDialTarget(cfg.MetricsListen)
 
@@ -949,17 +1094,11 @@ func New(cfg *config.Config, logger *audit.Logger, sc *scanner.Scanner, m *metri
 	}
 	p.editionPtr.Store(&editionSnapshot{ed})
 
-	if cfg.SessionProfiling.Enabled {
-		var adaptiveCfg *config.AdaptiveEnforcement
-		if cfg.AdaptiveEnforcement.Enabled {
-			adaptiveCfg = &cfg.AdaptiveEnforcement
-		}
-		smOpts := SessionManagerOptions{Logger: logger}
-		if cfg.Airlock.Enabled {
-			smOpts.AirlockCfg = &cfg.Airlock
-		}
+	if sessionManagerEnabled(cfg) {
+		adaptiveCfg, airlockCfg := sessionProfilingConfigs(cfg)
+		smOpts := SessionManagerOptions{Logger: logger, AirlockCfg: airlockCfg}
 		sm := NewSessionManager(&cfg.SessionProfiling, adaptiveCfg, m, smOpts)
-		if cfg.BehavioralBaseline.Enabled {
+		if cfg.SessionProfiling.Enabled && cfg.BehavioralBaseline.Enabled {
 			// Fail closed: a configured-enabled behavioral baseline that cannot
 			// initialize must not be silently swallowed (that leaves enforcement
 			// off while the operator believes deviations are blocked).
@@ -1037,7 +1176,7 @@ func New(cfg *config.Config, logger *audit.Logger, sc *scanner.Scanner, m *metri
 	}
 
 	p.client = &http.Client{
-		Transport: transport,
+		Transport: killSwitchEgressTransport{next: transport, ks: p.ks, strict: p.childForwardIdentity != nil, onDeny: p.recordEgressKillSwitchDeny},
 		Timeout:   time.Duration(cfg.FetchProxy.TimeoutSeconds) * time.Second,
 		CheckRedirect: func(req *http.Request, via []*http.Request) (retErr error) {
 			if len(via) >= 5 {
@@ -1045,6 +1184,10 @@ func New(cfg *config.Config, logger *audit.Logger, sc *scanner.Scanner, m *metri
 			}
 			originalURL := via[0].URL.String()
 			redirectURL := req.URL.String()
+			evidence, _ := req.Context().Value(httpEgressKeyForFetch{}).(*httpEgressTracker)
+			if evidence != nil {
+				evidence.upstream = req.URL
+			}
 			defer func() {
 				if blockedErr, ok := blockedRequestErrorFrom(retErr); ok && blockedErr.target == "" {
 					blockedErr.target = redirectURL
@@ -1053,7 +1196,8 @@ func New(cfg *config.Config, logger *audit.Logger, sc *scanner.Scanner, m *metri
 			clientIP, _ := req.Context().Value(ctxKeyClientIP).(string)
 			requestID, _ := req.Context().Value(ctxKeyRequestID).(string)
 			agentName, _ := req.Context().Value(ctxKeyAgent).(string)
-			logger.WithCorrelation(correlationFromContext(req.Context())).LogRedirect(originalURL, redirectURL, clientIP, requestID, agentName, len(via))
+			logger.WithCorrelation(correlationFromContext(req.Context())).WithAttribution(AttributionFromContext(req.Context())).
+				LogRedirect(originalURL, redirectURL, clientIP, requestID, agentName, len(via))
 			// Scan redirect URL with the per-agent scanner when available.
 			// Handlers attach the resolved agent config/scanner to the
 			// request context so redirect enforcement matches the agent
@@ -1107,14 +1251,60 @@ func New(cfg *config.Config, logger *audit.Logger, sc *scanner.Scanner, m *metri
 			// request calls Scan and atomically consumes its own slot. Fetch
 			// redirects dispatch here and keep consuming in this callback.
 			var result scanner.Result
+			urlCheck := p.metrics.BeginEgressCheck()
 			if redirectTransport == TransportForward {
-				result = currentScanner.ScanPreflight(redirectScanCtx, redirectURL)
+				// This hop is only a proposed Location. The client must
+				// submit it separately and obtain its own allow receipt.
+				var replayUsed bool
+				replay, _ := req.Context().Value(issuerQueryReplayScopeKey{}).(issuerQueryReplayScope)
+				result = currentScanner.ScanPreflight(replay.scanContext(redirectScanCtx, req.URL, &replayUsed), redirectURL)
 			} else {
 				result = currentScanner.Scan(redirectScanCtx, redirectURL)
 			}
+			urlCheckStatus := egressobserve.URL(result)
+			urlCheck.Finish(urlCheckStatus)
+			evidence.checkURL(urlCheckStatus)
+			// Fetch follows its own redirects, so the response that produced this
+			// hop is first-hand proof of what the source issued. A delegated
+			// source route lets that exact Location past the entropy heuristic
+			// only; forward redirects return to the client and mint at delivery.
+			issuedRelief := false
+			if redirectTransport != TransportForward && entropyFinding(result) {
+				if allowCtx, used, ok := p.fetchIssuedRedirectContext(redirectScanCtx, currentCfg, req); ok {
+					rescanCheck := p.metrics.BeginEgressCheck()
+					rescanned := currentScanner.Scan(allowCtx, redirectURL)
+					rescanCheckStatus := egressobserve.URL(rescanned)
+					rescanCheck.Finish(rescanCheckStatus)
+					evidence.checkURL(rescanCheckStatus)
+					if used.Load() {
+						result, issuedRelief = rescanned, true
+					}
+				}
+			}
+			if evidence != nil {
+				evidence.sentURLResult(httpRedirectURL, currentScanner, redirectURL, withoutFragment(redirectURL), result, urlResultBlocks(currentCfg, currentScanner, redirectURL, result))
+			}
+			p.metrics.RecordURLDecisions(redirectTransport, result.Decisions)
 			redirectAuditCtx := newHTTPAuditContext(req.Context(), logger, httpAuditEvent{Method: req.Method, TargetURL: redirectURL, ClientIP: clientIP, RequestID: requestID, Agent: agentName})
-			if err := p.recordCredentialAudienceAllows(currentCfg, redirectAuditCtx, result.CredentialAudienceAllows, redirectTransport, req.Method, redirectURL, requestID, agentName, receiptShardFromContext(req.Context())); err != nil {
+			if issuedRelief && result.Allowed {
+				shard := receiptShardFromContext(req.Context())
+				shard.Transport = redirectTransport
+				if err := p.recordIssuerQueryAllow(currentCfg, redirectAuditCtx, redirectURL, requestID, agentName, req.Method, issuerQueryIssuedRedirect, withReceiptCredentialContext(shard, req.Context())); err != nil {
+					if isNativeCapacityStop(err) {
+						return err
+					}
+					blockedErr := newIssuerAllowReceiptBlockedRequest(err)
+					blockedErr.code = blockreason.ResponseReceiptFailed
+					logger.LogBlocked(redirectAuditCtx, blockedErr.layer, blockedErr.detail)
+					return blockedErr
+				}
+			}
+			if err := p.recordCredentialAudienceAllows(currentCfg, redirectAuditCtx, result.CredentialAudienceAllows, redirectTransport, req.Method, redirectURL, requestID, agentName, withReceiptCredentialContext(receiptShardFromContext(req.Context()), req.Context())); err != nil {
+				if isNativeCapacityStop(err) {
+					return err
+				}
 				blockedErr := newCredentialAudienceReceiptBlockedRequest(err)
+				blockedErr.code = blockreason.ResponseReceiptFailed
 				logger.LogBlocked(redirectAuditCtx, blockedErr.layer, blockedErr.detail)
 				return blockedErr
 			}
@@ -1133,17 +1323,53 @@ func New(cfg *config.Config, logger *audit.Logger, sc *scanner.Scanner, m *metri
 				}
 				logger.LogAnomaly(actx, result.Scanner, fmt.Sprintf("redirect from %s: %s", originalURL, result.Reason), result.Score)
 			}
+			if !result.Allowed || result.IsAdaptiveNeutral() {
+				if hop, ok := req.Context().Value(ctxKeyRedirectNoCleanCredit).(*atomic.Bool); ok {
+					hop.Store(true)
+				}
+			}
 			scannerMatched := !result.Allowed
 			// net/http copies custom headers to redirected requests. Recheck
 			// destination-bound credentials against this hop before dispatch.
 			if currentCfg.RequestBodyScanning.Enabled && currentCfg.RequestBodyScanning.ScanHeaders {
-				if headerResult := scanRequestHeadersForTarget(req.Context(), req.Header, currentCfg, currentScanner, redirectURL); headerResult != nil {
+				var headerObservation httpEgressObservation
+				headerCheck := p.metrics.BeginEgressCheck()
+				var onAllow func([]scanner.CredentialAudienceAllow) error
+				if evidence != nil {
+					onAllow = func(allows []scanner.CredentialAudienceAllow) error {
+						evidence.audience(httpRedirectHeaders, allows)
+						return nil
+					}
+				}
+				headerResult := scanRequestHeadersForTargetWithAudience(context.WithValue(headerObservation.withContext(req.Context()), headerDLPMethodKey{}, req.Method), req.Header, currentCfg, currentScanner, redirectURL, nil, onAllow)
+				evidence.exemptions(httpRedirectHeaders, headerObservation.headerExemptions())
+				headerCheckStatus := headerObservation.header(headerResult)
+				headerCheck.Finish(headerCheckStatus)
+				evidence.check(headerCheckStatus)
+				if headerResult != nil && (headerResult.ScanError != "" || headerResult.CredentialAudienceReceiptErr != nil) {
+					evidence.incomplete()
+				}
+				if len(headerObservation.informational) > 0 {
+					evidence.matches(httpRedirectHeaders, headerObservation.informational, false, egressevidence.ByteFormOriginal)
+				}
+				if headerResult != nil {
 					action, hardBlock := headerDLPDecision(headerResult, currentCfg)
-					if hardBlock || (action == config.ActionBlock && currentCfg.EnforceEnabled()) {
+					blocked := hardBlock || (action == config.ActionBlock && currentCfg.EnforceEnabled())
+					evidence.matches(httpRedirectHeaders, headerResult.DLPMatches, blocked, egressevidence.ByteFormOriginal)
+					if blocked {
 						redirectReason := headerResult.withAudienceExplanation("redirect headers are not allowed at destination")
-						logger.LogBlocked(redirectAuditCtx, "header_dlp", redirectReason)
 						blockedErr := newRedirectBlockedRequest("header_dlp", redirectReason)
 						blockedErr.receiptPattern = "redirect blocked: redirect headers are not allowed at destination"
+						// A scan that stopped with no finding refuses the hop
+						// but is not evidence of a credential in the headers.
+						// Configured warnings are retained separately from enforcing matches.
+						if headerResult.ScanError != "" && !bodyResultHasFinding(*headerResult) &&
+							!slices.ContainsFunc(headerObservation.headerWarnings(redirectURL, currentCfg), scanner.TextDLPMatch.IsAuditFinding) {
+							blockedErr.auditClass = audit.BlockClassInfrastructureError
+							redirectReason = "request header scan did not finish: " + headerResult.ScanError
+							blockedErr.detail = "redirect blocked: " + redirectReason
+						}
+						logger.LogBlockedDetail(redirectAuditCtx, "header_dlp", redirectReason, redirectBlockDetail(blockedErr.auditClass, redirectReason))
 						return blockedErr
 					}
 				}
@@ -1155,11 +1381,28 @@ func New(cfg *config.Config, logger *audit.Logger, sc *scanner.Scanner, m *metri
 			// admitted request.
 			if gitPush := evaluateGitPushAllowlist(currentCfg.GitProtection, req.Method, req.URL); gitPush.Block {
 				actx := newHTTPAuditContext(req.Context(), logger, httpAuditEvent{Method: req.Method, TargetURL: redirectURL, ClientIP: clientIP, RequestID: requestID, Agent: agentName})
-				logger.LogBlocked(actx, "git_protection", "redirect from "+originalURL+" blocked: "+gitPush.Reason)
-				return newRedirectBlockedRequest("git_protection", gitPush.Reason)
+				blockedDetail := "redirect from " + originalURL + " blocked: " + gitPush.Reason
+				block, observed := p.refuseGitPushAllowlist(currentCfg, logger, actx, gitPush, blockedDetail)
+				if block {
+					return newRedirectBlockedRequest(scanner.AuditGitProtection, gitPush.Reason)
+				}
+				if observed {
+					if flag, ok := req.Context().Value(ctxKeyRequestPolicyObserved).(*atomic.Bool); ok && flag != nil {
+						flag.Store(true)
+					}
+				}
 			}
 			redirectRec, _ := req.Context().Value(ctxKeyRedirectSessionRecorder).(session.Recorder)
-			redirectTaint := evaluateHTTPTaint(currentCfg, redirectRec, req.Method, req.URL)
+			var redirectTask *forwardTaskAction
+			if redirectTransport == TransportForward {
+				// An automatic redirect has no exact task grant. Treat the
+				// new destination as a separate action.
+				redirectTask = &forwardTaskAction{}
+			}
+			redirectTaint := evaluateHTTPActionTaint(currentCfg, redirectRec, req.Method, req.URL, requestHasBody(req), redirectTask, true)
+			if redirectTaint.Result.Reason == session.TaskPermissionRequired {
+				redirectTaint.Result.Decision = session.PolicyBlock
+			}
 			if redirectTaint.Result.Decision == session.PolicyAsk || redirectTaint.Result.Decision == session.PolicyBlock {
 				actx := newHTTPAuditContext(req.Context(), logger, httpAuditEvent{Method: req.Method, TargetURL: redirectURL, ClientIP: clientIP, RequestID: requestID, Agent: agentName})
 				logger.LogTaintDecision(actx, audit.TaintDecision{
@@ -1171,12 +1414,12 @@ func New(cfg *config.Config, logger *audit.Logger, sc *scanner.Scanner, m *metri
 			}
 			switch redirectTaint.Result.Decision {
 			case session.PolicyBlock:
+				if redirectTaint.Result.Reason == session.TaskPermissionRequired {
+					return newRedirectTaintBlockedRequest(redirectTaint, "task_permission_required (submit the redirected operation directly for a separate task decision)")
+				}
 				return newRedirectTaintBlockedRequest(redirectTaint, redirectTaint.Result.Reason)
 			case session.PolicyAsk:
-				approved, blockReason := p.resolveTaintAsk(agentName, redirectURL, req.Method, redirectTaint.Result.Reason)
-				if !approved {
-					return newRedirectTaintBlockedRequest(redirectTaint, blockReason)
-				}
+				return newRedirectTaintBlockedRequest(redirectTaint, taintAskRefusalReason(redirectTaint.Result.Reason))
 			}
 			// Airlock admission on a redirect hop reads the RAW adaptive
 			// session (the airlock writer's key), NOT redirectRec above:
@@ -1195,7 +1438,7 @@ func New(cfg *config.Config, logger *audit.Logger, sc *scanner.Scanner, m *metri
 			}
 			if redirectSess := redirectAirlockSess; redirectSess != nil {
 				tier := airlockTierForScope(redirectSess, adaptiveScopeForHost(req.URL.Hostname()))
-				if allowed, reason := ClassifyAction(tier, req.Method, redirectTransport, false); !allowed {
+				if allowed, reason := ClassifyRequestAction(tier, req, redirectTransport, false); !allowed {
 					logger.LogAirlockDeny(redirectSess.key, tier, redirectTransport, req.Method, clientIP, requestID)
 					p.metrics.RecordAirlockDenial(tier, redirectTransport, req.Method)
 					return newRedirectBlockedRequest("airlock", reason+"; "+airlockBlockDetail(adaptiveAudit{logger, clientIP, requestID}, redirectSess, currentCfg, adaptiveScopeForHost(req.URL.Hostname()), tier))
@@ -1207,6 +1450,7 @@ func New(cfg *config.Config, logger *audit.Logger, sc *scanner.Scanner, m *metri
 			if rpRes := p.applyRequestPolicy(requestPolicyInput{
 				Host:        req.URL.Hostname(),
 				Method:      req.Method,
+				Config:      currentCfg,
 				Path:        req.URL.EscapedPath(),
 				Query:       req.URL.RawQuery,
 				ContentType: req.Header.Get(headerContentType),
@@ -1223,6 +1467,10 @@ func New(cfg *config.Config, logger *audit.Logger, sc *scanner.Scanner, m *metri
 				},
 			}); rpRes.Block {
 				return newRedirectBlockedRequest(blockLayerRequestPolicy, rpRes.Reason)
+			} else if rpRes.Observed {
+				if flag, ok := req.Context().Value(ctxKeyRequestPolicyObserved).(*atomic.Bool); ok && flag != nil {
+					flag.Store(true)
+				}
 			}
 
 			contractLoader, _ := req.Context().Value(ctxKeyAgentContractLoader).(*contractruntime.Loader)
@@ -1271,6 +1519,9 @@ func New(cfg *config.Config, logger *audit.Logger, sc *scanner.Scanner, m *metri
 				}
 				return http.ErrUseLastResponse
 			}
+			if evidence != nil && evidence.failed {
+				return fetchReceiptBlockedRequest(req, egresswriter.ErrWriterUnavailable)
+			}
 			// Mediation envelope refresh: on every allowed redirect,
 			// rebuild the envelope on req so ph, hop, and @target-uri
 			// reflect the redirected leg rather than the original.
@@ -1282,10 +1533,19 @@ func New(cfg *config.Config, logger *audit.Logger, sc *scanner.Scanner, m *metri
 			if err := p.refreshEnvelopeForRedirect(req, via, currentCfg); err != nil {
 				return err
 			}
+			// Fetch follows this hop internally. Record its actual destination
+			// and outgoing headers before dispatch, just like the initial send.
+			if state, ok := req.Context().Value(fetchReceiptEffectKey{}).(*fetchReceiptEffect); ok {
+				state.redirect(req, currentCfg, gate)
+			}
+			p.recordIssuerForwardSent(currentCfg, agentName, clientIP, envelope.ActorAuth(agentAuthFromContext(req.Context())), req, nil)
 			return nil
 		},
 	}
 
+	if p.receiptEffects.enabled {
+		p.client.Transport = fetchReceiptTransport{base: p.client.Transport}
+	}
 	p.tlsTransport = newTLSInterceptTransport(p.ssrfSafeDialContext, m.RecordTLSHandshake, nil)
 
 	return p, nil
@@ -1538,6 +1798,36 @@ func (p *Proxy) refreshEnvelopeForRedirect(req *http.Request, via []*http.Reques
 	return nil
 }
 
+// earlyRefusal is a request refused before its full audit context is safe to log.
+type earlyRefusal struct {
+	layer, reason       string
+	detail              audit.BlockDetail
+	clientIP, requestID string
+	agent               string // logged only if the operator configured the name
+	checkedURL          string // set only if the URL scan passed or the operator configured it; only its host is logged
+}
+
+// logEarlyRefusal writes the refusal to the audit log. The caller has the
+// request ID, and "pipelock explain event" looks it up there. Every such
+// refusal goes through here, so they all leave out what the caller sent and
+// keep what an export selects or joins on.
+func logEarlyRefusal(ctx context.Context, logger *audit.Logger, f earlyRefusal) {
+	actx := audit.NewClientRequestLogContext("", f.clientIP, f.requestID)
+	if f.checkedURL != "" {
+		if withURL, err := audit.NewHTTPLogContext("", audit.RedactContentBearingURL(f.checkedURL), f.clientIP, f.requestID, ""); err == nil {
+			actx = withURL
+		}
+	}
+	// A name from the operator's configuration is not caller text.
+	switch envelope.ActorAuth(agentAuthFromContext(ctx)) {
+	case envelope.ActorAuthBound, envelope.ActorAuthMatched, envelope.ActorAuthConfigDefault:
+		actx = actx.WithAgent(f.agent)
+	}
+	// The rest is safe to add: a grade, fixed routing terms, and the correlation
+	// tag, which reaches the context only after it has been vetted.
+	logger.LogBlockedDetail(withRequestAuditFields(ctx, actx), f.layer, f.reason, f.detail)
+}
+
 // recordDecision writes an enforcement verdict to the flight recorder if enabled.
 // Uses Record (not RecordDecision) so entries are hash-chained without requiring
 // an Ed25519 signing key. Checkpoints are still signed when sign_checkpoints is
@@ -1594,6 +1884,9 @@ func (p *Proxy) recordDecision(verdict, layer, pattern, transport, requestID str
 // allocated-but-unrecorded id would be false evidence, so block writers use
 // this and fail toward silence.
 func (p *Proxy) emitRecordedReceipt(opts receipt.EmitOpts) bool {
+	if p.v3ReceiptsEnabled() {
+		return p.refuseEffect(receiptEffectContext(opts), p.cfgPtr.Load(), opts, boundaryForProxyDecision(opts.Transport)) != ""
+	}
 	if cfg := p.cfgPtr.Load(); cfg != nil {
 		opts = withReceiptConfig(opts, cfg)
 	}
@@ -1615,6 +1908,9 @@ func (p *Proxy) emitReceipt(opts receipt.EmitOpts) error {
 // that was never recorded. The enforced block remains independent of this
 // error.
 func (p *Proxy) emitRequestPolicyReceipt(opts receipt.EmitOpts) error {
+	if p.v3ReceiptsEnabled() {
+		return p.recordEffectRefusal(receiptEffectContext(opts), p.cfgPtr.Load(), opts, boundaryUpstreamSend)
+	}
 	e := p.receiptEmitterPtr.Load()
 	if e == nil && requestPolicyReceiptsConfigured(p.cfgPtr.Load()) {
 		return p.recordReceiptEmitterUnavailable(opts)
@@ -1671,7 +1967,9 @@ func (p *Proxy) emitRequiredReceipt(opts receipt.EmitOpts) error {
 		return err
 	}
 	if err := p.emitRequiredReceiptWithEmitter(opts, e); err != nil {
-		p.recordRequiredReceiptBlock(err, opts.Transport)
+		if !receipt.IsContentScanCanceled(err) {
+			p.recordRequiredReceiptBlock(err, opts.Transport)
+		}
 		return err
 	}
 	return nil
@@ -1682,6 +1980,7 @@ func (p *Proxy) emitRequiredReceiptWithEmitter(opts receipt.EmitOpts, e *receipt
 		return nil
 	}
 	opts.DecisionPhase = receipt.DecisionPhaseIntent
+	opts.RequireStorage = true
 	var err error
 	if group := p.receiptGroupPtr.Load(); group != nil {
 		err = group.shards.EmitDurable(opts)
@@ -1689,6 +1988,9 @@ func (p *Proxy) emitRequiredReceiptWithEmitter(opts receipt.EmitOpts, e *receipt
 		err = e.EmitDurable(opts)
 	}
 	if err != nil {
+		if receipt.IsContentScanCanceled(err) {
+			return err
+		}
 		p.logReceiptChannelBroken(opts, err)
 		if group := p.receiptGroupPtr.Load(); group != nil {
 			selected, selectErr := group.shards.SelectedEmitter(opts)
@@ -1700,6 +2002,7 @@ func (p *Proxy) emitRequiredReceiptWithEmitter(opts receipt.EmitOpts, e *receipt
 		// proxy_decision never outlives its action_receipt sibling.
 		return err
 	}
+	opts.ContentScanContext = nil
 	// Dual-emit the v2 proxy_decision receipt (expand phase; v1 stays live).
 	if err := p.emitRequiredV2Receipt(opts); err != nil {
 		markerErr := p.emitReceiptFailureMarker(e, opts, "proxydecision receipt emission failed", config.ActionBlock)
@@ -1714,6 +2017,7 @@ const (
 	receiptEmissionFailedLayer = "receipt_emission_failed"
 )
 
+// receiptOutcomePattern formats the status, byte count, and close reason signed by an outcome receipt.
 func receiptOutcomePattern(status string, bytesTransferred int64, reason string) string {
 	if status == "" {
 		status = "unknown"
@@ -1728,14 +2032,63 @@ func receiptOutcomePattern(status string, bytesTransferred int64, reason string)
 	return fmt.Sprintf("status=%s bytes=%s reason=%s", status, bytesValue, reason)
 }
 
+// flushResponseBeforeOutcome releases buffered response bytes before synchronous
+// outcome recording. The caller records any delivery failure before aborting.
+func flushResponseBeforeOutcome(w http.ResponseWriter, r *http.Request, cfg *config.Config) error {
+	return flushOutcomeResponse(w, r, cfg, false)
+}
+
+// clientIdleTimeout is how long a client may stop reading a response.
+func clientIdleTimeout(cfg *config.Config) time.Duration {
+	seconds := cfg.ForwardProxy.IdleTimeoutSeconds
+	if seconds <= 0 {
+		seconds = config.Defaults().ForwardProxy.IdleTimeoutSeconds
+	}
+	return time.Duration(seconds) * time.Second
+}
+
+func flushOutcomeResponse(w http.ResponseWriter, r *http.Request, cfg *config.Config, requireFlush bool) error {
+	controller := http.NewResponseController(w)
+	server, _ := r.Context().Value(http.ServerContextKey).(*http.Server)
+	// A positive server WriteTimeout already bounds this write. Leave its
+	// deadline untouched: resetting it here could extend an earlier deadline.
+	bounded := server == nil || server.WriteTimeout <= 0
+	if bounded {
+		// forward_proxy.idle_timeout_seconds bounds inactivity on established
+		// tunnels. Reuse it for a client that stops reading the final response,
+		// including the inner HTTP writer of an intercepted CONNECT tunnel.
+		if err := controller.SetWriteDeadline(time.Now().Add(clientIdleTimeout(cfg))); err != nil && !errors.Is(err, http.ErrNotSupported) {
+			return err
+		}
+	}
+	err := controller.Flush()
+	if !requireFlush && errors.Is(err, http.ErrNotSupported) {
+		err = nil
+	}
+	if bounded && (err == nil || errors.Is(err, http.ErrNotSupported)) {
+		// Successful callers may continue writing (or reuse the connection).
+		// These servers had no write deadline before this flush.
+		if resetErr := controller.SetWriteDeadline(time.Time{}); resetErr != nil && !errors.Is(resetErr, http.ErrNotSupported) {
+			return resetErr
+		}
+	}
+	return err
+}
+
 func (p *Proxy) emitOutcomeReceipt(cfg *config.Config, opts receipt.EmitOpts, status string, bytesTransferred int64, reason string) {
-	if cfg == nil || !cfg.FlightRecorder.RequireReceipts {
+	opts.Verdict = config.ActionAllow
+	p.emitOutcomeReceiptWithPattern(cfg, opts, receiptOutcomePattern(status, bytesTransferred, reason))
+}
+
+func (p *Proxy) emitOutcomeReceiptWithPattern(cfg *config.Config, opts receipt.EmitOpts, pattern string) {
+	if !p.legacyReceiptsRequired(cfg) {
 		return
 	}
+	opts = opts.NativeTerminal()
 	opts.DecisionPhase = receipt.DecisionPhaseOutcome
-	opts.Verdict = config.ActionAllow
+	opts.RequireStorage = true
 	opts.Layer = receiptOutcomeLayer
-	opts.Pattern = receiptOutcomePattern(status, bytesTransferred, reason)
+	opts.Pattern = pattern
 	opts = withReceiptConfig(opts, cfg)
 	e := p.receiptEmitterPtr.Load()
 	if e == nil {
@@ -1789,6 +2142,10 @@ func receiptEmissionFailureMarkerOpts(opts receipt.EmitOpts, pattern, verdict st
 	marker := opts
 	marker.ActionID = receipt.NewActionID()
 	marker.ParentActionID = opts.ActionID
+	if opts.RequireStorage && opts.DecisionPhase == receipt.DecisionPhaseIntent && verdict == config.ActionBlock {
+		// v2 refused before egress. No outcome will use the v1 hold.
+		marker.SettleResultFor = opts.ActionID
+	}
 	marker.Verdict = verdict
 	marker.Layer = receiptEmissionFailedLayer
 	marker.Pattern = pattern
@@ -1883,6 +2240,17 @@ func receiptChannelBrokenError(opts receipt.EmitOpts, err error) error {
 
 const receiptLabelOther = "other"
 
+const (
+	receiptFailureAppendLockTimeout = "append_lock_timeout"
+	receiptFailureContentRejected   = "content_rejected"
+	receiptFailureContentChanged    = "content_changed"
+	receiptFailureScanIncomplete    = "scan_incomplete"
+	// receiptFailureEmitterUnhealthy is a v2 refusal because an earlier failure
+	// latched the emitter. The latched cause is classified when it has its own
+	// label, so this one names only a latch whose cause has no other label.
+	receiptFailureEmitterUnhealthy = "emitter_unhealthy"
+)
+
 // receiptFailureClass reduces a receipt emission failure to a fixed label.
 // An uncertain write outranks a pre-write refusal: a joined error that holds
 // both reports the write that may have reached the disk. A durability
@@ -1905,6 +2273,18 @@ func receiptFailureClass(err error) string {
 		return "entry_too_large"
 	case errors.Is(err, receipt.ErrChainSealed):
 		return "chain_sealed"
+	// The specific causes come before v2_emit, which wraps any v2 receipt
+	// failure: a v2 lock timeout must still report append_lock_timeout.
+	case errors.Is(err, recorder.ErrAppendLockTimeout):
+		return receiptFailureAppendLockTimeout
+	case errors.Is(err, receiptcontent.ErrRejected):
+		return receiptFailureContentRejected
+	case errors.Is(err, recorder.ErrContentChanged):
+		return receiptFailureContentChanged
+	case errors.Is(err, scanner.ErrTextDLPIncomplete):
+		return receiptFailureScanIncomplete
+	case errors.Is(err, proxydecision.ErrEmitterUnhealthy):
+		return receiptFailureEmitterUnhealthy
 	case errors.Is(err, errV2ReceiptEmit):
 		return "v2_emit"
 	default:
@@ -1990,6 +2370,9 @@ type receiptEmitterStage struct {
 //     while keeping an old receipt emitter would attest the wrong policy
 //     hash for future actions.
 func (p *Proxy) buildReceiptEmitter(cfg *config.Config) (receiptEmitterStage, error) {
+	if p.receiptEffects.enabled {
+		return receiptEmitterStage{}, nil
+	}
 	keyPath := cfg.FlightRecorder.SigningKeyPath
 
 	if keyPath == "" {
@@ -2014,7 +2397,7 @@ func (p *Proxy) buildReceiptEmitter(cfg *config.Config) (receiptEmitterStage, er
 	activeSession := p.recordingSession()
 	keys := append(p.receiptSignerKeysHeld(), p.receiptEmitterPtr.Load().SignerKeyHex(), fmt.Sprintf("%x", privKey.Public().(ed25519.PublicKey)))
 	tornRecovery := p.receiptEmitterPtr.Load() != nil && p.receiptEmitterPtr.Load().SessionID() != activeSession
-	tailErr := receipt.CheckSessionTail(p.recorder, activeSession, keys)
+	tailErr := receipt.CheckSessionTailCached(p.recorder, activeSession, keys, &p.reloadTailCheck)
 	if tailErr == nil && p.recorder.DurabilityFailed() {
 		// The current run's sync failed. Its bytes may read back intact while
 		// earlier pages were lost, so it is recovered like a torn run: kept
@@ -2101,6 +2484,7 @@ func (p *Proxy) buildReceiptEmitter(cfg *config.Config) (receiptEmitterStage, er
 		return receiptEmitterStage{}, fmt.Errorf("loading posture binding: %w", bindErr)
 	}
 	emitter := receipt.NewEmitter(receipt.EmitterConfig{
+		NativeCapacity:      p.receiptEmitterPtr.Load().NativeCapacity(),
 		Recorder:            p.recorder,
 		PrivKey:             privKey,
 		ConfigHash:          cfg.Hash(),
@@ -2388,7 +2772,7 @@ func (p *Proxy) PrepareRequestPolicyBody(r *http.Request, in *requestPolicyInput
 
 // Reload atomically swaps the config and scanner for hot-reload support.
 // The old scanner is closed to release its rate limiter goroutine.
-// Session manager lifecycle is toggled when session_profiling.enabled changes.
+// Session state stays live while taint or session profiling is enabled.
 // The returned bool reports whether the staged runtime was fully published;
 // false means the previous runtime stayed live.
 //
@@ -2396,11 +2780,35 @@ func (p *Proxy) PrepareRequestPolicyBody(r *http.Request, in *requestPolicyInput
 // are set at construction in New()/Start() and are NOT updated by Reload.
 // Only config values read per-request (mode, enforce, user-agent, blocklists,
 // DLP patterns, response scanning, etc.) take effect immediately.
+// ReloadWithPublish runs Reload while invoking onPublish inside p.reloadMu
+// right before pointer publication so runtime-managed egress runs activate
+// atomically with the new policy. If onPublish returns false, publication
+// aborts before mutating live policy pointers and ReloadWithPublish returns false.
+func (p *Proxy) ReloadWithPublish(cfg *config.Config, sc *scanner.Scanner, onPublish func() bool) bool {
+	return p.reload(cfg, sc, onPublish)
+}
+
 func (p *Proxy) Reload(cfg *config.Config, sc *scanner.Scanner) bool {
+	return p.reload(cfg, sc, nil)
+}
+
+func (p *Proxy) reload(cfg *config.Config, sc *scanner.Scanner, onPublish func() bool) bool {
 	p.reloadSerialMu.Lock()
 	defer p.reloadSerialMu.Unlock()
 
 	oldCfg := p.cfgPtr.Load()
+	if oldCfg.EgressProxy != cfg.EgressProxy {
+		p.logger.LogError(audit.NewMethodLogContext("RELOAD"), fmt.Errorf("egress_proxy changes require restart, keeping old config"))
+		sc.Close()
+		return false
+	}
+	// A disabled door block is inert here, so edits to it must not hold back
+	// unrelated reloads; enabling, disabling or changing a live door needs a restart.
+	if (oldCfg.MCPDoor.Enabled || cfg.MCPDoor.Enabled) && !oldCfg.MCPDoor.Equal(cfg.MCPDoor) {
+		p.logger.LogError(audit.NewMethodLogContext("RELOAD"), fmt.Errorf("mcp_door changes require restart, keeping old config"))
+		sc.Close()
+		return false
+	}
 
 	// Build new edition BEFORE swapping config/scanner.
 	// If this fails, keep all existing state unchanged (fail-safe).
@@ -2449,6 +2857,7 @@ func (p *Proxy) Reload(cfg *config.Config, sc *scanner.Scanner) bool {
 		}
 		return false
 	}
+	receiptHeadBeforeStage, _ := p.receiptEmitterPtr.Load().HealthSnapshot()
 	receiptStage, rcptErr := p.buildReceiptEmitter(cfg)
 	if rcptErr != nil {
 		p.logger.LogError(audit.NewMethodLogContext("RELOAD"),
@@ -2505,51 +2914,39 @@ func (p *Proxy) Reload(cfg *config.Config, sc *scanner.Scanner) bool {
 		return false
 	}
 
-	var adaptiveCfg *config.AdaptiveEnforcement
-	if cfg.AdaptiveEnforcement.Enabled {
-		adaptiveCfg = &cfg.AdaptiveEnforcement
-	}
-	var airlockCfg *config.Airlock
-	if cfg.Airlock.Enabled {
-		airlockCfg = &cfg.Airlock
-	}
-	var stagedSessionMgr *SessionManager
-	var reconfigureBaseline *SessionManager
+	adaptiveCfg, airlockCfg := sessionProfilingConfigs(cfg)
+	currentSessionMgr := p.sessionMgrPtr.Load()
+	needsSessionMgr := sessionManagerEnabled(cfg)
+	nextSessionMgr := currentSessionMgr
 	var applyBaseline func()
-	if oldCfg != nil {
-		wasSessionProfilingEnabled := oldCfg.SessionProfiling.Enabled
-		isSessionProfilingEnabled := cfg.SessionProfiling.Enabled
-		switch {
-		case !wasSessionProfilingEnabled && isSessionProfilingEnabled:
+	if needsSessionMgr {
+		if nextSessionMgr == nil {
 			smOpts := SessionManagerOptions{Logger: p.logger, AirlockCfg: airlockCfg}
-			stagedSessionMgr = NewSessionManager(&cfg.SessionProfiling, adaptiveCfg, p.metrics, smOpts)
-			if cfg.BehavioralBaseline.Enabled {
-				if err := stagedSessionMgr.EnableBaseline(&cfg.BehavioralBaseline); err != nil {
-					p.logger.LogError(audit.NewMethodLogContext("RELOAD"),
-						fmt.Errorf("baseline reload failed, keeping old config: %w", err))
-					stagedSessionMgr.Close()
-					sc.Close()
-					if newEd != nil {
-						newEd.Close()
-					}
-					return false
+			staged := NewSessionManager(&cfg.SessionProfiling, adaptiveCfg, p.metrics, smOpts)
+			defer func() {
+				if p.sessionMgrPtr.Load() != staged {
+					staged.Close()
 				}
-				stagedSessionMgr.WarnUnproducibleBaselineProfiles(baselineConfiguredIdentityNames(cfg))
+			}()
+			nextSessionMgr = staged
+		}
+		var baselineCfg *config.BehavioralBaseline
+		if cfg.SessionProfiling.Enabled {
+			baselineCfg = &cfg.BehavioralBaseline
+		}
+		apply, err := nextSessionMgr.PrepareBaselineReconfigure(baselineCfg)
+		if err != nil {
+			p.logger.LogError(audit.NewMethodLogContext("RELOAD"),
+				fmt.Errorf("baseline reload failed, keeping old config: %w", err))
+			sc.Close()
+			if newEd != nil {
+				newEd.Close()
 			}
-		case wasSessionProfilingEnabled && isSessionProfilingEnabled:
-			reconfigureBaseline = p.sessionMgrPtr.Load()
-			if reconfigureBaseline != nil {
-				var err error
-				applyBaseline, err = reconfigureBaseline.PrepareBaselineReconfigure(&cfg.BehavioralBaseline)
-				if err != nil {
-					p.logger.LogError(audit.NewMethodLogContext("RELOAD"), fmt.Errorf("baseline reload failed, keeping old config: %w", err))
-					sc.Close()
-					if newEd != nil {
-						newEd.Close()
-					}
-					return false
-				}
-			}
+			return false
+		}
+		applyBaseline = func() {
+			apply()
+			nextSessionMgr.WarnUnproducibleBaselineProfiles(baselineConfiguredIdentityNames(cfg))
 		}
 	}
 	// Staging above may load keys and build evidence components. Keep that I/O
@@ -2568,7 +2965,7 @@ func (p *Proxy) Reload(cfg *config.Config, sc *scanner.Scanner) bool {
 	// here cannot leave the current receipt chain behind a staged record.
 	currentReceiptEmitter := p.receiptEmitterPtr.Load()
 	if current := currentReceiptEmitter; current != nil && !receiptStage.tornRecovery && !receiptStage.reuseExisting && current != receiptStage.emitter {
-		if err := current.RetireNativeAEL(); err != nil {
+		if err := current.RetireNativeAEL(receiptHeadBeforeStage); err != nil {
 			p.logger.LogError(audit.NewMethodLogContext("RELOAD"),
 				fmt.Errorf("native AEL rotation close failed, keeping old config: %w", err))
 			sc.Close()
@@ -2622,11 +3019,19 @@ func (p *Proxy) Reload(cfg *config.Config, sc *scanner.Scanner) bool {
 		}
 		receiptStage.v2.ResumeAt(seq, prev)
 	}
+	if onPublish != nil && !onPublish() {
+		sc.Close()
+		if newEd != nil {
+			newEd.Close()
+		}
+		return false
+	}
+	// A local observation window spanning policy generations is unverified.
+	defer p.metrics.BeginEgressTransition()()
 	// Apply only after receipt emission and chain hand-off succeed. Preparation
 	// completed validation and I/O before either receipt was written.
 	if applyBaseline != nil {
 		applyBaseline()
-		reconfigureBaseline.WarnUnproducibleBaselineProfiles(baselineConfiguredIdentityNames(cfg))
 	}
 
 	// Publish both emitters now that staging has fully succeeded. The
@@ -2665,12 +3070,27 @@ func (p *Proxy) Reload(cfg *config.Config, sc *scanner.Scanner) bool {
 		p.receiptKeyPath = receiptStage.keyPath
 		receiptStagePublished = true
 	}
+	// The emitter may be a different one now: its first failure must be logged
+	// with its cause, not counted against the previous emitter's latch.
+	p.v2EmitFailLog.Reset()
 
 	// Apply enabled CEE components before publishing their config. A stricter
 	// budget therefore cannot briefly run with the old, more permissive limit.
 	// Components being disabled stay live until after config publication below,
 	// so an old config can never observe a nil tracker and bypass its policy.
 	p.prepareCEE(&cfg.CrossRequestDetection)
+
+	// Publish required session state before the config that enables it.
+	// Reuse live state so reloads keep taint history and update store limits.
+	if needsSessionMgr {
+		if currentSessionMgr == nil {
+			p.sessionMgrPtr.Store(nextSessionMgr)
+		} else {
+			currentSessionMgr.UpdateConfig(&cfg.SessionProfiling, adaptiveCfg, airlockCfg)
+		}
+	} else if currentSessionMgr != nil {
+		currentSessionMgr.airlockCfgPtr.Store(nil)
+	}
 
 	// When redaction is being disabled, publish the config before clearing the
 	// legacy matcher mirror. Enabling keeps the opposite order: runtime first,
@@ -2703,6 +3123,14 @@ func (p *Proxy) Reload(cfg *config.Config, sc *scanner.Scanner) bool {
 		p.cfgPtr.Store(cfg)
 		p.contractLoaderPtr.Store(contractLoader)
 	}
+	// Admission enforces a stored airlock tier without reading the airlock
+	// flag. Release only after the config that turns airlock off is visible,
+	// so a request cannot be allowed while published policy still quarantines.
+	// Keeping the manager for taint used to leave hard and drain in force,
+	// with no timer recovery and an idle-expiry exemption, until restart.
+	if mgr := p.sessionMgrPtr.Load(); mgr != nil {
+		mgr.releaseUnenforcedAirlock()
+	}
 	// Move the active-manifest watcher onto the loader just published and
 	// stop the replaced loader's watcher.
 	p.syncContractWatcher()
@@ -2730,11 +3158,30 @@ func (p *Proxy) Reload(cfg *config.Config, sc *scanner.Scanner) bool {
 			issuerStore.flush(time.Now(), true)
 		}
 	}
-	queryStore := p.newObservedIssuerQueryStore()
-	if issuerCookieEnabled(cfg) && oldIssuer != nil && issuerCookieEnabled(oldIssuer.cfg) {
+	// Positive issuer evidence follows the same window as the cookie store.
+	// The negative ID ledger it embeds outlives every reload, including
+	// enabled-to-disabled-to-enabled, so toggling cannot forget what a caller
+	// sent or which destinations froze. Only a restart starts a new ledger.
+	var queryStore *issuerQueryStore
+	switch {
+	case oldIssuer == nil || oldIssuer.query == nil:
+		queryStore = p.newObservedIssuerQueryStore()
+	case issuerCookieEnabled(cfg) && issuerCookieEnabled(oldIssuer.cfg):
 		queryStore = oldIssuer.query
+	default:
+		queryStore = oldIssuer.query.nextGeneration()
 	}
-	p.issuerCookieRuntime.Store(&issuerCookieRuntime{cfg: cfg, store: issuerStore, query: queryStore})
+	var identityGeneration uint64
+	if oldIssuer != nil {
+		identityGeneration = oldIssuer.identityGeneration
+		if issuerIdentitySettingsChanged(oldIssuer.cfg, cfg) {
+			identityGeneration++
+		}
+	}
+	p.issuerCookieRuntime.Store(&issuerCookieRuntime{
+		cfg: cfg, store: issuerStore, query: queryStore, identityGeneration: identityGeneration,
+		replay: nextIssuerQueryReplayStore(oldIssuer, cfg, identityGeneration),
+	})
 	p.refreshMetricsDialTarget(cfg.MetricsListen)
 	p.disableCEE(&cfg.CrossRequestDetection)
 	if p.wd != nil {
@@ -2766,21 +3213,10 @@ func (p *Proxy) Reload(cfg *config.Config, sc *scanner.Scanner) bool {
 		prevEdSnap.Close()
 	}
 
-	// Toggle session manager lifecycle on config change.
-	wasEnabled := oldCfg.SessionProfiling.Enabled
-	isEnabled := cfg.SessionProfiling.Enabled
-	if !wasEnabled && isEnabled {
-		p.sessionMgrPtr.Store(stagedSessionMgr)
-	} else if wasEnabled && !isEnabled {
-		if old := p.sessionMgrPtr.Swap(nil); old != nil {
-			old.Close()
-		}
-	} else if wasEnabled && isEnabled {
-		// Config values changed while profiling stays enabled - update in place
-		// so TTL/capacity thresholds take effect without losing session state.
-		if sm := p.sessionMgrPtr.Load(); sm != nil {
-			sm.UpdateConfig(&cfg.SessionProfiling, adaptiveCfg, airlockCfg)
-		}
+	// Retire the manager after publishing the config that disables both consumers.
+	if !needsSessionMgr && currentSessionMgr != nil {
+		p.sessionMgrPtr.Store(nil)
+		currentSessionMgr.Close()
 	}
 
 	p.updateCEEStats()
@@ -2955,6 +3391,8 @@ func (p *Proxy) installScannerHeartbeat(sc *scanner.Scanner) {
 // LoadCertCache creates or replaces the cert cache based on current config.
 // Called at startup and on hot-reload when TLS interception config changes.
 func (p *Proxy) LoadCertCache(cfg *config.Config) error {
+	p.tlsCRLMu.Lock()
+	defer p.tlsCRLMu.Unlock()
 	if !cfg.TLSInterception.Enabled {
 		p.certCachePtr.Store(nil)
 		return nil
@@ -2968,10 +3406,14 @@ func (p *Proxy) LoadCertCache(cfg *config.Config) error {
 		return fmt.Errorf("load TLS CA: %w (run 'pipelock tls init' to generate)", err)
 	}
 	ttl, _ := time.ParseDuration(cfg.TLSInterception.CertTTL) // already validated
-	cache, err := certgen.NewCertCache(ca, caKey, ttl, cfg.TLSInterception.CertCacheSize)
+	cache := p.certCachePtr.Load()
+	if cache == nil || !cache.Matches(ca, ttl, cfg.TLSInterception.CertCacheSize) {
+		cache, err = certgen.NewCertCache(ca, caKey, ttl, cfg.TLSInterception.CertCacheSize)
+	}
 	if err != nil {
 		return fmt.Errorf("create TLS cert cache: %w", err)
 	}
+	p.configureTLSCRLLocked(cache, cfg)
 	p.certCachePtr.Store(cache)
 	return nil
 }
@@ -2982,8 +3424,12 @@ func (p *Proxy) LoadCertCache(cfg *config.Config) error {
 // RegisterAgentServer adds an externally-managed agent server to the
 // proxy's shutdown list. Called by the CLI layer after binding agent
 // listeners, so Start()'s shutdown goroutine can gracefully stop them.
+// It wraps the server's handler so shutdown can tell running handlers from
+// connections that never delivered a request; call it before Serve.
 func (p *Proxy) RegisterAgentServer(srv *http.Server) {
-	p.agentServers = append(p.agentServers, srv)
+	gate := &httpstream.Gate{}
+	srv.Handler = gate.Wrap(srv.Handler)
+	p.agentServers = append(p.agentServers, httpstream.GatedServer{Server: srv, Gate: gate})
 }
 
 // SetLicenseRevoked publishes a runtime license check serialized with reload.
@@ -3004,14 +3450,20 @@ func (p *Proxy) SetLicenseRevoked(cfg *config.Config, revoked bool) bool {
 }
 
 // ShutdownAgentServers gracefully shuts down all registered agent servers.
+// It returns ErrShutdownIncomplete and the cause if any listener fails to drain.
 // Used by the license expiry watchdog to unbind per-agent listeners when
 // the enterprise license expires at runtime.
-func (p *Proxy) ShutdownAgentServers() {
-	for _, srv := range p.agentServers {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		_ = srv.Shutdown(ctx)
-		cancel()
+func (p *Proxy) ShutdownAgentServers() error {
+	ctx, cancel := httpstream.DrainContext(p.shutdownGraceOrDefault(), p.receiptEmitterPtr.Load().NativeCapacity().Stopped())
+	defer cancel()
+	for _, gs := range p.agentServers {
+		gs.Gate.StopHijacks()
 	}
+	shutdownErr := errors.Join(httpstream.DrainServers(ctx, p.agentServers)...)
+	if shutdownErr != nil {
+		return errors.Join(ErrShutdownIncomplete, shutdownErr)
+	}
+	return nil
 }
 
 // buildCEE creates entropy tracker and fragment buffer based on the config.
@@ -3231,18 +3683,35 @@ func (p *Proxy) scannerProbe(ctx context.Context) error {
 	}
 }
 
-// SessionStore returns the proxy's session store for sharing with MCP transports.
-// Returns nil when session profiling is disabled.
-func (p *Proxy) SessionStore() session.Store {
-	if sm := p.sessionMgrPtr.Load(); sm != nil {
-		return sm.AsStore()
+func sessionManagerEnabled(cfg *config.Config) bool {
+	return cfg.Taint.Enabled || cfg.SessionProfiling.Enabled
+}
+
+func sessionProfilingConfigs(cfg *config.Config) (*config.AdaptiveEnforcement, *config.Airlock) {
+	var adaptiveCfg *config.AdaptiveEnforcement
+	var airlockCfg *config.Airlock
+	if cfg.SessionProfiling.Enabled {
+		if cfg.AdaptiveEnforcement.Enabled {
+			adaptiveCfg = &cfg.AdaptiveEnforcement
+		}
+		if cfg.Airlock.Enabled {
+			airlockCfg = &cfg.Airlock
+		}
 	}
-	return nil
+	return adaptiveCfg, airlockCfg
+}
+
+// SessionStore returns a live store handle for long-lived MCP transports.
+func (p *Proxy) SessionStore() session.Store {
+	return storeAdapter{live: &p.sessionMgrPtr}
 }
 
 // SessionBaselineChecker returns the proxy's behavioral-baseline checker for
 // sharing with MCP transports. Returns nil when session profiling is disabled.
 func (p *Proxy) SessionBaselineChecker() session.BaselineChecker {
+	if cfg := p.cfgPtr.Load(); cfg == nil || !cfg.SessionProfiling.Enabled {
+		return nil
+	}
 	if sm := p.sessionMgrPtr.Load(); sm != nil {
 		return sm
 	}
@@ -3265,6 +3734,12 @@ func (p *Proxy) knownProfiles() map[string]bool {
 // resolveAgentFromRequest delegates to the Edition's ResolveAgent.
 // The Edition handles context override, CIDR, header/query, and fallback.
 func (p *Proxy) resolveAgentFromRequest(r *http.Request) (*edition.ResolvedAgent, edition.AgentIdentity) {
+	if p.childForwardIdentity != nil {
+		resolved := p.childForwardAgent
+		resolved.Config = p.cfgPtr.Load()
+		resolved.Scanner = p.scannerPtr.Load()
+		return &resolved, *p.childForwardIdentity
+	}
 	return p.editionPtr.Load().ResolveAgent(r.Context(), r)
 }
 
@@ -3278,6 +3753,15 @@ func (p *Proxy) resolveAgentRuntimeFromRequest(r *http.Request) (*edition.Resolv
 	defer p.reloadMu.RUnlock()
 	resolved, id := p.resolveAgentFromRequest(r)
 	ctx, release := agentLicenseContext(r.Context(), resolved)
+	// Like WebSocket, pin the server policy under the same reload lock as
+	// the profile. The shared run uses the server hash, while the scanner
+	// and ordinary receipts keep the resolved profile.
+	if server := p.cfgPtr.Load(); p.httpEgressRun != nil && server != nil && server != resolved.Config {
+		ctx = context.WithValue(ctx, httpEgressPolicyKey{}, httpEgressPolicy{hash: server.CanonicalPolicyHash(), scanner: p.scannerPtr.Load(), cfg: server})
+	}
+	if r.Method == http.MethodConnect || (r.URL != nil && r.URL.Scheme == schemeHTTP) {
+		ctx = context.WithValue(ctx, ctxKeyIssuerRuntime, p.issuerCookieRuntime.Load())
+	}
 	return resolved, id, p.envelopeEmitterPtr.Load(), p.contractLoaderPtr.Load(), r.WithContext(ctx), release
 }
 
@@ -3568,6 +4052,11 @@ type sessionActivityOptions struct {
 	Logger      *audit.Logger
 	DeferClean  bool
 	ObserveOnly bool // caller forwards this configured finding rather than enforcing it
+	// WordingRefusal marks a refusal caused only by prompt-injection wording.
+	// Activity, burst, baseline and event accounting run as for any refusal;
+	// the adaptive signal adds no points and leaves recovery alone (DR-489,
+	// DR-490; Josh 2026-12-13).
+	WordingRefusal bool
 }
 
 // Returns a SessionResult with Blocked set when the request should be rejected
@@ -3645,11 +4134,9 @@ func (p *Proxy) recordSessionActivityWithUserAgent(opts sessionActivityOptions) 
 		switch baselineResult.Action {
 		case config.ActionWarn:
 			// Observe and allow.
-		case config.ActionAsk:
-			return SessionResult{recorder: sess, Blocked: true, Detail: detail, Level: level, AutoRecoverAt: autoRecoverAt, RecoverHint: recoverHint}
-		case config.ActionBlock:
-			return SessionResult{recorder: sess, Blocked: true, Detail: detail, Level: level, AutoRecoverAt: autoRecoverAt, RecoverHint: recoverHint}
 		default:
+			// ActionBlock, legacy ActionAsk (retired interactive approval), and
+			// any unrecognized action deterministically fail closed.
 			return SessionResult{recorder: sess, Blocked: true, Detail: detail, Level: level, AutoRecoverAt: autoRecoverAt, RecoverHint: recoverHint}
 		}
 	}
@@ -3687,7 +4174,14 @@ func (p *Proxy) recordSessionActivityWithUserAgent(opts sessionActivityOptions) 
 			// treating resolver instability as a threat cascade can push
 			// otherwise benign sessions into airlock lockdown.
 		} else if opts.ObserveOnly {
-			_ = recordScopedAdaptiveSignal(sess, scope, session.SignalWarning, ep)
+			// A warning the current level will upgrade to a block is a refusal:
+			// record the zero-point enforcement signal so it still resets the
+			// clean-request streak. A delivered warning stays neutral.
+			sig := session.SignalWarning
+			if !result.IsEntropyOnly() && decide.UpgradeAction(config.ActionWarn, sess.EffectiveEscalationLevel(scope), &adaptiveCfg) == config.ActionBlock {
+				sig = session.SignalZeroPointEnforcement
+			}
+			_ = recordScopedAdaptiveSignal(sess, scope, sig, ep)
 		} else if result.IsConfigMismatch() {
 			// Bounded signal: config-mismatch blocks (SSRF on an
 			// allowlisted domain) are not real attacks, but repeated
@@ -3699,6 +4193,8 @@ func (p *Proxy) recordSessionActivityWithUserAgent(opts sessionActivityOptions) 
 				escalatedTo = to
 				sess.SetScopedBlockAll(scope, decide.UpgradeAction("", sess.EffectiveEscalationLevel(scope), &adaptiveCfg) == config.ActionBlock)
 			}
+		} else if !result.Allowed && opts.WordingRefusal {
+			_ = recordScopedAdaptiveSignal(sess, scope, session.WordingRefusalSignal(), ep)
 		} else if !result.Allowed {
 			// The request stays denied either way. Only the first classified
 			// occurrence of this destination+finding contributes threat score;
@@ -3919,7 +4415,7 @@ func triggerScopedAirlockOnEscalation(sess *SessionState, scope, escalatedTo str
 		return
 	}
 
-	if changed, from, to := sess.AirlockForScope(scope).SetTierWithProvenance(targetTier, trigger, airlockSourceTriggers); changed {
+	if changed, from, to := sess.escalateAirlockForScope(scope, targetTier, trigger); changed {
 		sess.RecordEvent(SessionEvent{
 			Kind:     "airlock_enter",
 			Target:   scope,
@@ -3949,6 +4445,7 @@ func adaptiveBlockSignal(result scanner.Result, adaptiveCfg *config.AdaptiveEnfo
 }
 
 type adaptiveRecoveryContext struct {
+	assessment scanner.InjectionAssessment
 	sessionKey string
 	scope      string
 	reason     string
@@ -3958,26 +4455,22 @@ type adaptiveRecoveryContext struct {
 	metrics    *metrics.Metrics
 }
 
+// recordCleanForAdaptiveScope grants clean-traffic credit only for a response
+// that was eligible (fully scanned, not exempt, not truncated) and assessed
+// benign. A benign assessment of a truncated or exempt response describes only
+// part of what the agent received, so it earns no score reduction either.
 func recordCleanForAdaptiveScope(rec session.Recorder, scope string, adaptiveCfg *config.AdaptiveEnforcement, eligibleForCleanRecovery bool, ctx adaptiveRecoveryContext) {
-	if rec == nil || adaptiveCfg == nil || !adaptiveCfg.Enabled {
+	if rec == nil || adaptiveCfg == nil || !adaptiveCfg.Enabled || !eligibleForCleanRecovery || !ctx.assessment.InspectionCompleted() {
 		return
 	}
 	scope = normalizeAdaptiveScope(scope)
 	blockAllCheck := adaptiveBlockAllCheck(adaptiveCfg)
 	if sess, ok := rec.(*SessionState); ok {
-		if !eligibleForCleanRecovery {
-			sess.RecordScopedClean(scope, adaptiveCfg.DecayPerCleanRequest)
-			return
-		}
 		changed, from, to := sess.RecordScopedCleanWithRecovery(scope, adaptiveCfg.DecayPerCleanRequest, adaptiveCfg.CleanRequestsToDeescalate, blockAllCheck)
 		if changed {
 			ctx.scope = firstNonEmptyString(ctx.scope, scope)
 			emitAdaptiveRecovery(sess, from, to, ctx)
 		}
-		return
-	}
-	if !eligibleForCleanRecovery {
-		rec.RecordClean(adaptiveCfg.DecayPerCleanRequest)
 		return
 	}
 	if r, ok := rec.(session.CleanRecoverer); ok {
@@ -4025,6 +4518,46 @@ func emitAdaptiveRecovery(sess *SessionState, from, to int, ctx adaptiveRecovery
 	}
 }
 
+// emitAdaptiveResidualExpiries reports captured score changes after unlocking.
+// A residual expiry is not a level transition and does not update level gauges.
+func emitAdaptiveResidualExpiries(sess *SessionState, expired []adaptiveResidualExpiry, ctx adaptiveRecoveryContext) {
+	for _, expiry := range expired {
+		ctx.sessionKey = firstNonEmptyString(ctx.sessionKey, sess.key)
+		logger, m := ctx.logger, ctx.metrics
+		if logger == nil {
+			logger = sess.residualRecovery.logger
+		}
+		if m == nil {
+			m = sess.residualRecovery.metrics
+		}
+		m.RecordAdaptiveResidualExpiration()
+		if logger != nil {
+			logger.LogAdaptiveRecovery(audit.LogAdaptiveRecoveryOptions{
+				SessionKey: ctx.sessionKey, Scope: expiry.scope,
+				From: session.EscalationLabel(0), To: session.EscalationLabel(0),
+				Reason: adaptiveRecoveryResidualExpired, PreviousScore: expiry.previousScore,
+				ClientIP: ctx.clientIP, RequestID: ctx.requestID,
+			})
+		}
+		sess.RecordEvent(SessionEvent{
+			Kind: "adaptive_deescalate", Type: adaptiveRecoveryResidualExpired,
+			Target: expiry.scope, Score: expiry.previousScore,
+			Detail: fmt.Sprintf("residual score %g->0", expiry.previousScore), Severity: "info",
+		})
+	}
+}
+
+// responseDenialReason is the adaptive denial fingerprint for a blocked
+// response. It names each matched pattern once, sorted, so a page that repeats
+// a pattern, or lists the same patterns in another order, keeps the same
+// fingerprint and a retry of the same finding scores once. Logs and approval
+// prompts keep the full ordered match list.
+func responseDenialReason(patternNames []string) string {
+	names := slices.Clone(patternNames)
+	slices.Sort(names)
+	return "response injection: " + strings.Join(slices.Compact(names), ", ")
+}
+
 func firstNonEmptyString(values ...string) string {
 	for _, value := range values {
 		if value != "" {
@@ -4038,7 +4571,7 @@ func airlockTierForScope(sess *SessionState, scope string) string {
 	if sess == nil {
 		return config.AirlockTierNone
 	}
-	tier := sess.AirlockForScope(scope).Tier()
+	tier := sess.airlockTierForScope(scope)
 	if tier == "" {
 		return config.AirlockTierNone
 	}
@@ -4093,6 +4626,8 @@ func (p *Proxy) blockShieldPartialResponse(resp *http.Response, body []byte, hos
 }
 
 type shieldResponseContext struct {
+	status                                         int
+	requestContext                                 context.Context
 	admittedScanLimit                              int
 	scanOriginal                                   func([]byte, http.Header) *scanner.ResponseScanResult
 	retainedScan                                   *scanner.ResponseScanResult
@@ -4103,22 +4638,35 @@ type shieldResponseContext struct {
 }
 
 // applyShieldResponse runs Browser Shield rewriting on a response body when
-// enabled and the hostname is not exempt. A nonnil block result prevents
+// enabled and the hostname is not exempt. Otherwise it changes nothing and only
+// checks a declared SVG. The bool reports a validated SVG. A nonnil block result prevents
 // delivery and supplies the transport's status, reason, and receipt
 // classification.
 func (p *Proxy) applyShieldResponse(body []byte, contentType string, respHeaders http.Header, cfg *config.Config, response shieldResponseContext) ([]byte, *receipt.ShieldSummary, bool, *shieldBlockResult) {
 	hostname, actx := response.hostname, response.actx
 	clientIP, requestID, transport := response.clientIP, response.requestID, response.transport
 
-	if p.shieldEngine == nil || !cfg.BrowserShield.Enabled {
-		return body, nil, false, nil
-	}
-
-	// Exempt domains: skip shield entirely.
-	if isShieldExempt(hostname, cfg.BrowserShield.ExemptDomains) {
+	active := p.shieldEngine != nil && cfg.BrowserShield.Enabled
+	if active && isShieldExempt(hostname, cfg.BrowserShield.ExemptDomains) {
+		// Exempt domains: skip shield rewriting entirely.
 		p.metrics.RecordShieldSkipped("exempt_domain")
-		return body, nil, false, nil
+		active = false
 	}
+	if !active {
+		limit := shieldMaxBytesForResponse(cfg, hostname, transport)
+		if response.admittedScanLimit > 0 {
+			limit = shieldMaxBytesForAdmittedResponse(cfg, hostname, transport, response.admittedScanLimit)
+		}
+		validated, refusal := checkedSVG(cfg, response.status, respHeaders, contentType, body, limit)
+		if refusal != "" {
+			p.logger.LogBlocked(actx, "media_policy", refusal)
+			return nil, nil, false, svgValidationBlock(refusal)
+		}
+		return body, nil, validated, nil
+	}
+	// The hidden-trap pass matches instruction words, so it follows the one
+	// prompt-injection wording switch; structural passes do not.
+	engine := shieldEngineForWording(p.shieldEngine, cfg)
 
 	// Content-type gate: skip shield entirely for non-shieldable media
 	// (image/*, audio/*, video/*, application/pdf, arbitrary octet-stream
@@ -4163,7 +4711,8 @@ func (p *Proxy) applyShieldResponse(body []byte, contentType string, respHeaders
 			p.metrics.RecordShieldOversizeScanHead(transport)
 			// Rewrite only the head; append the unshielded tail so the full
 			// response body is returned intact.
-			head, summary := p.runShieldPipelineResult(body[:shieldMaxBytes], contentType, respHeaders, &cfg.BrowserShield, p.metrics, actx, clientIP, requestID, transport)
+			head, summary, trapObserved := p.runShieldPipelineResult(engine, body[:shieldMaxBytes], contentType, respHeaders, &cfg.BrowserShield, p.metrics, actx, clientIP, requestID, transport)
+			reportShieldTrapObserved(response.requestContext, p.scannerPtr.Load(), trapObserved)
 			if summary == nil {
 				summary = partialShieldSummary(nil, body[:shieldMaxBytes], contentType, len(body), shieldMaxBytes)
 			}
@@ -4181,7 +4730,7 @@ func (p *Proxy) applyShieldResponse(body []byte, contentType string, respHeaders
 			return append(head, body[shieldMaxBytes:]...), summary, false, nil
 		case config.ShieldOversizeWarn:
 			reason := shieldOversizeBlockReason(hostname, len(body), shieldMaxBytes)
-			if err := p.confirmResponseDecision(cfg, withReceiptShard(receipt.EmitOpts{ActionID: receipt.NewActionID(), ParentActionID: response.parentActionID, Verdict: config.ActionAllow, Layer: "shield_oversize", Pattern: reason, Shield: partialShieldSummary(nil, body, contentType, len(body), 0), Transport: transport, Method: actx.Method(), Target: shieldReceiptTarget(firstNonEmptyString(actx.URL(), actx.Target(), hostname)), RequestID: requestID, Agent: actx.Agent()}, response.shard)); err != nil {
+			if err := p.confirmResponseDecision(cfg, withReceiptShard(receipt.EmitOpts{ActionID: receipt.NewActionID(), ParentActionID: response.parentActionID, Verdict: config.ActionAllow, Layer: "shield_oversize", Pattern: reason, Shield: partialShieldSummary(nil, body, contentType, len(body), 0), Transport: transport, Method: actx.Method(), Target: shieldReceiptTarget(firstNonEmptyString(actx.URL(), actx.Target(), hostname)), RequestID: requestID, Agent: actx.Agent()}, response.shard), response.requestContext); err != nil {
 				return nil, nil, false, p.shieldReceiptBlock(err, transport)
 			}
 			p.logger.LogAnomaly(actx, "shield_oversize", fmt.Sprintf("response body %d bytes exceeds shield ceiling %d", len(body), shieldMaxBytes), 0)
@@ -4196,8 +4745,9 @@ func (p *Proxy) applyShieldResponse(body []byte, contentType string, respHeaders
 	}
 
 	shieldStart := time.Now()
-	result := runShieldPipelineWithEncoding(p.shieldEngine, body, contentType, respHeaders, &cfg.BrowserShield, p.metrics, transport)
+	result := runShieldPipelineWithEncoding(engine, body, contentType, respHeaders, &cfg.BrowserShield, p.metrics, transport)
 	p.metrics.RecordShieldLatency(transport, time.Since(shieldStart))
+	reportShieldTrapObserved(response.requestContext, p.scannerPtr.Load(), result.trapObserved)
 	if result.uninspectableReason != "" {
 		p.logger.LogBlocked(actx, shieldUninspectableLayer, result.uninspectableReason)
 		return nil, nil, false, shieldUninspectableBlock(result.uninspectableReason)
@@ -4226,12 +4776,12 @@ func (p *Proxy) applyShieldResponse(body []byte, contentType string, respHeaders
 
 // runShieldPipelineResult applies Browser Shield and returns an optional
 // summary for receipts and adaptive scoring when the response changed.
-func (p *Proxy) runShieldPipelineResult(body []byte, contentType string, respHeaders http.Header, cfg *config.BrowserShield, m *metrics.Metrics, actx audit.LogContext, clientIP, requestID, transport string) ([]byte, *receipt.ShieldSummary) {
+func (p *Proxy) runShieldPipelineResult(engine *shield.Engine, body []byte, contentType string, respHeaders http.Header, cfg *config.BrowserShield, m *metrics.Metrics, actx audit.LogContext, clientIP, requestID, transport string) ([]byte, *receipt.ShieldSummary, int) {
 	shieldStart := time.Now()
-	result := runShieldPipelineWithEncoding(p.shieldEngine, body, contentType, respHeaders, cfg, m, transport)
+	result := runShieldPipelineWithEncoding(engine, body, contentType, respHeaders, cfg, m, transport)
 	p.logShieldRewriteSummary(result.summary, actx, clientIP, requestID, transport)
 	m.RecordShieldLatency(transport, time.Since(shieldStart))
-	return result.body, result.summary
+	return result.body, result.summary, result.trapObserved
 }
 
 func (p *Proxy) logShieldRewriteSummary(summary *receipt.ShieldSummary, actx audit.LogContext, clientIP, requestID, transport string) {
@@ -4249,9 +4799,9 @@ func (p *Proxy) logShieldRewriteSummary(summary *receipt.ShieldSummary, actx aud
 	}
 }
 
-func runShieldPipelineSharedResult(engine *shield.Engine, body []byte, contentType string, respHeaders http.Header, cfg *config.BrowserShield, m *metrics.Metrics, transport string) ([]byte, *receipt.ShieldSummary) {
+func runShieldPipelineSharedResult(engine *shield.Engine, body []byte, contentType string, respHeaders http.Header, cfg *config.BrowserShield, m *metrics.Metrics, transport string) ([]byte, *receipt.ShieldSummary, int) {
 	result := runShieldPipelineWithEncoding(engine, body, contentType, respHeaders, cfg, m, transport)
-	return result.body, result.summary
+	return result.body, result.summary, result.trapObserved
 }
 
 func shieldSummaryFromResult(result shield.Result) *receipt.ShieldSummary {
@@ -4271,8 +4821,10 @@ func shieldSummaryFromResult(result shield.Result) *receipt.ShieldSummary {
 		total++
 	}
 	return &receipt.ShieldSummary{
-		Pipeline:                shieldPipelineLabel(result.PipelineUsed),
-		TotalRewrites:           total,
+		Pipeline:      shieldPipelineLabel(result.PipelineUsed),
+		TotalRewrites: total,
+		// Hidden-trap rewrites match instruction words and add no score.
+		WordingRewrites:         result.TrapHits,
 		ExtensionProbes:         result.ExtensionHits,
 		TrackingBeacons:         result.TrackingHits,
 		AgentTraps:              result.TrapHits + result.SVGScriptHits,
@@ -4453,7 +5005,7 @@ func (p *Proxy) recordShieldIntervention(summary *receipt.ShieldSummary, cfg *co
 
 func (p *Proxy) shieldReceiptBlock(err error, transport string) *shieldBlockResult {
 	p.recordRequiredReceiptBlock(err, transport)
-	return &shieldBlockResult{info: blockInfoFor(blockreason.ReceiptEmissionFailed, receiptEmissionFailedLayer), status: http.StatusForbidden, reason: receiptEmissionBlockReason}
+	return &shieldBlockResult{info: blockInfoFor(blockreason.ResponseReceiptFailed, receiptEmissionFailedLayer), status: http.StatusForbidden, reason: receiptEmissionBlockReason}
 }
 
 func (p *Proxy) confirmShieldIntervention(summary *receipt.ShieldSummary, cfg *config.Config, response shieldResponseContext) *shieldBlockResult {
@@ -4465,7 +5017,7 @@ func (p *Proxy) confirmShieldIntervention(summary *receipt.ShieldSummary, cfg *c
 	}
 	signals := 0
 	if cfg != nil && cfg.AdaptiveEnforcement.Enabled && !isAdaptiveExempt(hostname, cfg.AdaptiveEnforcement.ExemptDomains) {
-		signals = summary.TotalRewrites
+		signals = summary.TotalRewrites - summary.WordingRewrites
 		if signals > browserShieldAdaptiveSignalCap {
 			signals = browserShieldAdaptiveSignalCap
 		}
@@ -4513,7 +5065,7 @@ func (p *Proxy) confirmShieldIntervention(summary *receipt.ShieldSummary, cfg *c
 		Target:         target,
 		RequestID:      requestID,
 		Agent:          actx.Agent(),
-	}, response.shard))
+	}, response.shard), response.requestContext)
 	if err != nil {
 		return p.shieldReceiptBlock(err, transport)
 	}
@@ -4692,6 +5244,13 @@ func (p *Proxy) MetadataSafeDialer() func(ctx context.Context, network, addr str
 			// the submit-profile dial path, instead of a generic 502.
 			var mdErr *mcp.MetadataDialBlockError
 			if errors.As(err, &mdErr) {
+				if len(mdErr.IP) == 0 {
+					// Refused by name, before any lookup.
+					return nil, &ssrfDialBlockError{
+						reason: blockreason.SSRFMetadata,
+						detail: fmt.Sprintf("SSRF blocked: %s is a cloud metadata endpoint", mdErr.Host),
+					}
+				}
 				return nil, newSSRFDialBlockError(ctx, mdErr.Host, mdErr.IP, ssrfDialBlockDetail(mdErr.Host, mdErr.IP))
 			}
 		}
@@ -4968,7 +5527,15 @@ func isLocalInterfaceIP(ip net.IP) (bool, error) {
 	return false, nil
 }
 
-func (p *Proxy) ssrfSafeDialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+type ssrfDialTarget struct {
+	host, port string
+	addrs      []string
+}
+
+// resolveAndValidateDialTarget performs every dial-time destination check
+// without opening a socket. Intercepted CONNECT admission uses this before
+// accepting the client, then the actual upstream dial repeats the checks.
+func (p *Proxy) resolveAndValidateDialTarget(ctx context.Context, addr string) (ssrfDialTarget, error) {
 	currentSc, _ := ctx.Value(ctxKeyAgentScanner).(*scanner.Scanner)
 	if currentSc == nil {
 		currentSc = p.scannerPtr.Load()
@@ -4976,7 +5543,7 @@ func (p *Proxy) ssrfSafeDialContext(ctx context.Context, network, addr string) (
 
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
-		return nil, fmt.Errorf("ssrfSafeDialContext: split addr %q: %w", addr, err)
+		return ssrfDialTarget{}, fmt.Errorf("ssrfSafeDialContext: split addr %q: %w", addr, err)
 	}
 	// Bind the rebind snapshot to this dial's port: a scan-time snapshot only
 	// vouches for the exact host:port it was taken for.
@@ -4993,15 +5560,18 @@ func (p *Proxy) ssrfSafeDialContext(ctx context.Context, network, addr string) (
 			ip = v4
 		}
 		if err := p.blockIfConfiguredMetricsTarget(ctx, host, port, ip); err != nil {
-			return nil, err
+			return ssrfDialTarget{}, err
 		}
 		if err := blockIfNonOverridableSSRFTarget(ctx, host, ip); err != nil {
-			return nil, err
+			return ssrfDialTarget{}, err
 		}
 		if currentSc.IsInternalIP(ip) && !currentSc.IsIPAllowlisted(ip) && !guardGranted {
-			return nil, newSSRFDialBlockError(ctx, host, ip, ssrfDialBlockDetail(host, ip))
+			return ssrfDialTarget{}, newSSRFDialBlockError(ctx, host, ip, ssrfDialBlockDetail(host, ip))
 		}
-		return p.dialer.DialContext(ctx, network, addr)
+		if err := ctx.Err(); err != nil {
+			return ssrfDialTarget{}, err
+		}
+		return ssrfDialTarget{host: host, port: port, addrs: []string{addr}}, nil
 	}
 
 	// Resolve DNS and validate every IP before connecting. Use the scanner's
@@ -5009,28 +5579,28 @@ func (p *Proxy) ssrfSafeDialContext(ctx context.Context, network, addr string) (
 	// scanner check and this dial-time check, preventing TOCTOU drift.
 	ips, err := currentSc.HostResolver().LookupHost(ctx, host)
 	if err != nil {
-		return nil, fmt.Errorf("ssrfSafeDialContext: DNS lookup %q: %w", host, err)
+		return ssrfDialTarget{}, fmt.Errorf("ssrfSafeDialContext: DNS lookup %q: %w", host, err)
 	}
 
 	if len(ips) == 0 {
-		return nil, fmt.Errorf("SSRF blocked: DNS returned no addresses for %s", host)
+		return ssrfDialTarget{}, fmt.Errorf("SSRF blocked: DNS returned no addresses for %s", host)
 	}
 
 	isTrusted := currentSc.IsTrustedDomain(host)
 	for _, ipStr := range ips {
 		ip := net.ParseIP(ipStr)
 		if ip == nil {
-			return nil, fmt.Errorf("SSRF blocked: unparseable IP %q from DNS for %s", ipStr, host)
+			return ssrfDialTarget{}, fmt.Errorf("SSRF blocked: unparseable IP %q from DNS for %s", ipStr, host)
 		}
 		// Normalize IPv4-mapped IPv6 (::ffff:x.x.x.x) to 4-byte form.
 		if v4 := ip.To4(); v4 != nil {
 			ip = v4
 		}
 		if err := p.blockIfConfiguredMetricsTarget(ctx, host, port, ip); err != nil {
-			return nil, err
+			return ssrfDialTarget{}, err
 		}
 		if err := blockIfNonOverridableSSRFTarget(ctx, host, ip); err != nil {
-			return nil, err
+			return ssrfDialTarget{}, err
 		}
 		if currentSc.IsInternalIP(ip) {
 			if isTrusted || currentSc.IsIPAllowlisted(ip) {
@@ -5042,34 +5612,57 @@ func (p *Proxy) ssrfSafeDialContext(ctx context.Context, network, addr string) (
 			if guardGranted && ssrfDialSnapshotContains(ctx, host, ip) {
 				continue
 			}
-			return nil, newSSRFDialBlockError(ctx, host, ip, ssrfDialBlockDetail(host, ip))
+			return ssrfDialTarget{}, newSSRFDialBlockError(ctx, host, ip, ssrfDialBlockDetail(host, ip))
 		}
 	}
 
-	// Every address above passed validation in this call. Try them in resolver
-	// order until one connects, for at most dialfallback.MaxAttempts attempts
-	// and not past the context's deadline; never re-resolve. Each attempt is
-	// also bounded by the dialer's own Timeout.
+	if err := ctx.Err(); err != nil {
+		return ssrfDialTarget{}, err
+	}
 	addrs := make([]string, len(ips))
 	for i, ipStr := range ips {
 		addrs[i] = net.JoinHostPort(ipStr, port)
 	}
-	conn, err := dialfallback.Dial(ctx, addrs, func(ctx context.Context, dialAddr string) (net.Conn, error) {
+	return ssrfDialTarget{host: host, port: port, addrs: addrs}, nil
+}
+
+func (p *Proxy) ssrfSafeDialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	target, err := p.resolveAndValidateDialTarget(ctx, addr)
+	if err != nil {
+		return nil, err
+	}
+	if p.egressProxy.addr != "" {
+		conn, err := p.dialEgressProxy(ctx, network, target.addrs)
+		if err != nil {
+			return nil, &egressProxyError{err}
+		}
+		return conn, nil
+	}
+	ctx = withSSRFDialPort(ctx, target.port)
+	if net.ParseIP(target.host) != nil {
+		return p.dialer.DialContext(ctx, network, addr)
+	}
+	// Every address passed validation in this call. Try them in resolver
+	// order for at most MaxAttempts, without re-resolving or exceeding the
+	// context deadline or the dialer's own Timeout.
+	conn, err := dialfallback.Dial(ctx, target.addrs, func(ctx context.Context, dialAddr string) (net.Conn, error) {
 		return p.dialer.DialContext(ctx, network, dialAddr)
 	})
 	if err != nil {
-		return nil, fmt.Errorf("ssrfSafeDialContext: dial %s: %w", host, err)
+		return nil, fmt.Errorf("ssrfSafeDialContext: dial %s: %w", target.host, err)
 	}
 	return conn, nil
 }
 
 // buildHandler wraps a ServeMux to intercept CONNECT and absolute-URI forward
 // proxy requests before falling through to the mux. Used by Start() and tests.
-func (p *Proxy) buildHandler(mux *http.ServeMux) http.Handler {
+func (p *Proxy) buildHandler(mux http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w = p.eventLookupWriter(w)
 		// Kill switch: deny all requests when active (except exempt endpoints/IPs).
 		if p.ks != nil {
-			if d := p.ks.IsActiveHTTP(r); d.Active {
+			if d := p.forwardKillSwitchDecision(r); d.Active {
+				recordFrontDoorBlock(r)
 				clientIP, requestID := requestMeta(r)
 				p.logger.LogKillSwitchDeny(schemeHTTP, r.URL.Path, d.Source, d.Message, clientIP, requestID)
 				p.metrics.RecordKillSwitchDenial(schemeHTTP, r.URL.Path)
@@ -5105,6 +5698,7 @@ func (p *Proxy) buildHandler(mux *http.ServeMux) http.Handler {
 
 		if r.Method == http.MethodConnect {
 			if !p.cfgPtr.Load().ForwardProxy.Enabled {
+				recordFrontDoorBlock(r)
 				http.Error(w, "CONNECT not supported", http.StatusMethodNotAllowed)
 				return
 			}
@@ -5112,7 +5706,12 @@ func (p *Proxy) buildHandler(mux *http.ServeMux) http.Handler {
 			return
 		}
 		if r.URL.IsAbs() && r.URL.Host != "" {
+			if p.childForwardIdentity == nil && p.isSelfCRLRequest(r) {
+				p.handleTLSCRL(w, r)
+				return
+			}
 			if !p.cfgPtr.Load().ForwardProxy.Enabled {
+				recordFrontDoorBlock(r)
 				http.Error(w, "forward proxy not enabled", http.StatusMethodNotAllowed)
 				return
 			}
@@ -5157,15 +5756,10 @@ func (p *Proxy) buildMux() *http.ServeMux {
 	mux.HandleFunc("/fetch", p.handleFetch)
 	mux.HandleFunc("/ws", p.handleWebSocket)
 	mux.HandleFunc("/health", p.handleHealth)
+	mux.HandleFunc(tlsCRLPath, p.handleTLSCRL)
 	mux.HandleFunc(envelope.WellKnownPath, p.handleEnvelopeDirectory)
-	// Register metrics/stats only when NOT running on a separate port, and
-	// never when the caller suppressed them. An empty metrics_listen means
-	// "serve them here" for an ordinary deployment and "refuse to serve them
-	// at all" for a contained one; see WithMetricsSuppressed.
-	if cfg.MetricsListen == "" && !p.metricsSuppressed {
-		mux.Handle("/metrics", p.metrics.PrometheusHandler())
-		mux.HandleFunc("/stats", p.metrics.StatsHandler())
-	}
+	// Metrics and stats belong exclusively to an explicitly configured dedicated
+	// listener. The agent-facing listener never publishes enforcement counters.
 	// Register kill switch API routes only when the API is NOT running on a
 	// separate port.
 	if p.ksAPI != nil && cfg.KillSwitch.APIListen == "" {
@@ -5220,6 +5814,10 @@ func (p *Proxy) Handler() http.Handler {
 	return p.buildHandler(p.buildMux())
 }
 
+// ErrShutdownIncomplete means a listener failed to drain before shutdown ended.
+// Callers must not seal receipt chains as complete after this error.
+var ErrShutdownIncomplete = httpstream.ErrShutdownIncomplete
+
 // Start starts the fetch proxy HTTP server. It blocks until the context
 // is cancelled or the server encounters a fatal error.
 func (p *Proxy) Start(ctx context.Context) error {
@@ -5262,14 +5860,23 @@ func (p *Proxy) start(ctx context.Context, ln net.Listener) error {
 		writeTimeout = 0
 	}
 
-	listenAddr := cfg.FetchProxy.Listen
-	if ln != nil {
-		listenAddr = ln.Addr().String()
+	if ln == nil {
+		var err error
+		var lc net.ListenConfig
+		ln, err = lc.Listen(ctx, "tcp", cfg.FetchProxy.Listen)
+		if err != nil {
+			return err
+		}
 	}
+	defer func() { _ = ln.Close() }()
+	listenAddr := ln.Addr().String()
+	ln = p.RegisterEgressProxyListener(ln)
+	p.SetTLSCRLBoundAddress(listenAddr)
 
+	mainGate := &httpstream.Gate{}
 	p.server = &http.Server{
 		Addr:    listenAddr,
-		Handler: handler,
+		Handler: mainGate.Wrap(handler),
 		BaseContext: func(_ net.Listener) context.Context {
 			return ctx
 		},
@@ -5283,67 +5890,80 @@ func (p *Proxy) start(ctx context.Context, ln net.Listener) error {
 	// pre-binds ports for fail-fast error reporting. proxy.Start()
 	// only manages the main server lifecycle.
 
-	// Graceful shutdown on context cancellation.
-	// The done channel ensures this goroutine exits if ListenAndServe
-	// fails immediately (e.g., address already in use).
-	done := make(chan struct{})
-	go func() { //nolint:gosec // G118: graceful shutdown after <-ctx.Done(); using ctx as parent would skip the grace period
-		select {
-		case <-ctx.Done():
-			shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			for _, srv := range p.agentServers {
-				if shutErr := srv.Shutdown(shutdownCtx); shutErr != nil {
-					p.logger.LogError(audit.NewResourceLogContext("SHUTDOWN", srv.Addr), shutErr)
-				}
-			}
-			if err := p.server.Shutdown(shutdownCtx); err != nil {
-				p.logger.LogError(audit.NewResourceLogContext("SHUTDOWN", listenAddr), err)
-			}
-			p.Close()
-		case <-done:
-		}
-	}()
-
-	// Warn if listen address exposes metrics/stats to the network.
-	// Skip when metrics_listen is set - metrics are on a separate port - and
-	// when they are suppressed, since then this listener serves neither route
-	// and the warning would name an exposure that does not exist.
-	if cfg.MetricsListen == "" && !p.metricsSuppressed {
-		if host, _, splitErr := net.SplitHostPort(listenAddr); splitErr == nil {
-			ip := net.ParseIP(host)
-			if host == "" || host == "0.0.0.0" || host == "::" || (ip != nil && !ip.IsLoopback()) {
-				p.logger.LogAnomaly(audit.NewResourceLogContext("STARTUP", listenAddr), "",
-					"listen address is not loopback — /metrics and /stats endpoints are exposed to the network",
-					0.5)
-			}
-		}
-	}
-
 	p.logger.LogStartup(listenAddr, cfg.Mode, Version, cfg.Hash())
 
-	var err error
-	if ln != nil {
-		err = p.server.Serve(ln)
-	} else {
-		err = p.server.ListenAndServe()
-	}
-	close(done) // unblock shutdown goroutine if server failed immediately
-	if errors.Is(err, http.ErrServerClosed) {
+	err := serveUntilShutdown(ctx, func() error {
+		return p.server.Serve(ln)
+	}, func() error {
+		shutdownCtx, cancel := httpstream.DrainContext(p.shutdownGraceOrDefault(), p.receiptEmitterPtr.Load().NativeCapacity().Stopped())
+		defer cancel()
+		mainGate.StopHijacks()
+		for _, gs := range p.agentServers {
+			gs.Gate.StopHijacks()
+		}
+		servers := append(slices.Clone(p.agentServers), httpstream.GatedServer{Server: p.server, Gate: mainGate})
+		var shutdownErr error
+		for i, shutErr := range httpstream.DrainServers(shutdownCtx, servers) {
+			if shutErr == nil {
+				continue
+			}
+			addr := servers[i].Server.Addr
+			if i == len(servers)-1 {
+				addr = listenAddr
+			}
+			p.logger.LogError(audit.NewResourceLogContext("SHUTDOWN", addr), shutErr)
+			shutdownErr = errors.Join(shutdownErr, shutErr)
+		}
+		p.Close()
+		return shutdownErr
+	})
+	if errors.Is(err, http.ErrServerClosed) && !errors.Is(err, ErrShutdownIncomplete) {
 		return nil
 	}
 	return err
 }
 
+// serveUntilShutdown runs serve and calls shutdown once ctx is cancelled or
+// serve returns. It returns serve's error only after shutdown has finished.
+// Shutdown failures also return ErrShutdownIncomplete and their cause, so
+// an expired grace period cannot be mistaken for a completed drain.
+//
+// Serve returns ErrServerClosed as soon as Shutdown begins, before in-flight
+// handlers finish, so returning on serve alone would report the server stopped
+// while handlers still run. The runtime seals the transcript root and closes the
+// receipt recorder once start returns, and an early return loses the outcome
+// receipt of every request still being served. A listener error also stops
+// Serve without draining handlers, so the done channel triggers the same drain
+// when serve returns without ctx being cancelled.
+func serveUntilShutdown(ctx context.Context, serve func() error, shutdown func() error) error {
+	return httpstream.ServeUntilShutdown(ctx, serve, shutdown)
+}
+
 // handleFetch processes URL fetch requests.
 func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
+	activity := beginDecision(r.Context(), TransportFetch)
+	defer activity.finishResponse(w.Header())
+	r = p.withReceiptEvidence(r)
+	// Registered first so it runs last; see responseExposureHolds.
+	exposureHolds := &responseExposureHolds{}
+	defer exposureHolds.finish()
 	start := time.Now()
 
 	clientIP, requestID := requestMeta(r)
 
 	// Pre-generate a single ActionID for correlation between envelope and receipt.
 	actionID := receipt.NewActionID()
-	selectedReceiptShard := p.admitReceiptShard()
+	selectedReceiptShard, admissionErr := p.reserveReceiptAdmission()
+	if admissionErr != nil {
+		refuseReceiptAdmission(w, admissionErr, activity)
+		return
+	}
+	defer selectedReceiptShard.ReleaseNativeAdmission()
+	requestCtx, stopNativeRequest := p.nativeRequestContext(r.Context(), w, selectedReceiptShard)
+	defer stopNativeRequest()
+	warnCtx, finishWarnings := p.receiptWarningContext(requestCtx, selectedReceiptShard)
+	defer finishWarnings()
+	r = r.WithContext(context.WithValue(warnCtx, ctxKeyReceiptShard, selectedReceiptShard))
 
 	// Resolve per-agent config and scanner from a single registry snapshot.
 	// This prevents TOCTOU races during hot-reload where knownProfiles()
@@ -5357,22 +5977,42 @@ func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 	if agent == "" {
 		agent = agentAnonymous
 	}
+	// Count the representation sent by the refusal projection, including
+	// partial writes, rather than the detector body it may discard.
+	delivery := &responseDeliveryWriter{ResponseWriter: w}
+	w = p.withAdaptiveRefusal(delivery, adaptiveRefusalOptions{config: cfg, agent: agent, clientIP: clientIP, auth: id.Auth, host: func() string { return refusalTargetHost(r) }, transport: TransportFetch, activity: activity})
 	// Carry the provenance grade on the request from the moment identity is
 	// resolved. Every audit context below derives from r.Context(), so setting
 	// it only at fetch time would report "unknown" for each event on the way.
-	r = r.WithContext(context.WithValue(r.Context(), ctxKeyAgentAuth, string(id.Auth)))
-	emitFetchReceipt := func(opts receipt.EmitOpts) {
+	r = r.WithContext(withResolvedAgent(r.Context(), id, resolved))
+	refusalBoundary := boundaryUpstreamSend
+	var fetchAttempted bool
+	emitFetchReceipt := func(opts receipt.EmitOpts) string {
+		activity.observeRefusal(opts.Verdict)
+		if p.v3ReceiptsEnabled() && opts.Verdict == config.ActionBlock {
+			if fetchAttempted {
+				opts.ActionID = ""
+			}
+			id := p.refuseEffect(r.Context(), cfg, opts, refusalBoundary)
+			if opts.Layer != blockLayerReceiptEmission {
+				blockreason.SetRecordedReceipt(w.Header(), id)
+			}
+			return id
+		}
 		opts = withReceiptShard(opts, selectedReceiptShard)
 		opts = withReceiptConfig(opts, cfg)
 		if e := p.receiptEmitterPtr.Load(); e != nil && p.emitReceiptWithEmitter(opts, e) == nil {
 			if opts.Verdict == config.ActionBlock {
 				blockreason.SetRecordedReceipt(w.Header(), opts.ActionID)
 			}
+			return opts.ActionID
 		}
+		return ""
 	}
 	if err := p.verifyInboundEnvelope(r, cfg); err != nil {
 		pattern := inboundEnvelopeFailurePattern(err)
 		p.recordDecision(config.ActionBlock, blockLayerMediationEnvelope, pattern, TransportFetch, requestID)
+		logEarlyRefusal(r.Context(), p.logger, earlyRefusal{layer: blockLayerMediationEnvelope, reason: pattern, clientIP: clientIP, requestID: requestID, agent: agent})
 		emitFetchReceipt(receipt.EmitOpts{
 			ActionID:  actionID,
 			Verdict:   config.ActionBlock,
@@ -5411,6 +6051,7 @@ func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 	r, correlation := attachRequestCorrelation(r, cfg, sc)
 	if !scOK {
 		p.recordDecision(config.ActionBlock, scannerLabelUnavailable, scannerPatternUnavailable, TransportFetch, requestID)
+		logEarlyRefusal(r.Context(), p.logger, earlyRefusal{layer: scannerLabelUnavailable, reason: scannerPatternUnavailable, detail: audit.BlockDetail{Class: audit.BlockClassInfrastructureError}, clientIP: clientIP, requestID: requestID, agent: agent})
 		emitFetchReceipt(receipt.EmitOpts{
 			ActionID:  receipt.NewActionID(),
 			Verdict:   config.ActionBlock,
@@ -5487,8 +6128,21 @@ func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 	})
 	scanCtx = scanner.WithOAuthAuthorizationMethod(scanCtx, http.MethodGet)
 	r = r.WithContext(scanCtx)
+	evidence := p.newHTTPEgress(r.Context(), cfg, sc, parsed, egressevidence.TransportFetch)
+	defer evidence.close()
+	urlCheck := p.metrics.BeginEgressCheck()
 	result := sc.Scan(scanCtx, targetURL)
-	if err := p.recordCredentialAudienceAllows(cfg, actx, result.CredentialAudienceAllows, TransportFetch, http.MethodGet, targetURL, requestID, agent, selectedReceiptShard); err != nil {
+	urlCheckStatus := egressobserve.URL(result)
+	urlCheck.Finish(urlCheckStatus)
+	evidence.checkURL(urlCheckStatus)
+	if evidence != nil {
+		evidence.sentURLResult(httpTarget, sc, targetURL, withoutFragment(targetURL), result, urlResultBlocks(cfg, sc, targetURL, result))
+	}
+	p.metrics.RecordURLDecisions(TransportFetch, result.Decisions)
+	if err := p.recordCredentialAudienceAllows(cfg, actx, result.CredentialAudienceAllows, TransportFetch, http.MethodGet, targetURL, requestID, agent, withReceiptCredentialContext(selectedReceiptShard, r.Context())); err != nil {
+		if refuseReceiptCapacity(w, err, activity) {
+			return
+		}
 		blockedErr := newCredentialAudienceReceiptBlockedRequest(err)
 		p.logger.LogBlocked(actx, blockedErr.layer, blockedErr.detail)
 		p.metrics.RecordBlocked(parsed.Hostname(), blockedErr.layer, time.Since(start), agentLabel)
@@ -5500,6 +6154,14 @@ func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 				Blocked:     true,
 				BlockReason: blockedErr.reason,
 			})
+		return
+	}
+	// Return before replay capture and session scoring. A canceled URL
+	// admission is not a block, and scoring it would raise the threat
+	// score for a request that is never forwarded.
+	if clientCanceledContextRefusal(r.Context(), result) {
+		logRequestCanceled(log, actx, result.Reason)
+		writeClientCanceledFetch(w, displayURL, agent)
 		return
 	}
 
@@ -5551,8 +6213,8 @@ func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 	// each enforcement point (not the snapshot in sr.Level) so mid-request CEE
 	// or response-scan escalations are reflected immediately. Also used to call
 	// RecordClean at the end when no finding was detected.
-	var fetchRec session.Recorder
-	if sm := p.sessionMgrPtr.Load(); sm != nil {
+	fetchRec := p.taintRecorder
+	if sm := p.sessionMgrPtr.Load(); fetchRec == nil && sm != nil {
 		sess := sm.GetOrCreate(responseTaintSessionKey(cfg, agent, clientIP, id.Auth))
 		if sess == nil {
 			log.LogBlocked(actx, sessionCapacityLayer, session.ErrCapacity.Error())
@@ -5568,7 +6230,7 @@ func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 		}
 		fetchRec = sess
 	}
-	fetchTaint := evaluateHTTPTaint(cfg, fetchRec, http.MethodGet, parsed)
+	fetchTaint := evaluateHTTPTaint(cfg, fetchRec, http.MethodGet, parsed, false)
 
 	// Airlock check: drain tier blocks all traffic including fetch. Admission
 	// reads the same CEE-safe session the writer raised, and carries that key
@@ -5615,9 +6277,8 @@ func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 
 	if !result.Allowed {
 		if urlBlocked {
-			log.LogBlockedDetail(actx, result.Scanner, result.Reason, auditDetailFromResult(result))
 			p.recordDecision(config.ActionBlock, result.Scanner, result.Reason, "fetch", requestID)
-			emitFetchReceipt(receipt.EmitOpts{
+			recordedID := emitFetchReceipt(receipt.EmitOpts{
 				ActionID:            actionID,
 				Verdict:             config.ActionBlock,
 				Layer:               result.Scanner,
@@ -5637,6 +6298,7 @@ func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 				TaintDecisionReason: fetchTaint.Result.Reason,
 				TaskOverrideApplied: fetchTaint.TaskOverrideApplied,
 			})
+			log.LogBlockedDetail(actx.WithDecisionEvidence(recordedID, cfg.CanonicalPolicyHash()), result.Scanner, result.Reason, auditDetailFromResult(result))
 			p.metrics.RecordBlocked(parsed.Hostname(), result.Scanner, time.Since(start), agentLabel)
 			status := http.StatusForbidden
 			if result.Scanner == scanner.ScannerRateLimit {
@@ -5676,9 +6338,8 @@ func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 			recordAdaptiveUpgrade(log, p.metrics, adaptiveUpgrade{SessionKey: sessionKey, Level: session.EscalationLabel(sr.Level), FromAction: baseAction, ToAction: effectiveAction, Scanner: result.Scanner, ClientIP: clientIP, RequestID: requestID})
 			adaptiveDetail := fmt.Sprintf("%s (escalated by %s level=%s auto_recover_at=%s hint=%s)", result.Reason, adaptiveEnforcementLayer, session.EscalationLabel(sr.Level), sr.AutoRecoverAt.Format(time.RFC3339), adaptiveRecoverHint)
 			responseDetail := decide.AdaptiveBlockMessage(result.Scanner)
-			log.LogBlockedDetail(actx, adaptiveEnforcementLayer, adaptiveDetail+"; "+adaptiveAuditDetail(sr.recorder, cfg, adaptiveScopeForHost(parsed.Hostname()), result.Scanner), auditDetailFromResult(result))
 			p.metrics.RecordBlocked(parsed.Hostname(), result.Scanner, time.Since(start), agentLabel)
-			emitFetchReceipt(receipt.EmitOpts{
+			recordedID := emitFetchReceipt(receipt.EmitOpts{
 				ActionID:            receipt.NewActionID(),
 				Verdict:             config.ActionBlock,
 				Layer:               adaptiveEnforcementLayer,
@@ -5698,6 +6359,7 @@ func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 				TaintDecisionReason: fetchTaint.Result.Reason,
 				TaskOverrideApplied: fetchTaint.TaskOverrideApplied,
 			})
+			log.LogBlockedDetail(actx.WithDecisionEvidence(recordedID, cfg.CanonicalPolicyHash()), adaptiveEnforcementLayer, adaptiveDetail+"; "+adaptiveAuditDetail(sr.recorder, cfg, adaptiveScopeForHost(parsed.Hostname()), result.Scanner), auditDetailFromResult(result))
 			escalatedStatus := http.StatusForbidden
 			if result.Scanner == scanner.ScannerRateLimit {
 				escalatedStatus = http.StatusTooManyRequests
@@ -5725,6 +6387,8 @@ func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 		if sr.capacityDenied {
 			log.LogBlocked(actx, sessionCapacityLayer, sr.Detail)
 			p.metrics.RecordBlocked(parsed.Hostname(), sessionCapacityLayer, time.Since(start), agentLabel)
+		} else {
+			logSessionProfilingRefusal(r.Context(), p.logger, earlyRefusal{reason: sr.Detail, clientIP: clientIP, requestID: requestID, agent: agent})
 		}
 		emitFetchReceipt(receipt.EmitOpts{
 			ActionID:            receipt.NewActionID(),
@@ -5803,8 +6467,33 @@ func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 	headerBlocked, headerHadFinding, headerReason, headerReceiptErr := p.evalHeaderDLP(r.Context(), headerDLPParams{
 		headers: r.Header, cfg: cfg, sc: sc, logger: log, actx: actx,
 		hostname: parsed.Hostname(), target: displayURL, metricAgent: agentLabel, start: start,
+		egress: evidence,
 	})
+	if errors.Is(headerReceiptErr, scanner.ErrTextDLPIncomplete) {
+		if requestClientCanceled(r.Context()) {
+			logRequestCanceled(log, actx, headerReceiptErr.Error())
+			writeClientCanceledFetch(w, displayURL, agent)
+			return
+		}
+		reason := "request scan failed: " + headerReceiptErr.Error()
+		log.LogBlockedDetail(actx, scanner.ScannerContext, headerReceiptErr.Error(), headerScanErrorDetail(headerReceiptErr))
+		p.metrics.RecordBlocked(parsed.Hostname(), scanner.ScannerContext, time.Since(start), agentLabel)
+		emitFetchReceipt(receipt.EmitOpts{
+			ActionID: receipt.NewActionID(), Verdict: config.ActionBlock,
+			Layer: scanner.ScannerContext, Pattern: reason, Transport: TransportFetch,
+			Method: http.MethodGet, Target: displayURL, RequestID: requestID, Agent: agent,
+		})
+		writeBlockedJSON(w,
+			blockInfoFor(blockreason.ParseError, scanner.ScannerContext).WithRequestID(requestID),
+			http.StatusServiceUnavailable, FetchResponse{
+				URL: displayURL, Agent: agent, Blocked: true, BlockReason: reason,
+			})
+		return
+	}
 	if headerReceiptErr != nil {
+		if refuseReceiptCapacity(w, headerReceiptErr, activity) {
+			return
+		}
 		blockedErr := newCredentialAudienceReceiptBlockedRequest(headerReceiptErr)
 		log.LogBlocked(actx, blockedErr.layer, blockedErr.detail)
 		p.metrics.RecordBlocked(parsed.Hostname(), blockedErr.layer, time.Since(start), agentLabel)
@@ -5999,6 +6688,7 @@ func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 	})
 	if admission.Active {
 		ceeRes := admission.Result
+		evidence.session(admission, "")
 		sessionKey := ceeSessionKey(cfg, agent, clientIP, id.Auth)
 
 		// Capture observer: record CEE verdict for policy replay.
@@ -6039,6 +6729,7 @@ func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 			ceeRec, ceeBlockAll = ceeRecordSignalsAndBlockAll(ceeSignalParams{
 				Result: ceeRes, Sessions: sm, SessionKey: sessionKey,
 				AdaptiveCfg: &admission.AdaptiveConfig, Logger: log, Metrics: p.metrics,
+				Scope:    adaptiveScopeForHost(parsed.Hostname()),
 				ClientIP: clientIP, RequestID: requestID,
 			})
 		}
@@ -6097,7 +6788,7 @@ func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 					FetchResponse{URL: displayURL, Agent: agent, Blocked: true, BlockReason: session.ErrCapacity.Error(), Layer: sessionCapacityLayer})
 				return
 			}
-			level := recEscalationLevel(ceeRec)
+			_, level := adaptiveBlockState(ceeRec, adaptiveScopeForHost(parsed.Hostname()))
 			recordAdaptiveUpgrade(log, p.metrics, adaptiveUpgrade{SessionKey: sessionKey, Level: session.EscalationLabel(level), FromAction: "", ToAction: config.ActionBlock, Scanner: adaptiveSessionDeny, ClientIP: clientIP, RequestID: requestID})
 			emitFetchReceipt(receipt.EmitOpts{
 				ActionID:            receipt.NewActionID(),
@@ -6138,9 +6829,11 @@ func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 	// headers; the agent's inbound /fetch control-plane headers (Content-Type,
 	// X-HTTP-Method-Override) never reach the upstream, so they must not drive
 	// request_policy matching. Leave Headers/ContentType unset.
+	policyObserved := new(atomic.Bool)
 	if rpRes := p.applyRequestPolicy(requestPolicyInput{
 		Host:      parsed.Hostname(),
 		Method:    http.MethodGet,
+		Config:    cfg,
 		Path:      parsed.EscapedPath(),
 		Query:     parsed.RawQuery,
 		BodyRead:  true,
@@ -6161,6 +6854,8 @@ func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 			BlockReason: "blocked by request policy: " + rpRes.Reason,
 		})
 		return
+	} else if rpRes.Observed {
+		policyObserved.Store(true)
 	}
 
 	killSwitchActive := false
@@ -6263,6 +6958,9 @@ func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 	ctx = context.WithValue(ctx, ctxKeyAgentScanner, sc)
 	ctx = context.WithValue(ctx, ctxKeyAgentContractLoader, snapshotContractLoader)
 	ctx = context.WithValue(ctx, ctxKeyRedirectTransport, TransportFetch)
+	redirectExempt := new(atomic.Bool)
+	ctx = context.WithValue(ctx, ctxKeyRedirectNoCleanCredit, redirectExempt)
+	ctx = context.WithValue(ctx, ctxKeyRequestPolicyObserved, policyObserved)
 	ctx = context.WithValue(ctx, ctxKeyReceiptShard, selectedReceiptShard)
 	ctx = context.WithValue(ctx, ctxKeyRedirectSessionRecorder, fetchRec)
 	if fetchAirlockSess != nil {
@@ -6345,6 +7043,12 @@ func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 	// CONNECT / WebSocket / MCP). Every field here is request-side, so the
 	// pre-egress receipt is identical to the terminal one below; the terminal
 	// emit is skipped when require_receipts is on to avoid a duplicate.
+	if evidence != nil && evidence.failed {
+		log.LogBlocked(actx, blockLayerReceiptEmission, receiptEmissionBlockReason)
+		p.metrics.RecordBlocked(parsed.Hostname(), blockLayerReceiptEmission, time.Since(start), agentLabel)
+		writeBlockedJSON(w, blockInfoFor(blockreason.ReceiptEmissionFailed, blockLayerReceiptEmission).WithRequestID(requestID), http.StatusForbidden, FetchResponse{URL: displayURL, Agent: agent, Blocked: true, BlockReason: receiptEmissionBlockReason})
+		return
+	}
 	fetchAllowReceipt := withReceiptShard(receipt.EmitOpts{
 		ActionID:            actionID,
 		Verdict:             fetchReceiptVerdict,
@@ -6368,7 +7072,7 @@ func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 	if fetchGate.HasContractContext() {
 		fetchAllowReceipt = withContractReceipt(fetchGate, fetchAllowReceipt)
 	}
-	if cfg.FlightRecorder.RequireReceipts {
+	if p.legacyReceiptsRequired(cfg) {
 		if rcptErr := p.emitRequiredReceipt(withReceiptConfig(fetchAllowReceipt, cfg)); rcptErr != nil {
 			blockedErr := newReceiptEmissionBlockedRequest(rcptErr)
 			log.LogBlocked(actx, blockedErr.layer, blockedErr.detail)
@@ -6386,15 +7090,61 @@ func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 		blockreason.SetRecordedReceipt(w.Header(), fetchAllowReceipt.ActionID)
 	}
 	outcomeStatus := "unknown"
-	outcomeBytes := int64(-1)
 	outcomeReason := "incomplete"
+	// Count decoded source bytes before shield rewriting or text extraction.
+	// -1 signs bytes=unknown on paths that end before the body is read.
+	capturedBytes := int64(-1)
 	defer func() {
-		p.emitOutcomeReceipt(cfg, fetchAllowReceipt, outcomeStatus, outcomeBytes, outcomeReason)
+		aborted := recover()
+		// A policy denial describes withheld upstream content, even if its
+		// diagnostic response could not be delivered. Other failures are
+		// observations, not claims of retrospective prevention.
+		verdict := config.ActionAllow
+		if delivery.Header().Get(blockreason.HeaderReason) != "" {
+			verdict = config.ActionBlock
+		} else if outcomeReason != "complete" && outcomeReason != httpstream.Cancelled {
+			verdict = config.ActionWarn
+		}
+		var flushErr error
+		if aborted == nil && (p.legacyReceiptsRequired(cfg) || selectedReceiptShard.NativeLease != nil) {
+			flushErr = flushResponseBeforeOutcome(w, r, cfg)
+			if flushErr != nil && outcomeReasonClaimsDelivery(outcomeReason, verdict) {
+				delivery.err = flushErr
+			}
+			// The response is flushed, so only receipt work is left.
+			httpstream.BeginReceiptTail(r.Context())
+		}
+		if delivery.err != nil && outcomeReasonClaimsDelivery(outcomeReason, verdict) {
+			verdict = config.ActionWarn
+			outcomeReason = "delivery_error"
+		}
+		opts := fetchAllowReceipt
+		opts.Verdict = verdict
+		// bytes= keeps its existing meaning, the upstream body size. The size
+		// written to the client is a separate key so receipt consumers that
+		// read bytes= see the same unit before and after this field existed.
+		pattern := receiptOutcomePattern(outcomeStatus, capturedBytes, outcomeReason) + " delivered_bytes=" + strconv.FormatInt(delivery.bytes, 10)
+		p.emitOutcomeReceiptWithPattern(cfg, opts, pattern)
+		if aborted != nil {
+			panic(aborted)
+		}
+		_ = httpstream.Abort(r.Context(), flushErr)
 	}()
 
 	responseencoding.RequestIdentity(req.Header)
-	resp, err := p.client.Do(req) //nolint:gosec // G704: URL validated by scanner pipeline before reaching here
+	fetchAttempted = true
+	req, fetchReceipt := p.startFetchReceiptEffects(req, cfg, fetchAllowReceipt)
+	resp, err := evidence.do(p.client, req)
+	deliveredFrom := fetchAllowReceipt
+	if fetchReceipt != nil {
+		deliveredFrom = fetchReceipt.opts
+	}
 	if err != nil {
+		if refuseReceiptCapacity(w, err, activity) {
+			outcomeStatus = strconv.Itoa(http.StatusServiceUnavailable)
+			outcomeReason = nativeCapacityStopReason
+			return
+		}
 		var ssrfErr *ssrfDialBlockError
 		if errors.As(err, &ssrfErr) {
 			log.LogBlocked(actx, scanner.ScannerSSRF, ssrfErr.logDetail())
@@ -6433,7 +7183,7 @@ func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 		}
 		// Detect fail-closed blocks from CheckRedirect and report them as blocked.
 		if blockedErr, ok := blockedRequestErrorFrom(err); ok {
-			log.LogBlocked(actx, blockedErr.layer, blockedErr.detail)
+			blockedErr.logAudit(log, actx)
 			p.metrics.RecordBlocked(parsed.Hostname(), blockedErr.layer, time.Since(start), agentLabel)
 			redirectTaint := fetchTaint
 			if blockedErr.taint != nil {
@@ -6445,14 +7195,13 @@ func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 				Blocked:     true,
 				BlockReason: blockedErr.reason,
 			}
-			// Open-redirect hint: fires on any fail-closed redirect
-			// block regardless of which scanner layer owned the
-			// decision. Detect via the reason-string prefix rather
-			// than the layer label, because the layer now carries
-			// the scanner provenance (ssrf / dlp / blocklist / …)
-			// rather than a generic "redirect" bucket.
-			if strings.HasPrefix(blockedErr.reason, "redirect blocked:") && cfg.ExplainBlocksEnabled() {
-				resp.Hint = "Request was redirected to a different origin. Cross-origin redirects are blocked to prevent open redirect attacks."
+			if cfg.ExplainBlocksEnabled() {
+				resp.Hint = redirectBlockHint(blockedErr)
+			}
+			if blockedErr.hint != "" {
+				w.Header().Set("X-Pipelock-Hint", blockedErr.hint)
+				resp.BlockReason += "; " + blockedErr.hint
+				resp.Hint = blockedErr.hint
 			}
 			emitFetchReceipt(receipt.EmitOpts{
 				ActionID:            actionID,
@@ -6481,17 +7230,30 @@ func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 			outcomeReason = blockedErr.layer
 			return
 		}
-		log.LogError(actx, err)
+		logRequestFailure(r.Context(), log, actx, err)
+		if requestClientCanceled(r.Context()) {
+			if !p.legacyReceiptsRequired(cfg) && !p.v3ReceiptsEnabled() {
+				emitFetchReceipt(fetchAllowReceipt)
+			}
+			writeClientCanceledFetch(w, displayURL, agent)
+			outcomeStatus = strconv.Itoa(http.StatusServiceUnavailable)
+			outcomeReason = httpstream.Cancelled
+			return
+		}
+		if fetchReceipt != nil && fetchReceipt.admissionID != "" {
+			blockreason.SetRecordedReceipt(w.Header(), fetchReceipt.admissionID)
+		}
 		writeJSON(w, http.StatusBadGateway, FetchResponse{
 			URL:   displayURL,
 			Agent: agent,
-			Error: fmt.Sprintf("fetch failed: %v", err),
+			Error: egressDialErrorMessage(err, fmt.Sprintf("fetch failed: %v", err)),
 		})
 		outcomeStatus = strconv.Itoa(http.StatusBadGateway)
 		outcomeReason = "fetch_failed"
 		return
 	}
-	defer safeClose(resp.Body, "resp.Body", p.logger)
+	refusalBoundary = boundaryDownstreamDelivery
+	defer func() { safeClose(resp.Body, "resp.Body", p.logger) }()
 
 	// Decode supported single-layer encodings before the existing decoded-body
 	// size limit and scanners. Unsupported, stacked, and malformed encodings
@@ -6525,9 +7287,10 @@ func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 
 	var responseFindingKinds []session.HostileFindingKind
 	responseTaintType := responseTaintContentType(resp.Header)
-	defer func() {
-		observeHTTPResponseFindings(fetchRec, cfg, resp.Request.URL.String(), responseTaintType, "fetch_response", responseFindingKinds)
-	}()
+	observeResponseFindings, releaseResponseExposure := httpResponseFindingObserver(fetchRec, cfg, resp.Request.URL.String(), responseTaintType, "fetch_response")
+	observeResponseFindings(nil)
+	exposureHolds.add(releaseResponseExposure)
+	defer func() { observeResponseFindings(responseFindingKinds) }()
 
 	// Limit response body size: use the tighter of max_response_mb and the
 	// remaining per-agent byte budget, so oversized responses are blocked
@@ -6538,9 +7301,35 @@ func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 	if remaining >= 0 && remaining < maxBytes {
 		maxBytes = remaining
 	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1)) // +1 to detect truncation
+	var memory responseLease
+	defer memory.release()
+	body, err := p.sizeExemptScanBudget.readResponse(r.Context(), resp, maxBytes, cfg, &memory)
+	if errors.Is(err, errResponseMemory) {
+		log.LogBlocked(actx, responseMemoryLayer, responseMemoryReason)
+		p.metrics.RecordBlocked(parsed.Hostname(), responseMemoryLayer, time.Since(start), agentLabel)
+		emitFetchReceipt(receipt.EmitOpts{ActionID: actionID, Verdict: config.ActionBlock, Layer: responseMemoryLayer, Pattern: responseMemoryReason, Transport: "fetch", Method: r.Method, Target: displayURL, RequestID: requestID, Agent: agent})
+		info := responseMemoryInfo(r.Method).WithRequestID(requestID)
+		writeBlockedJSON(w, info, http.StatusServiceUnavailable, FetchResponse{URL: displayURL, Agent: agent, Blocked: true, BlockReason: responseMemoryReason})
+		outcomeStatus = strconv.Itoa(http.StatusServiceUnavailable)
+		outcomeReason = responseMemoryLayer
+		return
+	}
+	capturedBytes = int64(len(body))
 	if err != nil {
-		log.LogError(actx, err)
+		logRequestFailure(r.Context(), log, actx, err)
+		if requestClientCanceled(r.Context()) {
+			if !p.legacyReceiptsRequired(cfg) && !p.v3ReceiptsEnabled() {
+				emitFetchReceipt(fetchAllowReceipt)
+			}
+			writeClientCanceledFetch(w, displayURL, agent)
+			outcomeStatus = strconv.Itoa(resp.StatusCode)
+			capturedBytes = -1
+			outcomeReason = httpstream.Cancelled
+			return
+		}
+		if fetchReceipt != nil && fetchReceipt.admissionID != "" {
+			blockreason.SetRecordedReceipt(w.Header(), fetchReceipt.admissionID)
+		}
 		writeJSON(w, http.StatusBadGateway, FetchResponse{
 			URL:   displayURL,
 			Agent: agent,
@@ -6606,7 +7395,7 @@ func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 				BlockReason: reason,
 			})
 		outcomeStatus = strconv.Itoa(http.StatusTooManyRequests)
-		outcomeBytes = int64(len(body))
+
 		outcomeReason = "budget"
 		return
 	}
@@ -6627,12 +7416,11 @@ func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 	// Use the final response origin (after redirects), not the original request
 	// URL. An exempt origin that 302s to a non-exempt host must still be shielded.
 	shieldHost := resp.Request.URL.Hostname()
-	shieldBodyBytes := int64(len(body))
 	shieldBlocked := p.blockShieldPartialResponse(resp, body, shieldHost, cfg, actx)
 	var shieldSummary *receipt.ShieldSummary
 	svgShielded := false
 	if shieldBlocked == nil {
-		body, shieldSummary, svgShielded, shieldBlocked = p.applyShieldResponse(body, contentType, resp.Header, cfg, shieldResponseContext{scanOriginal: scanOriginal, hostname: shieldHost, actx: actx, clientIP: clientIP, requestID: requestID, transport: TransportFetch, parentActionID: actionID, shard: selectedReceiptShard})
+		body, shieldSummary, svgShielded, shieldBlocked = p.applyShieldResponse(body, contentType, resp.Header, cfg, shieldResponseContext{status: resp.StatusCode, requestContext: r.Context(), scanOriginal: scanOriginal, hostname: shieldHost, actx: actx, clientIP: clientIP, requestID: requestID, transport: TransportFetch, parentActionID: actionID, shard: selectedReceiptShard})
 	}
 	if shieldBlocked != nil {
 		reason := shieldBlocked.reason
@@ -6655,7 +7443,7 @@ func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 				BlockReason: reason,
 			})
 		outcomeStatus = strconv.Itoa(shieldBlocked.status)
-		outcomeBytes = shieldBodyBytes
+
 		outcomeReason = shieldBlocked.info.Layer
 		return
 	}
@@ -6694,18 +7482,21 @@ func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 				BlockReason: mediaVerdict.BlockReason,
 			})
 		outcomeStatus = strconv.Itoa(http.StatusForbidden)
-		outcomeBytes = int64(len(body))
+
 		outcomeReason = "media_policy"
 		return
 	}
 	if mediaVerdict.Relabeled != "" || (mediaVerdict.StripResult != nil && mediaVerdict.StripResult.Changed()) {
+		evidence := mediaRewriteReceipt(withReceiptShard(receipt.EmitOpts{ParentActionID: actionID, Transport: TransportFetch, Method: http.MethodGet, Target: displayURL, RequestID: requestID, Agent: agent}, selectedReceiptShard))
 		if cfg.FlightRecorder.RequireReceipts {
-			if err := p.confirmResponseDecision(cfg, mediaRewriteReceipt(withReceiptShard(receipt.EmitOpts{ParentActionID: actionID, Transport: TransportFetch, Method: http.MethodGet, Target: displayURL, RequestID: requestID, Agent: agent}, selectedReceiptShard))); err != nil {
+			if err := p.confirmResponseDecision(cfg, evidence, r.Context()); err != nil {
 				p.recordRequiredReceiptBlock(err, TransportFetch)
-				writeBlockedJSON(w, blockInfoFor(blockreason.ReceiptEmissionFailed, receiptEmissionFailedLayer).WithRequestID(requestID), http.StatusForbidden, FetchResponse{URL: displayURL, Agent: agent, Blocked: true, BlockReason: receiptEmissionBlockReason})
-				outcomeStatus, outcomeBytes, outcomeReason = strconv.Itoa(http.StatusForbidden), 0, receiptEmissionFailedLayer
+				writeBlockedJSON(w, blockInfoFor(blockreason.ResponseReceiptFailed, receiptEmissionFailedLayer).WithRequestID(requestID), http.StatusForbidden, FetchResponse{URL: displayURL, Agent: agent, Blocked: true, BlockReason: receiptEmissionBlockReason})
+				outcomeStatus, outcomeReason = strconv.Itoa(http.StatusForbidden), receiptEmissionFailedLayer
 				return
 			}
+		} else {
+			collectReceiptResponseEvidence(evidence, []context.Context{r.Context()})
 		}
 	}
 	applyRelabeledContentType(resp.Header, mediaVerdict)
@@ -6716,7 +7507,7 @@ func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 	if mediaVerdict.StripResult != nil && mediaVerdict.StripResult.Changed() {
 		body = mediaVerdict.Body
 	}
-	surface := deriveFetchResponse(body, contentType, resp.Request.URL)
+	surface := deriveFetchResponse(r.Context(), body, contentType, resp.Request.URL)
 	content, title := surface.content, surface.title
 	if surface.extractionErr != nil {
 		log.LogAnomaly(actx, "", fmt.Sprintf("readability extraction failed: %v", surface.extractionErr), 0.3)
@@ -6752,6 +7543,7 @@ func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 	// concatenated fragments), so strip cannot function here.
 	if hiddenInjectionFound && !surface.readabilityOK {
 		responseFindingKinds = session.MergeFindingKinds(responseFindingKinds, responseScanFindingKinds(*hiddenScanResult))
+		observeResponseFindings(responseFindingKinds)
 		// Preserve scoring and named audit/receipt evidence when readability
 		// cannot produce a deliverable representation. Discard strip output:
 		// hidden-fragment offsets do not address the full HTML.
@@ -6801,7 +7593,7 @@ func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 			http.StatusForbidden,
 			FetchResponse{URL: displayURL, Agent: agent, Blocked: true, BlockReason: reason})
 		outcomeStatus = strconv.Itoa(http.StatusForbidden)
-		outcomeBytes = int64(len(body))
+
 		outcomeReason = responseScanLayer
 		return
 	}
@@ -6816,6 +7608,7 @@ func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 		recordObservedCoreResponseMatches(p.metrics, log, actx, scanResult.ObservedCoreMatches, TransportFetch)
 		if !scanResult.Clean && !scanResult.Failed() {
 			responseFindingKinds = session.MergeFindingKinds(responseFindingKinds, responseScanFindingKinds(scanResult))
+			observeResponseFindings(responseFindingKinds)
 		}
 
 		// Capture observer: record response scan verdict for policy replay.
@@ -6831,6 +7624,7 @@ func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 			// as a warn/allow verdict.
 			respAction = config.ActionBlock
 		}
+		respAction = responseCaptureAction(scanResult, respAction)
 		p.captureObs.ObserveResponseVerdict(r.Context(), &capture.ResponseVerdictRecord{
 			Subsurface:        "response_fetch",
 			Transport:         "fetch",
@@ -6843,10 +7637,10 @@ func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 			ActionClass:       captureHTTPActionClass(http.MethodGet),
 			Request:           capture.CaptureRequest{Method: r.Method, URL: displayURL},
 			TransformKind:     capture.TransformReadability,
-			RawFindings:       responseMatchesToFindings(scanResult.Matches, respAction),
-			EffectiveFindings: responseMatchesToFindings(scanResult.Matches, respAction),
+			RawFindings:       responseCaptureFindings(scanResult, respAction),
+			EffectiveFindings: responseCaptureFindings(scanResult, respAction),
 			EffectiveAction:   respAction,
-			Outcome:           captureOutcome(respAction, scanResult.Clean),
+			Outcome:           captureOutcome(respAction, scanResult.Clean && len(scanResult.WarnedMatches) == 0),
 		})
 
 		// Use live escalation level so mid-request CEE escalations are reflected.
@@ -6885,7 +7679,7 @@ func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 			}
 			p.metrics.RecordBlocked(parsed.Hostname(), outcomeLayer, time.Since(start), agentLabel)
 			outcomeStatus = strconv.Itoa(outcomeCode)
-			outcomeBytes = int64(len(body))
+
 			outcomeReason = outcomeLayer
 			return
 		}
@@ -6895,9 +7689,12 @@ func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 	// Deferred RecordClean: apply score decay only when no finding was detected
 	// during the entire fetch lifecycle (URL, header DLP, CEE, response scan).
 	// This ensures warn/near-miss findings do not inadvertently decay score.
-	if fetchRec != nil && cfg.AdaptiveEnforcement.Enabled && !hasFinding {
+	// Neutral URL results (including capacity and infrastructure warnings) neither
+	// raise the score nor earn clean credit, even when the response is benign.
+	if fetchRec != nil && cfg.AdaptiveEnforcement.Enabled && !hasFinding && !result.IsAdaptiveNeutral() && !redirectExempt.Load() && !policyObserved.Load() {
 		fetchScope := adaptiveScopeForHost(finalHost)
 		recordCleanForAdaptiveScope(fetchRec, fetchScope, &cfg.AdaptiveEnforcement, sc.ResponseScanningEnabled() && !responseScanExempt, adaptiveRecoveryContext{
+			assessment: scanned.result.RecoveryAssessment(),
 			sessionKey: sessionKeyFor(cfg, agent, clientIP, id.Auth),
 			scope:      fetchScope,
 			reason:     adaptiveRecoveryClean,
@@ -6922,14 +7719,23 @@ func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 	// emitted before egress) above. Emit it here only in the best-effort
 	// path; require_receipts mode has the pre-egress emit as its single
 	// authoritative allow receipt.
-	if !cfg.FlightRecorder.RequireReceipts {
+	if !p.legacyReceiptsRequired(cfg) {
 		emitFetchReceipt(fetchAllowReceipt)
 	}
 	log.LogAllowed(actx, resp.StatusCode, len(body), duration)
 
 	shieldRewrite := shieldRewriteHeaderValue(shieldSummary)
 	setShieldRewriteHeader(w.Header(), shieldSummary)
-	writeJSON(w, http.StatusOK, FetchResponse{
+	deliveredFrom.Shield = shieldSummary
+	w, finishReceiptDelivery := p.startReceiptDelivery(w, r, cfg, deliveredFrom)
+	defer finishReceiptDelivery()
+	if delivery, ok := w.(*v3DeliveryWriter); ok {
+		delivery.activity = activity
+		if fetchReceipt != nil {
+			delivery.admissionID = fetchReceipt.admissionID
+		}
+	}
+	writeErr := encodeJSON(memory.deliver(w, r, cfg), http.StatusOK, FetchResponse{
 		URL:           displayURL,
 		Agent:         agent,
 		StatusCode:    resp.StatusCode,
@@ -6939,9 +7745,15 @@ func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 		Blocked:       false,
 		ShieldRewrite: shieldRewrite,
 	})
+	// Delivery can still be refused, so the allow is counted after it.
+	activity.finish(config.ActionAllow)
 	outcomeStatus = strconv.Itoa(resp.StatusCode)
-	outcomeBytes = int64(len(body))
+
 	outcomeReason = "complete"
+	if writeErr != nil {
+		log.LogError(actx, writeErr)
+		delivery.err = writeErr
+	}
 }
 
 func recordSuppressedResponseScanExempts(m *metrics.Metrics, matches []scanner.ResponseMatch, transport string) {
@@ -7043,7 +7855,12 @@ func (p *Proxy) filterAndActOnResponseScan(in responseScanContext) (blocked bool
 
 	out = content
 	emitResponseReceipt := func(opts receipt.EmitOpts) {
-		if p.emitRecordedReceipt(opts) {
+		if p.v3ReceiptsEnabled() && opts.Verdict == config.ActionBlock {
+			opts.ActionID = ""
+			blockreason.SetRecordedReceipt(w.Header(), p.refuseEffect(reqCtx, cfg, opts, boundaryDownstreamDelivery))
+			return
+		}
+		if e := p.receiptEmitterPtr.Load(); e != nil && p.emitReceiptWithEmitter(withReceiptConfig(opts, cfg), e) == nil {
 			blockreason.SetRecordedReceipt(w.Header(), opts.ActionID)
 		}
 	}
@@ -7106,7 +7923,11 @@ func (p *Proxy) filterAndActOnResponseScan(in responseScanContext) (blocked bool
 	if parsedResponseURL, err := url.Parse(firstNonEmptyString(in.responseURL, displayURL)); err == nil {
 		responseScope = adaptiveScopeForHost(parsedResponseURL.Hostname())
 	}
-	recordResponseSignal := func(sig session.SignalType) {
+	// Wording adds no points and, refused or not, leaves clean-request
+	// recovery alone, including when adaptive enforcement upgraded a warning
+	// to a refusal.
+	recordResponseSignal := func(_ session.SignalType) {
+		sig := upstreamWordingSignal()
 		if exempt {
 			return
 		}
@@ -7114,17 +7935,19 @@ func (p *Proxy) filterAndActOnResponseScan(in responseScanContext) (blocked bool
 			sessionKey := sessionKeyFor(cfg, agent, clientIP, actorAuth)
 			sess := sm.GetOrCreate(sessionKey)
 			recordAdaptiveSignalForScope(sess, responseScope, sig, &cfg.AdaptiveEnforcement, &cfg.Airlock, decide.EscalationParams{
-				Threshold: cfg.AdaptiveEnforcement.EscalationThreshold,
-				Logger:    log,
-				Metrics:   p.metrics,
-				Session:   sessionKey,
-				ClientIP:  clientIP,
-				RequestID: requestID,
+				Threshold:     cfg.AdaptiveEnforcement.EscalationThreshold,
+				Logger:        log,
+				Metrics:       p.metrics,
+				Session:       sessionKey,
+				ClientIP:      clientIP,
+				RequestID:     requestID,
+				DenialScanner: responseScanLayer,
+				DenialReason:  responseDenialReason(patternNames),
+				PolicyHash:    cfg.CanonicalPolicyHash(),
 			})
 		}
 	}
 	if in.refusing {
-		// SignalBlock is the hard-block signal in session.SignalPoints.
 		// Warn, strip, and an exempt warn pin describe deliveries this
 		// caller does not make, so none of those verdicts is signed.
 		recordResponseSignal(session.SignalBlock)
@@ -7153,81 +7976,25 @@ func (p *Proxy) filterAndActOnResponseScan(in responseScanContext) (blocked bool
 			FetchResponse{URL: displayURL, Agent: agent, Blocked: true, BlockReason: reason})
 		return true, "", true, ""
 	case config.ActionAsk:
-		if p.approver == nil {
-			recordResponseSignal(session.SignalBlock)
-			reason := fmt.Sprintf("response contains prompt injection: %s (no HITL approver)", strings.Join(patternNames, ", "))
-			log.LogBlocked(newHTTPAuditContext(reqCtx, p.logger, httpAuditEvent{Method: http.MethodGet, TargetURL: displayURL, ClientIP: clientIP, RequestID: requestID, Agent: agent}), responseScanLayer, reason)
-			emitResponseReceipt(receipt.EmitOpts{
-				ActionID:  actionID,
-				Verdict:   config.ActionBlock,
-				Layer:     responseScanLayer,
-				Pattern:   reason,
-				Transport: "fetch",
-				Method:    http.MethodGet,
-				Target:    displayURL,
-				RequestID: requestID,
-				Agent:     agent,
-			})
-			writeBlockedJSON(w,
-				blockInfoFor(blockreason.PromptInjection, responseScanLayer).WithRequestID(requestID),
-				http.StatusForbidden,
-				FetchResponse{URL: displayURL, Agent: agent, Blocked: true, BlockReason: reason})
-			return true, "", true, ""
-		}
-		preview := content
-		if len(preview) > 200 {
-			preview = preview[:200]
-		}
-		d := p.approver.Ask(&hitl.Request{
-			Agent:    agent,
-			URL:      displayURL,
-			Reason:   fmt.Sprintf("prompt injection detected: %s", strings.Join(patternNames, ", ")),
-			Patterns: patternNames,
-			Preview:  preview,
+		recordResponseSignal(session.SignalBlock)
+		reason := fmt.Sprintf("response contains prompt injection: %s (legacy ask action retired; blocked)", strings.Join(patternNames, ", "))
+		log.LogBlocked(newHTTPAuditContext(reqCtx, p.logger, httpAuditEvent{Method: http.MethodGet, TargetURL: displayURL, ClientIP: clientIP, RequestID: requestID, Agent: agent}), responseScanLayer, reason)
+		emitResponseReceipt(receipt.EmitOpts{
+			ActionID:  actionID,
+			Verdict:   config.ActionBlock,
+			Layer:     responseScanLayer,
+			Pattern:   reason,
+			Transport: "fetch",
+			Method:    http.MethodGet,
+			Target:    displayURL,
+			RequestID: requestID,
+			Agent:     agent,
 		})
-		switch d {
-		case hitl.DecisionAllow:
-			action = config.ActionAllow
-			log.LogResponseScan(newHTTPAuditContext(reqCtx, log, httpAuditEvent{Method: http.MethodGet, TargetURL: displayURL, ClientIP: clientIP, RequestID: requestID, Agent: agent}), "ask:allow", len(result.Matches), patternNames, bundleRules)
-		case hitl.DecisionStrip:
-			if result.TransformedContent == "" {
-				recordResponseSignal(session.SignalBlock)
-				reason := fmt.Sprintf("response contains prompt injection: %s (strip failed)", strings.Join(patternNames, ", "))
-				log.LogBlocked(newHTTPAuditContext(reqCtx, p.logger, httpAuditEvent{Method: http.MethodGet, TargetURL: displayURL, ClientIP: clientIP, RequestID: requestID, Agent: agent}), responseScanLayer, reason)
-				emitResponseReceipt(receipt.EmitOpts{
-					ActionID: actionID, Verdict: config.ActionBlock, Layer: responseScanLayer, Pattern: reason,
-					Transport: "fetch", Method: http.MethodGet, Target: displayURL, RequestID: requestID, Agent: agent,
-				})
-				writeBlockedJSON(w,
-					blockInfoFor(blockreason.PromptInjection, responseScanLayer).WithRequestID(requestID),
-					http.StatusForbidden,
-					FetchResponse{URL: displayURL, Agent: agent, Blocked: true, BlockReason: reason})
-				return true, "", true, ""
-			}
-			out = result.TransformedContent
-			action = config.ActionStrip
-			log.LogResponseScan(newHTTPAuditContext(reqCtx, log, httpAuditEvent{Method: http.MethodGet, TargetURL: displayURL, ClientIP: clientIP, RequestID: requestID, Agent: agent}), "ask:strip", len(result.Matches), patternNames, bundleRules)
-		default:
-			recordResponseSignal(session.SignalBlock)
-			reason := fmt.Sprintf("response blocked by operator: %s", strings.Join(patternNames, ", "))
-			log.LogBlocked(newHTTPAuditContext(reqCtx, p.logger, httpAuditEvent{Method: http.MethodGet, TargetURL: displayURL, ClientIP: clientIP, RequestID: requestID, Agent: agent}), responseScanLayer, reason)
-			emitResponseReceipt(receipt.EmitOpts{
-				ActionID:  actionID,
-				Verdict:   config.ActionBlock,
-				Layer:     responseScanLayer,
-				Pattern:   reason,
-				Transport: "fetch",
-				Method:    http.MethodGet,
-				Target:    displayURL,
-				RequestID: requestID,
-				Agent:     agent,
-			})
-			writeBlockedJSON(w,
-				blockInfoFor(blockreason.PromptInjection, responseScanLayer).WithRequestID(requestID),
-				http.StatusForbidden,
-				FetchResponse{URL: displayURL, Agent: agent, Blocked: true, BlockReason: reason})
-			return true, "", true, ""
-		}
+		writeBlockedJSON(w,
+			blockInfoFor(blockreason.PromptInjection, responseScanLayer).WithRequestID(requestID),
+			http.StatusForbidden,
+			FetchResponse{URL: displayURL, Agent: agent, Blocked: true, BlockReason: reason})
+		return true, "", true, ""
 	case config.ActionStrip:
 		recordResponseSignal(session.SignalStrip)
 		out = result.TransformedContent
@@ -7239,19 +8006,22 @@ func (p *Proxy) filterAndActOnResponseScan(in responseScanContext) (blocked bool
 		recordResponseSignal(session.SignalWarning)
 		log.LogResponseScan(newHTTPAuditContext(reqCtx, log, httpAuditEvent{Method: http.MethodGet, TargetURL: displayURL, ClientIP: clientIP, RequestID: requestID, Agent: agent}), action, len(result.Matches), patternNames, bundleRules)
 	}
+	evidence := withReceiptShard(receipt.EmitOpts{
+		ActionID: receipt.NewActionID(), ParentActionID: actionID, Verdict: action,
+		Layer: responseScanLayer, Pattern: strings.Join(patternNames, ", "),
+		Transport: TransportFetch, Method: http.MethodGet, Target: displayURL,
+		RequestID: requestID, Agent: agent,
+	}, firstReceiptShard(in.shard, receiptShardFromContext(reqCtx)))
 	if cfg.FlightRecorder.RequireReceipts {
-		err := p.emitAllowPathReceipt(cfg, withReceiptShard(receipt.EmitOpts{
-			ActionID: receipt.NewActionID(), ParentActionID: actionID, Verdict: action,
-			Layer: responseScanLayer, Pattern: strings.Join(patternNames, ", "),
-			Transport: TransportFetch, Method: http.MethodGet, Target: displayURL,
-			RequestID: requestID, Agent: agent,
-		}, firstReceiptShard(in.shard, receiptShardFromContext(reqCtx))))
+		err := p.confirmResponseDecision(cfg, evidence, reqCtx)
 		if err != nil {
 			p.recordRequiredReceiptBlock(err, TransportFetch)
-			writeBlockedJSON(w, blockInfoFor(blockreason.ReceiptEmissionFailed, receiptEmissionFailedLayer).WithRequestID(requestID), http.StatusForbidden,
+			writeBlockedJSON(w, blockInfoFor(blockreason.ResponseReceiptFailed, receiptEmissionFailedLayer).WithRequestID(requestID), http.StatusForbidden,
 				FetchResponse{URL: displayURL, Agent: agent, Blocked: true, BlockReason: receiptEmissionBlockReason})
 			return true, "", true, receiptEmissionFailedLayer
 		}
+	} else {
+		collectReceiptResponseEvidence(evidence, []context.Context{reqCtx})
 	}
 	return false, out, true, ""
 }
@@ -7378,7 +8148,7 @@ func (p *Proxy) handleHealth(w http.ResponseWriter, r *http.Request) {
 		resp.DLPPatterns = len(cfg.DLP.Patterns)
 		resp.ResponseScanEnabled = cfg.ResponseScanning.Enabled
 		resp.GitProtectionEnabled = cfg.GitProtection.Enabled
-		resp.RateLimitEnabled = cfg.FetchProxy.Monitoring.MaxReqPerMinute > 0
+		resp.RateLimitEnabled = cfg.FetchProxy.Monitoring.MaxReqPerMinute.Limited()
 		resp.ForwardProxyEnabled = cfg.ForwardProxy.Enabled
 		resp.WebSocketProxyEnabled = cfg.WebSocketProxy.Enabled
 		resp.RequestBodyScanEnabled = cfg.RequestBodyScanning.Enabled
@@ -7395,7 +8165,7 @@ func (p *Proxy) handleHealth(w http.ResponseWriter, r *http.Request) {
 	if p.wd != nil {
 		var sessionEnabled, killSwitchEnabled bool
 		if cfg != nil {
-			sessionEnabled = cfg.SessionProfiling.Enabled
+			sessionEnabled = sessionManagerEnabled(cfg)
 			killSwitchEnabled = cfg.KillSwitch.Enabled
 		}
 		snap := p.wd.Snapshot(r.Context(), health.SnapshotInput{
@@ -7424,9 +8194,7 @@ func (p *Proxy) handleHealth(w http.ResponseWriter, r *http.Request) {
 }
 
 func writeJSON(w http.ResponseWriter, status int, data any) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	if err := json.NewEncoder(w).Encode(data); err != nil {
+	if err := encodeJSON(w, status, data); err != nil {
 		// Best effort: header already sent, log to stderr
 		fmt.Fprintf(os.Stderr, "pipelock: writeJSON encode error: %v\n", err)
 	}

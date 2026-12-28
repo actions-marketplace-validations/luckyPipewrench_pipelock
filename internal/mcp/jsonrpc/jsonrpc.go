@@ -124,12 +124,22 @@ type ToolFinding struct {
 //   - Finding:   Clean=false, Error empty, Matches and/or DLPMatches and/or
 //     ToolFindings and Action set.
 type ScanVerdict struct {
+	// Assessment is runtime recovery evidence, separate from delivery.
+	Assessment scanner.InjectionAssessment `json:"-"`
 	// TaintFindingKinds preserves causes behind synthetic response matches.
 	// Runtime metadata only; it does not extend scan output or signed receipts.
-	TaintFindingKinds []string        `json:"-"`
-	Line              int             `json:"line"`
-	ID                json.RawMessage `json:"id"`
-	Clean             bool            `json:"clean"`
+	TaintFindingKinds []string `json:"-"`
+	// WordingIncomplete reports that the wording scan stopped at a limit without
+	// a finding. Runtime metadata only: it decides whether a refused result may
+	// be rewritten and delivered.
+	WordingIncomplete bool `json:"-"`
+	// FieldAware reports that the A2A scan judged the message by its fields.
+	// Runtime metadata only: a rewrite is checked by the generic scan, so such a
+	// message is never rewritten.
+	FieldAware bool            `json:"-"`
+	Line       int             `json:"line"`
+	ID         json.RawMessage `json:"id"`
+	Clean      bool            `json:"clean"`
 	// Scanned is stamped by the surface that emits the verdict, not by each
 	// ScanVerdict constructor. A new surface that marshals a verdict must set
 	// it, otherwise the scope is silently absent from operator-facing output.
@@ -299,6 +309,9 @@ func extractTextResult(raw json.RawMessage, includeNumeric bool, budget *MediaTe
 			return TextResult{IncompleteReason: reason}
 		}
 		cards := slices.Clone(texts)
+		for i := range cards {
+			cards[i] = jsonnumber.EscapeCardBoundaries(cards[i])
+		}
 		cards = append(cards, ResponseCardText(structured.CardAtoms))
 		texts = append(texts, structured.Strings...)
 		keys := ExtractKeysFromJSONResult(tr.StructuredContent)
@@ -310,9 +323,9 @@ func extractTextResult(raw json.RawMessage, includeNumeric bool, budget *MediaTe
 		// texts is empty. Falling through to ExtractStringsFromJSON would
 		// feed base64 media in data/blob/raw fields into prompt scanning.
 		for i, view := range documents {
-			cards[i] = view
+			cards[i] = jsonnumber.EscapeCardBoundaries(view)
 		}
-		return TextResult{Text: strings.Join(texts, " "), CardText: strings.Join(cards, " "), CardKeys: keys.Keys, Numeric: numeric}
+		return TextResult{Text: strings.Join(texts, " "), CardText: JoinResponseCardViews(cards...), CardKeys: keys.Keys, Numeric: numeric}
 	}
 
 	// Fallback: recursively extract all string values from arbitrary JSON.
@@ -333,18 +346,18 @@ func extractTextResult(raw json.RawMessage, includeNumeric bool, budget *MediaTe
 // Keys are scanned separately. Numbers stay on the numeric channel, with null
 // retaining their position here. Empty strings must retain their join position.
 func ResponseCardText(atoms []extract.DLPAtom) string {
-	var cards []string
+	var cards []extract.DLPAtom
 	for _, atom := range atoms {
 		if atom.Key {
 			continue
 		}
 		if atom.Number {
-			cards = append(cards, Null)
+			cards = append(cards, extract.DLPAtom{Text: Null, Card: Null})
 		} else {
-			cards = append(cards, atom.Card)
+			cards = append(cards, atom)
 		}
 	}
-	return strings.Join(cards, fallbackTextSeparator)
+	return extract.JoinCardAtoms(cards, fallbackTextSeparator)
 }
 
 // ExtractNumericLeaves returns every numeric leaf in raw, in the same
@@ -895,6 +908,14 @@ func ExtractStringsFromJSON(raw json.RawMessage) []string {
 // ExtractStringsFromJSONResult recursively extracts all string values from
 // arbitrary JSON and reports whether extraction hit the nesting cap.
 func ExtractStringsFromJSONResult(raw json.RawMessage) ExtractStringsResult {
+	result, _ := ExtractStringsWithVersion(raw)
+	return result
+}
+
+// ExtractStringsWithVersion also identifies the top-level protocol version
+// in Strings. A nested field or another value equal to Version is user data.
+func ExtractStringsWithVersion(raw json.RawMessage) (ExtractStringsResult, int) {
+	versionIndex := -1
 	var result []string
 	var atoms []extract.DLPAtom
 	var positions []int
@@ -926,6 +947,9 @@ func ExtractStringsFromJSONResult(raw json.RawMessage) ExtractStringsResult {
 			}
 		case map[string]interface{}:
 			for _, k := range SortedKeys(val) {
+				if depth == 0 && k == "jsonrpc" && val[k] == Version {
+					versionIndex = len(result)
+				}
 				visit(val[k], depth+1)
 			}
 		}
@@ -936,7 +960,7 @@ func ExtractStringsFromJSONResult(raw json.RawMessage) ExtractStringsResult {
 	if err := dec.Decode(&parsed); err == nil && json.Valid(raw) {
 		visit(parsed, 0)
 	}
-	return ExtractStringsResult{Strings: result, CardAtoms: atoms, StringPositions: positions, Truncated: truncated}
+	return ExtractStringsResult{Strings: result, CardAtoms: atoms, StringPositions: positions, Truncated: truncated}, versionIndex
 }
 
 // ExtractKeysFromJSONResult recursively extracts JSON object keys and reports

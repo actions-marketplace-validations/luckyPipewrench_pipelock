@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/tools"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/transport"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
@@ -23,7 +24,7 @@ func TestAdaptiveUpgradedWarningsDoNotScore(t *testing.T) {
 	for _, stage := range []string{"input_stdio", "input_http", "tool", "response"} {
 		for _, action := range []string{config.ActionWarn, config.ActionBlock} {
 			t.Run(stage+"/"+action, func(t *testing.T) {
-				cfg := config.Defaults()
+				cfg := configtest.Defaults()
 				cfg.ResponseScanning.Action = action
 				cfg.AdaptiveEnforcement.Enabled = true
 				cfg.DLP.Patterns = append(cfg.DLP.Patterns, config.DLPPattern{Name: "Observation marker", Regex: "observation-marker", Severity: config.SeverityLow})
@@ -70,13 +71,23 @@ func TestAdaptiveUpgradedWarningsDoNotScore(t *testing.T) {
 				if len(rec.signals) == 0 {
 					t.Fatal("finding was not recorded")
 				}
-				if action == config.ActionWarn {
+				// Tool definitions and response bodies are upstream content.
+				// A wording refusal of them leaves recovery alone. Explicit
+				// agent-input findings also score.
+				serverContent := stage == "tool" || stage == "response"
+				if serverContent || action == config.ActionWarn {
 					if rec.ThreatScore() != before {
-						t.Fatalf("upgraded warning changed score: before=%.1f after=%.1f signals=%v", before, rec.ThreatScore(), rec.signals)
+						t.Fatalf("observation changed score: before=%.1f after=%.1f signals=%v", before, rec.ThreatScore(), rec.signals)
+					}
+					// Upstream wording leaves recovery alone; an upgraded
+					// agent-input warning still interrupts it.
+					want := session.SignalZeroPointEnforcement
+					if serverContent {
+						want = session.WordingRefusalSignal()
 					}
 					for _, sig := range rec.signals {
-						if sig != session.SignalWarning {
-							t.Fatalf("upgraded warning recorded %v", sig)
+						if sig != want {
+							t.Fatalf("observation recorded %v, want %v", sig, want)
 						}
 					}
 				} else if rec.ThreatScore() <= before {

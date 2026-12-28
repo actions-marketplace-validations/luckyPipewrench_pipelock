@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/luckyPipewrench/pipelock/internal/evidencename"
 	"github.com/luckyPipewrench/pipelock/internal/recorder"
 )
 
@@ -40,12 +41,18 @@ type TranscriptRoot struct {
 
 // ReceiptHash computes the SHA-256 hex digest of a receipt's canonical JSON.
 func ReceiptHash(r Receipt) (string, error) {
+	_, hash, err := marshalAndHash(r)
+	return hash, err
+}
+
+// marshalAndHash binds the chain link to the same bytes sent to the recorder.
+func marshalAndHash(r Receipt) ([]byte, string, error) {
 	data, err := Marshal(r)
 	if err != nil {
-		return "", fmt.Errorf("marshal receipt: %w", err)
+		return nil, "", fmt.Errorf("marshal receipt: %w", err)
 	}
 	sum := sha256.Sum256(data)
-	return hex.EncodeToString(sum[:]), nil
+	return data, hex.EncodeToString(sum[:]), nil
 }
 
 // ChainResult describes the outcome of chain verification.
@@ -1005,7 +1012,7 @@ func ExtractReceipts(path string) ([]Receipt, error) {
 		// compatibility path: that path would return the receipts it managed
 		// to parse as though they were the whole chain. Mirrors
 		// ExtractReceiptsBytes.
-		if errors.Is(err, recorder.ErrEvidenceReadLimitExceeded) || recorder.IsEvidenceUnavailable(err) {
+		if errors.Is(err, evidencename.ErrReceiptProfile) || errors.Is(err, recorder.ErrEvidenceReadLimitExceeded) || recorder.IsEvidenceUnavailable(err) {
 			return nil, fmt.Errorf("reading entries: %w", err)
 		}
 		rawReceipts, rawErr := extractRawReceiptsJSONLFile(clean)
@@ -1041,7 +1048,7 @@ func ExtractReceiptsBytes(data []byte) ([]Receipt, error) {
 func ExtractReceiptsFromReader(input io.ReadSeeker) ([]Receipt, error) {
 	entries, err := recorder.ReadHistoryEntriesFromReader(input)
 	if err != nil {
-		if errors.Is(err, recorder.ErrEvidenceReadLimitExceeded) || recorder.IsEvidenceUnavailable(err) {
+		if errors.Is(err, evidencename.ErrReceiptProfile) || errors.Is(err, recorder.ErrEvidenceReadLimitExceeded) || recorder.IsEvidenceUnavailable(err) {
 			return nil, fmt.Errorf("reading entries: %w", err)
 		}
 		rawReceipts, rawErr := extractRawReceiptsJSONLFrom(input)
@@ -1174,9 +1181,24 @@ func ExtractReceiptsFromSessionDirBounded(dir, sessionID string, maxEntriesRead 
 	return ExtractReceiptsFromSessionDirWithLimits(dir, sessionID, maxEntriesRead, 0)
 }
 
-// ExtractReceiptsFromResolvedSessionDirBounded reads one already-resolved evidence location with an entry ceiling.
+// ExtractReceiptsFromResolvedSessionDirBounded reads one session in an
+// already-resolved evidence location with an entry ceiling. It has no ceiling
+// on directory entries: every proxy start adds a file, and stopping early would
+// return a session in a well-used directory as if it held nothing.
 func ExtractReceiptsFromResolvedSessionDirBounded(location recorder.EvidenceLocation, sessionID string, maxEntriesRead int) ([]Receipt, bool, error) {
-	return extractReceiptsFromResolvedSessionDirWithLimits(location, sessionID, maxEntriesRead, 0)
+	return extractReceiptsFromResolvedSessionDirWithLimits(location, sessionID, maxEntriesRead, math.MaxInt)
+}
+
+var errNoSessionEvidenceFiles = errors.New("no evidence files found for session")
+
+// ExtractReceiptsFromSessionFilesBounded is
+// ExtractReceiptsFromResolvedSessionDirBounded for a caller that has already
+// listed the directory and names the session's files.
+func ExtractReceiptsFromSessionFilesBounded(location recorder.EvidenceLocation, sessionID string, files []string, maxEntriesRead int) ([]Receipt, bool, error) {
+	if len(files) == 0 {
+		return nil, false, errNoSessionEvidenceFiles
+	}
+	return queryResolvedSessionReceipts(location, sessionID, &recorder.QueryFilter{MaxEntriesRead: maxEntriesRead, SessionFiles: files})
 }
 
 // ExtractReceiptsFromSessionDirWithLimits reads action receipts for a session
@@ -1194,12 +1216,19 @@ func ExtractReceiptsFromSessionDirWithLimits(dir, sessionID string, maxEntriesRe
 }
 
 func extractReceiptsFromResolvedSessionDirWithLimits(location recorder.EvidenceLocation, sessionID string, maxEntriesRead, maxDirectoryEntries int) ([]Receipt, bool, error) {
-	result, err := recorder.QuerySessionResolved(location, sessionID, &recorder.QueryFilter{
+	return queryResolvedSessionReceipts(location, sessionID, &recorder.QueryFilter{
 		MaxEntriesRead:      maxEntriesRead,
 		MaxDirectoryEntries: maxDirectoryEntries,
 	})
+}
+
+func queryResolvedSessionReceipts(location recorder.EvidenceLocation, sessionID string, filter *recorder.QueryFilter) ([]Receipt, bool, error) {
+	result, err := recorder.QuerySessionResolved(location, sessionID, filter)
 	if err != nil {
 		return nil, false, fmt.Errorf("querying session receipts: %w", err)
+	}
+	if result.TotalFiles == 0 {
+		return nil, false, errNoSessionEvidenceFiles
 	}
 	receipts, err := extractReceiptsFromEntries(result.Entries)
 	return receipts, result.Truncated, err
@@ -1313,6 +1342,7 @@ func extractRawReceiptsJSONLFile(path string) ([]Receipt, error) {
 
 func extractRawReceiptsJSONLReader(input io.Reader) ([]Receipt, error) {
 	scanner := bufio.NewScanner(input)
+	scanner.Split(evidencename.SplitLegacyJSONLines)
 	scanner.Buffer(make([]byte, 0, 64<<10), 10<<20)
 	var receipts []Receipt
 	line := 0

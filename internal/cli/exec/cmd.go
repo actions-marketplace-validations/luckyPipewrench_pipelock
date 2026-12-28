@@ -13,11 +13,13 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
 
+	"github.com/luckyPipewrench/pipelock/internal/cliutil"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/launchcontract"
 	"github.com/luckyPipewrench/pipelock/internal/proxyhealth"
@@ -31,17 +33,20 @@ type options struct {
 	printEnv         string
 	dryRun           bool
 	requireIntercept bool
+	lookupCommand    string
 }
 
 type dependencies struct {
 	launch      func(*cobra.Command, []string, []string) error
 	systemRoots func() ([]byte, error)
 	cacheDir    func() (string, error)
+	// terminal reports whether a person is likely to see standard error.
+	terminal func() bool
 }
 
 // Cmd returns the exec command. It does not start or modify the proxy service.
 func Cmd() *cobra.Command {
-	return newCmd(dependencies{launch: launch, systemRoots: launchcontract.SystemRoots, cacheDir: os.UserCacheDir})
+	return newCmd(dependencies{launch: launch, systemRoots: launchcontract.SystemRoots, cacheDir: os.UserCacheDir, terminal: stderrIsTerminal})
 }
 
 func newCmd(deps dependencies) *cobra.Command {
@@ -81,6 +86,14 @@ Examples:
 			if err != nil {
 				return err
 			}
+			// Whatever answers on the default address may not be the proxy the
+			// person set up. Say so to a person, not to a program reading this.
+			person := opts.dryRun || opts.printEnv != "" || (deps.terminal != nil && deps.terminal())
+			if person && opts.configFile == "" && !cmd.Flags().Changed("proxy-url") {
+				if saved := cliutil.DiscoverConfigPath(); saved != "" {
+					_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "WARNING: using the proxy at %s, not your saved config.\n         To use the saved config: pipelock exec --config %s -- COMMAND\n", resolved.proxyURL, cliutil.QuoteCommandArg(saved, runtime.GOOS))
+				}
+			}
 			vars, err := prepare(cmd.Context(), resolved, deps)
 			if err != nil {
 				return err
@@ -91,6 +104,12 @@ Examples:
 					format = "json"
 				}
 				return printEnvironment(cmd.OutOrStdout(), format, os.Environ(), vars)
+			}
+			// Show the operator where to look up a possible refusal when
+			// standard error appears interactive. The hint carries no policy
+			// details.
+			if resolved.lookupCommand != "" && deps.terminal != nil && deps.terminal() {
+				_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "pipelock: if a request fails with \"403 Forbidden\", Pipelock may have stopped it. To see why:\n  %s\n", resolved.lookupCommand)
 			}
 			return deps.launch(cmd, args, launchcontract.Merge(os.Environ(), vars))
 		},
@@ -105,6 +124,11 @@ Examples:
 	return cmd
 }
 
+func stderrIsTerminal() bool {
+	info, err := os.Stderr.Stat()
+	return err == nil && info.Mode()&os.ModeCharDevice != 0
+}
+
 func resolveOptions(opts options, proxyOverride, caOverride bool) (options, error) {
 	if opts.configFile != "" {
 		// This config supplies client defaults, not a second service startup.
@@ -113,6 +137,9 @@ func resolveOptions(opts options, proxyOverride, caOverride bool) (options, erro
 		cfg, err := config.LoadForInspection(opts.configFile)
 		if err != nil {
 			return opts, fmt.Errorf("load --config: %w", err)
+		}
+		if cfg.Logging.RecordsBlockedToFile() {
+			opts.lookupCommand = "pipelock explain event --blocked --config " + cliutil.QuoteCommandArg(opts.configFile, runtime.GOOS)
 		}
 		if !proxyOverride {
 			host, port, err := net.SplitHostPort(cfg.FetchProxy.Listen)

@@ -5,6 +5,7 @@ package proxy
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -24,10 +25,12 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/capture"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/decide"
+	"github.com/luckyPipewrench/pipelock/internal/egressobserve"
 	"github.com/luckyPipewrench/pipelock/internal/envelope"
 	"github.com/luckyPipewrench/pipelock/internal/extract"
 	"github.com/luckyPipewrench/pipelock/internal/identitykey"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
+	"github.com/luckyPipewrench/pipelock/internal/responseencoding"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 	"github.com/luckyPipewrench/pipelock/internal/session"
 )
@@ -61,17 +64,16 @@ func CeeSessionKey(agent, clientIP string) string {
 // The client IP (RemoteAddr, with forwarded-header spoofing stripped on
 // egress) is the only trustworthy anchor. The agent name is trustworthy ONLY
 // when it is NOT attacker-variable:
-//   - ActorAuthBound: identity injected by infrastructure via a spoof-proof
-//     per-listener context override; the caller cannot change it.
+//   - ActorAuthBound: a listener or source address fixes the policy label.
+//     All callers on that route can share the label.
 //   - ActorAuthConfigDefault: a single fixed value from config; constant per
 //     deployment, so it cannot be used to partition.
 //
 // ActorAuthMatched and ActorAuthSelfDeclared both originate from the request
 // header/query (matched merely means the supplied name equals a configured
 // profile, but it is still attacker-supplied), so they are folded to the empty
-// agent and the bucket key collapses to the client IP. Operators who need
-// spoof-proof per-agent CEE separation use per-listener binding
-// (ActorAuthBound), not header-based identity.
+// agent and the bucket key collapses to the client IP. Separating callers
+// by listener requires controlling which ports each caller can reach.
 func ceeKeyAgent(agent string, auth envelope.ActorAuth) string {
 	return identitykey.CEESafeAgent(agent, auth)
 }
@@ -225,11 +227,61 @@ type ceeJSONLeaf struct {
 }
 
 func (p ceeOutboundPayloads) inspectionMode() string {
-	if p.partitionReason != "" || len(p.bodyFragmentPayloads) == 0 {
+	partitions := len(p.bodyFragmentPayloads)
+	for _, key := range ceeCodingStreams {
+		if _, ok := p.bodyFragmentPayloads[key]; ok {
+			partitions--
+		}
+	}
+	if p.partitionReason != "" || partitions == 0 {
 		return "raw"
 	}
 	return "partitioned"
 }
+
+// addCodingExtra adds bytes to one of the reserved coding streams.
+func (p *ceeOutboundPayloads) addCodingExtra(name string, extra []byte) {
+	if len(extra) == 0 {
+		return
+	}
+	if p.bodyFragmentPayloads == nil {
+		p.bodyFragmentPayloads = make(map[string][]byte, len(ceeCodingStreams))
+	}
+	p.bodyFragmentPayloads[name] = append(p.bodyFragmentPayloads[name], extra...)
+}
+
+// addValidatedCodingStamp records the gzip modification time of a body that
+// another reader already decoded and validated as a single member. That
+// reader hands cross-request detection only the decoded text, and the
+// timestamp is the one sender-chosen header field such a body can still
+// carry, so it is taken from the bytes as sent.
+func (p *ceeOutboundPayloads) addValidatedCodingStamp(header http.Header, wire []byte) {
+	coding, err := responseencoding.ParseRequestCoding(header.Values("Content-Encoding"))
+	if err != nil || (coding != "gzip" && coding != "x-gzip") {
+		return
+	}
+	p.addCodingExtra(ceeCodingStampStream, gzipMemberStamp(wire))
+}
+
+// gzipMemberStamp returns the four modification-time bytes of the gzip member
+// that starts at member, or nil when they are zero or absent.
+func gzipMemberStamp(member []byte) []byte {
+	if len(member) < 8 || bytes.Equal(member[4:8], []byte{0, 0, 0, 0}) {
+		return nil
+	}
+	return member[4:8]
+}
+
+// Reserved body stream names for the parts of a compressed body that are not
+// its decoded text. JSON partitions are named by bucket number, so these
+// cannot collide with one.
+const (
+	ceeCodingFieldsStream = "coding-fields"
+	ceeCodingRestStream   = "coding-rest"
+	ceeCodingStampStream  = "coding-stamp"
+)
+
+var ceeCodingStreams = []string{ceeCodingFieldsStream, ceeCodingRestStream, ceeCodingStampStream}
 
 const (
 	ceeJSONPartitionReasonMalformed  = "malformed"
@@ -422,6 +474,38 @@ func ceeEntropyExempt(targetURL string, exemptDomains []string) bool {
 // with this stream. Re-wraps r.Body after reading so downstream handlers can
 // still consume it. When partitionJSON is false the caller wants only the raw
 // outbound stream; the body-json partition fields stay empty.
+// callWithInspectedBody presents inspected bytes to fn, then restores the
+// body that will be forwarded. Cross-request entropy reads r.Body, and a
+// decoded content coding must be measured without replacing the compressed
+// bytes the upstream receives.
+func callWithInspectedBody(r *http.Request, inspected []byte, fn func()) {
+	prevBody := r.Body
+	prevLen := r.ContentLength
+	prevGet := r.GetBody
+	held := inspected
+	if held == nil {
+		held = []byte{}
+	}
+	r.Body = io.NopCloser(bytes.NewReader(held))
+	r.ContentLength = int64(len(held))
+	r.GetBody = func() (io.ReadCloser, error) {
+		return io.NopCloser(bytes.NewReader(held)), nil
+	}
+	// The inspected view is already decoded, so it is presented without the
+	// content coding. The header is restored with the forwarded body.
+	prevCoding, hadCoding := r.Header["Content-Encoding"]
+	delete(r.Header, "Content-Encoding")
+	defer func() {
+		r.Body = prevBody
+		r.ContentLength = prevLen
+		r.GetBody = prevGet
+		if hadCoding {
+			r.Header["Content-Encoding"] = prevCoding
+		}
+	}()
+	fn()
+}
+
 func extractOutboundPayloads(r *http.Request, partitionJSON bool, sessionKey string, partitionKey []byte) ceeOutboundPayloads {
 	var parts []string
 	result := ceeOutboundPayloads{}
@@ -440,10 +524,21 @@ func extractOutboundPayloads(r *http.Request, partitionJSON bool, sessionKey str
 		limited := io.LimitReader(origBody, maxCEEBodyRead)
 		bodyBytes, err := io.ReadAll(limited)
 		if err == nil && len(bodyBytes) > 0 {
-			parts = append(parts, string(bodyBytes))
+			// The forwarded bytes stay as read. What is inspected is the
+			// text a receiver can recover when the body carries a supported
+			// content coding.
+			text, extras := ceeInspectedBody(r.Header, bodyBytes)
+			parts = append(parts, string(text))
 			if partitionJSON {
-				result.bodyFragmentLeaves, result.partitionReason = jsonBodyFragmentLeaves(r.Header.Get("Content-Type"), bodyBytes, sessionKey, partitionKey)
+				result.bodyFragmentLeaves, result.partitionReason = jsonBodyFragmentLeaves(r.Header.Get("Content-Type"), text, sessionKey, partitionKey)
 				result.bodyFragmentPayloads = concatCEEJSONLeaves(result.bodyFragmentLeaves)
+			}
+			// Bytes a sender controls must not sit inside the decoded text,
+			// where they could separate two halves of a split value. Each
+			// kind is its own stream: charged to the entropy budget, and
+			// reassembled on its own when fragment reassembly is on.
+			for name, extra := range extras {
+				result.addCodingExtra(name, extra)
 			}
 		}
 		// Concatenate read bytes with any remaining body data beyond the limit.
@@ -458,6 +553,85 @@ func extractOutboundPayloads(r *http.Request, partitionJSON bool, sessionKey str
 
 	result.outbound = []byte(strings.Join(parts, ""))
 	return result
+}
+
+// ceeInspectedBody splits a request body read up to maxCEEBodyRead into what
+// cross-request detection inspects. text is the body a receiver reads.
+// Identity, an unsupported or stacked coding, and a body that does not start
+// a supported stream return the bytes as read as text and no extras.
+//
+// A single gzip, x-gzip, or deflate coding returns the decoded text, bounded
+// by the same limit. Every gzip member is decoded, since a receiver may read
+// them all, and their text is kept contiguous so a value split across members
+// or across requests still lines up.
+//
+// Nothing on this path validated the body, so the rest of what a sender
+// controls is returned as extras, keyed by stream name, and never mixed into
+// text or into each other:
+//
+//   - ceeCodingFieldsStream: each gzip member's file name, comment and extra
+//     field.
+//   - ceeCodingStampStream: each gzip member's modification time, when set.
+//   - ceeCodingRestStream: what was not cleanly decoded. After a clean stream
+//     that is the bytes that follow it. When decoding fails or stops at the
+//     limit, the decoder may have read ahead, so it is the whole body as read.
+//     Those bytes count toward the entropy budget. Text past the limit is not
+//     reassembled across requests, the same as an identity body past
+//     maxCEEBodyRead.
+//
+// A clean single stream with no header fields has no extras.
+//
+// Detection only: this never refuses a request.
+func ceeInspectedBody(header http.Header, wire []byte) (text []byte, extras map[string][]byte) {
+	coding, err := responseencoding.ParseRequestCoding(header.Values("Content-Encoding"))
+	if err != nil || coding == "" {
+		return wire, nil
+	}
+	src := bytes.NewReader(wire)
+	dec, err := responseencoding.NewDecoder(coding, src)
+	if err != nil {
+		return wire, nil
+	}
+	defer func() { _ = dec.Close() }()
+	var fields, stamps []byte
+	finish := func(rest []byte) ([]byte, map[string][]byte) {
+		for name, extra := range map[string][]byte{ceeCodingFieldsStream: fields, ceeCodingStampStream: stamps, ceeCodingRestStream: rest} {
+			if len(extra) == 0 {
+				continue
+			}
+			if extras == nil {
+				extras = make(map[string][]byte, 3)
+			}
+			extras[name] = extra
+		}
+		return text, extras
+	}
+	gz, isGzip := dec.(*gzip.Reader)
+	memberStart := 0
+	for {
+		if isGzip {
+			// One member at a time, so each member's header is seen.
+			gz.Multistream(false)
+			fields = append(fields, gz.Name...)
+			fields = append(fields, gz.Comment...)
+			fields = append(fields, gz.Extra...)
+			stamps = append(stamps, gzipMemberStamp(wire[memberStart:])...)
+		}
+		room := maxCEEBodyRead - len(text)
+		decoded, readErr := io.ReadAll(io.LimitReader(dec, int64(room)))
+		text = append(text, decoded...)
+		if readErr != nil || len(decoded) == room {
+			return finish(wire)
+		}
+		// bytes.Reader is read byte by byte by the decoder, so after a clean
+		// member what is left is exactly what follows it.
+		rest := wire[len(wire)-src.Len():]
+		// Reading the next header consumes input, so rest is taken first.
+		if len(rest) == 0 || !isGzip || gz.Reset(src) != nil {
+			return finish(rest)
+		}
+		memberStart = len(wire) - len(rest)
+	}
 }
 
 // jsonBodyFragmentPayloads partitions a JSON request body into keyed, fixed-
@@ -684,7 +858,16 @@ func ceeAdmit(ctx context.Context, opts ceeAdmitOptions) ceeResult {
 	ceeCfg := opts.Config
 	et, fb, sc := opts.Entropy, opts.Fragments, opts.Scanner
 	logger, m := opts.Logger, opts.Metrics
-	if len(outbound) == 0 && len(keyPayload) == 0 && (pathPayload == nil || (len(pathPayload.segments) == 0 && !pathPayload.depthExceeded)) {
+	// The parts of a compressed body outside its decoded text are inspected
+	// and charged like the text, including when the text itself is empty.
+	var codingExtras [][]byte
+	for _, name := range ceeCodingStreams {
+		if extra := bodyFragmentPayloads[name]; len(extra) > 0 {
+			codingExtras = append(codingExtras, extra)
+		}
+	}
+	hasCodingExtras := len(codingExtras) > 0
+	if len(outbound) == 0 && len(keyPayload) == 0 && !hasCodingExtras && (pathPayload == nil || (len(pathPayload.segments) == 0 && !pathPayload.depthExceeded)) {
 		if opts.PartitionReason != "" {
 			m.RecordCrossRequestJSONPartitionFallback(opts.PartitionReason)
 		}
@@ -700,9 +883,12 @@ func ceeAdmit(ctx context.Context, opts ceeAdmitOptions) ceeResult {
 	// Skip recording for exempt domains (e.g. API polling endpoints with
 	// tokens in URLs that would exhaust the budget on normal traffic).
 	entropyExempt := ceeEntropyExempt(targetURL, append(append([]string(nil), ceeCfg.EntropyBudget.ExemptDomains...), config.ShippedChallengeProviderHosts()...))
-	if et != nil && ceeCfg.EntropyBudget.Enabled && !entropyExempt && (len(outbound) > 0 || len(keyPayload) > 0) {
+	if et != nil && ceeCfg.EntropyBudget.Enabled && !entropyExempt && (len(outbound) > 0 || len(keyPayload) > 0 || hasCodingExtras) {
 		if len(outbound) > 0 {
 			et.Record(identity, outbound)
+		}
+		for _, extra := range codingExtras {
+			et.Record(identity, extra)
 		}
 		if len(keyPayload) > 0 {
 			et.Record(identity, keyPayload)
@@ -729,6 +915,7 @@ func ceeAdmit(ctx context.Context, opts ceeAdmitOptions) ceeResult {
 	// reassembly is disabled or unavailable would forward an uninspected
 	// request: a fail-open in the one direction this stream exists to close.
 	if pathPayload != nil && pathPayload.depthExceeded {
+		m.BeginEgressCheck().Finish(metrics.EgressUnverified)
 		m.RecordCrossRequestPathDepthExceeded()
 		detail := fmt.Sprintf("URL path exceeds CEE depth cap (%d segments); request cannot be safely inspected",
 			scanner.MaxPathPositions)
@@ -788,8 +975,13 @@ func ceeAdmit(ctx context.Context, opts ceeAdmitOptions) ceeResult {
 			}
 			bodyAppends = append(bodyAppends, appendItem)
 		}
+		var batchCheck metrics.EgressCheck
+		if len(bodyAppends) > 0 {
+			batchCheck = m.BeginEgressCheck()
+		}
 		appendResult, bodyMatches := fb.AppendAndScanOwnedBatch(ctx, identity, bodyAppends, sc)
-		if appendResult != (scanner.FragmentAppendResult{}) {
+		batchCheck.Finish(egressobserve.Fragments(appendResult, bodyMatches, len(bodyAppends), sc == nil))
+		if appendResult.Refused() {
 			return *ceeFragmentEvaluate(ctx, appendResult, nil, sctx)
 		}
 		for _, matches := range bodyMatches {
@@ -874,7 +1066,9 @@ func ceeFragmentScanInGroup(ctx context.Context, bufferKey, group string, data [
 	}
 	stream := sctx.Identity.Stream(strings.TrimPrefix(bufferKey, sctx.SessionKey))
 	budget := sctx.Identity.Stream(strings.TrimPrefix(group, sctx.SessionKey))
+	fragmentCheck := sctx.Metrics.BeginEgressCheck()
 	appendResult, matches := fb.AppendAndScanOwnedInGroup(ctx, sctx.Identity, budget, stream, data, sctx.Scanner)
+	fragmentCheck.Finish(egressobserve.Fragments(appendResult, [][]scanner.DLPMatch{matches}, 1, sctx.Scanner == nil))
 	return ceeFragmentEvaluate(ctx, appendResult, matches, sctx)
 }
 
@@ -889,7 +1083,9 @@ func ceeFragmentScanSegments(ctx context.Context, bufferKey string, payload *cee
 	// Over-depth paths are denied earlier in ceeAdmit, before the
 	// fragment-reassembly gate, so they never reach this point.
 	stream := sctx.Identity.Stream(strings.TrimPrefix(bufferKey, sctx.SessionKey))
+	fragmentCheck := sctx.Metrics.BeginEgressCheck()
 	appendResult, matches := fb.AppendAndScanPathSegmentsOwned(ctx, sctx.Identity, stream, payload.segments, sctx.Scanner)
+	fragmentCheck.Finish(egressobserve.Fragments(appendResult, [][]scanner.DLPMatch{matches}, 1, sctx.Scanner == nil))
 	return ceeFragmentEvaluate(ctx, appendResult, matches, sctx)
 }
 
@@ -956,14 +1152,37 @@ func ceeFragmentEvaluate(ctx context.Context, appendResult scanner.FragmentAppen
 			}
 		}
 	}
+	// Join the shared enforce floor. Callers pass the action ceeEffectiveConfig
+	// already downgraded, and a nil config fails closed for a configured block.
+	// A core credential short-circuits that downgrade. An inspection limit
+	// keeps the refusal it already attributed.
+	coreFragment := scanner.HasCoreFragmentMatch(matches)
+	if !inspectionLimit && coreFragment {
+		for _, match := range matches {
+			if config.IsCoreDLPPatternName(match.PatternName) {
+				primary = match
+				break
+			}
+		}
+	}
 	detail := fmt.Sprintf("fragment reassembly DLP match: %s", primary.PatternName)
+	if cause := primary.InspectionDetail(); cause != "" {
+		detail += "; " + cause
+	}
+	if !inspectionLimit && coreFragment {
+		detail = fmt.Sprintf("fragment reassembly DLP match: %s; core pattern cannot be downgraded", primary.PatternName)
+	}
 	actx := newHTTPAuditContext(ctx, logger, httpAuditEvent{Method: "CEE", TargetURL: targetURL, ClientIP: clientIP, RequestID: requestID, Agent: agent})
-	if ceeCfg.Action == config.ActionBlock || inspectionLimit {
+	if inspectionLimit || enforcedBlock(nil, ceeCfg.Action, coreFragment) {
 		logger.LogBlocked(actx, "cross_request_fragment", detail)
+		reason := ceereason.ClientFragmentMatch
+		if cause := primary.InspectionDetail(); cause != "" {
+			reason += "; " + cause
+		}
 		return &ceeResult{
 			Blocked:     true,
 			FragmentHit: true,
-			Reason:      ceereason.ClientFragmentMatch,
+			Reason:      reason,
 			BlockKind:   primary.PatternName,
 		}
 	}
@@ -989,6 +1208,8 @@ func ceeRecordSignals(result ceeResult, sm *SessionManager, sessionKey string, t
 		ClientIP:  clientIP,
 		RequestID: requestID,
 	}
+	// Fragment DLP is derived from outbound client content, so it remains
+	// session-wide. Server response signals are recorded in destination lanes.
 	if result.FragmentHit {
 		sig := session.SignalWarning
 		if result.Blocked {
@@ -1006,6 +1227,7 @@ type ceeSignalParams struct {
 	Result      ceeResult
 	Sessions    *SessionManager
 	SessionKey  string // the folded CEE key (see ceeSessionKey)
+	Scope       string // destination of the request
 	AdaptiveCfg *config.AdaptiveEnforcement
 	Logger      *audit.Logger
 	Metrics     *metrics.Metrics
@@ -1025,5 +1247,5 @@ func ceeRecordSignalsAndBlockAll(p ceeSignalParams) (session.Recorder, bool) {
 	if rec == nil {
 		return nil, true
 	}
-	return rec, decide.UpgradeAction("", rec.EscalationLevel(), p.AdaptiveCfg) == config.ActionBlock
+	return rec, decide.UpgradeAction("", rec.EffectiveEscalationLevel(p.Scope), p.AdaptiveCfg) == config.ActionBlock
 }

@@ -15,11 +15,13 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
 
+	"github.com/luckyPipewrench/pipelock/internal/ael"
 	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/contract/proxydecision"
@@ -34,6 +36,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/sandbox"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 	"github.com/luckyPipewrench/pipelock/internal/signing"
+	"github.com/luckyPipewrench/pipelock/internal/verification"
 )
 
 // GuardLaunchOptions is the fully resolved operator request.
@@ -44,6 +47,8 @@ type GuardLaunchOptions struct {
 	Workspace string
 	Command   []string
 	Stderr    io.Writer
+
+	nativeAELCapacityLimit int64
 }
 
 // GuardPreflight validates the runtime contract and probes every required
@@ -59,6 +64,17 @@ func GuardPreflight(cfg *config.Config, profile, workspace string, command []str
 	if err := validateGuardRuntimeObjects(cfg, profile); err != nil {
 		return sandbox.PreflightResult{}, err
 	}
+	requirements := sandbox.PreflightRequirements{
+		RequireNetNS:        true,
+		RequireProxyHandler: true,
+		RequireLandlock:     true,
+		MinimumLandlockABI:  guardfs.MinimumABI,
+	}
+	// Report the platform refusal in the usual preflight format before
+	// attempting Linux executable lookup on a native Windows path.
+	if runtime.GOOS != "linux" {
+		return sandbox.PreflightWithRequirements(resolved, command, nil, requirements), nil
+	}
 	executable, err := resolveGuardExecutable(command, resolved)
 	if err != nil {
 		return sandbox.PreflightResult{}, err
@@ -71,16 +87,23 @@ func GuardPreflight(cfg *config.Config, profile, workspace string, command []str
 		return sandbox.PreflightResult{}, err
 	}
 	policy.AllowRWDirs = existingGuardPreflightDirs(policy.AllowRWDirs)
-	return sandbox.PreflightWithRequirements(resolved, command, &policy, sandbox.PreflightRequirements{
-		RequireNetNS:        true,
-		RequireProxyHandler: true,
-		RequireLandlock:     true,
-		MinimumLandlockABI:  guardfs.MinimumABI,
-	}), nil
+	result := sandbox.PreflightWithRequirements(resolved, command, &policy, requirements)
+	// The workspace is always writable. A missing erratum fix withholds
+	// cross-directory rename/link without making an otherwise ready launch fail.
+	if guardReferErratumMissing() {
+		result.Warnings = append(result.Warnings, guardfs.ReferWithheldReason)
+	}
+	return result, nil
 }
+
+// guardReferErratumMissing is a variable so tests can simulate an unpatched kernel.
+var guardReferErratumMissing = guardfs.ReferErratumMissing
 
 // LaunchGuard runs an operator command under the Linux HTTP/HTTPS preview.
 func LaunchGuard(opts GuardLaunchOptions) error {
+	if runtime.GOOS != "linux" {
+		return fmt.Errorf("%w: guard requires Linux", sandbox.ErrUnavailable)
+	}
 	return launchGuard(opts, sandbox.LaunchStandalone)
 }
 
@@ -91,6 +114,10 @@ func launchGuard(opts GuardLaunchOptions, launchStandalone func(sandbox.Standalo
 	if len(opts.Command) == 0 {
 		return errors.New("guard command is empty")
 	}
+	if opts.Stderr == nil {
+		opts.Stderr = io.Discard
+	}
+	opts.Stderr = &stderrSyncWriter{w: opts.Stderr}
 	opts.Config = opts.Config.Clone()
 	if err := opts.Config.ResolveRuntimeCredentials(); err != nil {
 		return err
@@ -157,7 +184,7 @@ func launchGuard(opts GuardLaunchOptions, launchStandalone func(sandbox.Standalo
 
 	guardMetrics := metrics.New()
 	baseCtx := ctxOrBackground(opts.Context)
-	evidence, err := newGuardEvidence(baseCtx, runtimeCfg, sc, guardMetrics, opts.Stderr)
+	evidence, err := newGuardEvidence(baseCtx, runtimeCfg, sc, guardMetrics, opts.Stderr, ael.NewCapacity(opts.nativeAELCapacityLimit))
 	if err != nil {
 		return err
 	}
@@ -171,6 +198,13 @@ func launchGuard(opts GuardLaunchOptions, launchStandalone func(sandbox.Standalo
 		evidence.requiredFailure.CompareAndSwap(nil, &err)
 		cancel()
 	}
+	capacity := evidence.emitter.NativeCapacity()
+	var capacityWG sync.WaitGroup
+	watchNativeCapacity(ctx, &capacityWG, capacity, cancel, opts.Stderr)
+	defer func() {
+		cancel()
+		capacityWG.Wait()
+	}()
 	guardReady := make(chan struct{})
 	var guardReadyOnce sync.Once
 
@@ -179,6 +213,9 @@ func launchGuard(opts GuardLaunchOptions, launchStandalone func(sandbox.Standalo
 		return fmt.Errorf("create guard proxy: %w", err)
 	}
 	defer p.Close()
+	if err := p.LoadCertCache(runtimeCfg); err != nil {
+		return err
+	}
 	handler := p.Handler()
 	proxyHandler := func(conn net.Conn) {
 		select {
@@ -239,7 +276,12 @@ func launchGuard(opts GuardLaunchOptions, launchStandalone func(sandbox.Standalo
 	if failure := evidence.requiredFailure.Load(); failure != nil {
 		return fmt.Errorf("flight_recorder.require_receipts is enabled but Guard receipt emission failed: %w", *failure)
 	}
-	return launchErr
+	select {
+	case <-capacity.Stopped():
+		return capacity.StopError()
+	default:
+		return launchErr
+	}
 }
 
 func resolveGuardExecutable(command []string, workspace string) (string, error) {
@@ -341,15 +383,20 @@ func (e *guardEvidence) activateReceipts(proof guardfs.ExecutionProof) error {
 		}
 		_, _ = fmt.Fprintf(e.stderr, "  Receipts: ERROR - Guard pre-exec enforcement could not be emitted: %v\n", err)
 	}
+	var stop func(error)
 	if e.shards != nil {
-		e.stop = startStandaloneReceiptGroupLifecycle(e.ctx, e.heartbeat, e.shards, e.stderr, e.require, e.onRequiredFailure)
+		stop = startStandaloneReceiptGroupLifecycle(e.ctx, e.heartbeat, e.shards, e.stderr, e.require, e.onRequiredFailure)
 	} else {
-		e.stop = startStandaloneReceiptLifecycle(e.ctx, e.heartbeat, e.emitter, e.stderr, e.require, e.onRequiredFailure)
+		stop = startStandaloneReceiptLifecycle(e.ctx, e.heartbeat, e.emitter, e.stderr, e.require, e.onRequiredFailure)
 	}
+	e.stop = func() { stop(nil) }
 	return nil
 }
 
-func newGuardEvidence(ctx context.Context, cfg *config.Config, sc *scanner.Scanner, m *metrics.Metrics, stderr io.Writer) (*guardEvidence, error) {
+func newGuardEvidence(ctx context.Context, cfg *config.Config, sc *scanner.Scanner, m *metrics.Metrics, stderr io.Writer, nativeCapacity ...*ael.Capacity) (*guardEvidence, error) {
+	if err := refuseUnwiredReceiptV3(cfg); err != nil {
+		return nil, fmt.Errorf("creating Guard flight recorder: %w", err)
+	}
 	evidence := &guardEvidence{
 		stop: func() {}, ctx: ctx, heartbeat: cfg.FlightRecorder.HeartbeatIntervalDuration(),
 		stderr: stderr, require: cfg.FlightRecorder.RequireReceipts,
@@ -394,6 +441,12 @@ func newGuardEvidence(ctx context.Context, cfg *config.Config, sc *scanner.Scann
 	evidence.recorder = rec
 	var runSession string
 	if cfg.FlightRecorder.ReceiptChainCount() == 1 {
+		if len(privateKey) != 0 {
+			if err := verifyPredecessorAEL(rec, verification.Options{Context: ctx}, stderr); err != nil {
+				evidence.close()
+				return nil, err
+			}
+		}
 		runSession, err = acquireRunSession(rec)
 		if err != nil {
 			evidence.close()
@@ -415,6 +468,10 @@ func newGuardEvidence(ctx context.Context, cfg *config.Config, sc *scanner.Scann
 		evidence.close()
 		return nil, fmt.Errorf("loading Guard posture binding: %w", err)
 	}
+	var capacity *ael.Capacity
+	if len(nativeCapacity) > 0 {
+		capacity = nativeCapacity[0]
+	}
 	if cfg.FlightRecorder.ReceiptChainCount() > 1 {
 		shards, groupOpts, groupErr := buildServerReceiptShardGroup(receipt.EmitterConfig{
 			Recorder: rec, PrivKey: privateKey, ConfigHash: cfg.CanonicalPolicyHash(),
@@ -423,10 +480,11 @@ func newGuardEvidence(ctx context.Context, cfg *config.Config, sc *scanner.Scann
 			PostureBinding:      postureResult.Binding,
 			PostureAvailability: string(postureResult.Availability),
 			HeartbeatSeconds:    cfg.FlightRecorder.HeartbeatIntervalSecondsForReceipt(),
+			NativeCapacity:      capacity,
 		}, cfg.FlightRecorder.ReceiptChainCount(), cfg.FlightRecorder.SigningKeyPath, true)
 		if groupErr != nil {
 			evidence.close()
-			return nil, fmt.Errorf("opening Guard receipt shard group: %w", groupErr)
+			return nil, fmt.Errorf("opening Guard receipt shard group: %w", withNativePredecessorRestartHint(groupErr))
 		}
 		evidence.shards = shards
 		evidence.emitter = shards.ProcessEmitter()
@@ -439,6 +497,7 @@ func newGuardEvidence(ctx context.Context, cfg *config.Config, sc *scanner.Scann
 		Principal: "local", Actor: "pipelock", Metrics: m, PostureBinding: postureResult.Binding,
 		PostureAvailability: string(postureResult.Availability),
 		HeartbeatSeconds:    cfg.FlightRecorder.HeartbeatIntervalSecondsForReceipt(),
+		NativeCapacity:      capacity,
 		Session:             runSession,
 	})
 	if initErr := emitter.InitError(); errors.Is(initErr, receipt.ErrRetainedContent) {

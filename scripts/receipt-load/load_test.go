@@ -6,13 +6,14 @@ package main
 import (
 	"context"
 	"math"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/luckyPipewrench/pipelock/internal/testport"
 )
 
 // bodyDelay is how long the test origin holds a response body back after the
@@ -96,6 +97,9 @@ func TestBodyReadErrorsAreCounted(t *testing.T) {
 	if perf.BodyReadErrors != plan.measured || perf.Errors != 0 {
 		t.Fatalf("body_read_errors=%d errors=%d, want %d and 0", perf.BodyReadErrors, perf.Errors, plan.measured)
 	}
+	if len(perf.TransportErrorSamples) != 0 || len(perf.TransportErrorKinds) != 0 {
+		t.Fatalf("body read failures contributed transport diagnostics: %+v", perf)
+	}
 	if perf.Verdict != perfInvalid {
 		t.Fatal("a run whose bodies failed to read must not be a valid measurement")
 	}
@@ -106,12 +110,7 @@ func TestBodyReadErrorsAreCounted(t *testing.T) {
 
 func TestTransportErrorsAreCounted(t *testing.T) {
 	plan := newWorkload(3, 0, 4)
-	l, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	addr := l.Addr().String()
-	_ = l.Close() // nothing listens here now
+	addr := testport.Addr(t)
 	params := loadParams{client: &http.Client{Transport: &http.Transport{Proxy: nil}, Timeout: 2 * time.Second}, plan: plan, sinkAddr: addr, concurrency: 2}
 	res := runPhase(context.Background(), params, phaseMeasure, plan.measured)
 	perf := summarizeMeasured(plan, res, time.Second, res.samples)

@@ -93,6 +93,8 @@ func TestMCPMediaInspectionDenialWire(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			sc, cfg := newMCPScannerWithMediaPolicy(t)
+			strip := true
+			cfg.MediaPolicy.StripImageMetadata = &strip
 			logger, events := newListenerEventLogger(t)
 			line := `{"jsonrpc":"2.0","id":71,"result":{"content":[` + tc.content + `]}}`
 			var out bytes.Buffer
@@ -723,7 +725,11 @@ func testMCPListenerSetupDenials(t *testing.T) {
 			logger, events := newListenerEventLogger(t)
 			store := &setupCapacityStore{}
 			var calls atomic.Int32
-			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodPost || r.URL.Path != "/" {
+					rejectMisroutedMCPBackendRequest(t, w, r)
+					return
+				}
 				calls.Add(1)
 				w.Header().Set("Content-Type", tc.contentType)
 				if tc.contentType == "application/json" {
@@ -734,6 +740,7 @@ func testMCPListenerSetupDenials(t *testing.T) {
 				}
 			}))
 			t.Cleanup(upstream.Close)
+			probeMCPTestBackend(t, upstream.URL)
 			required := true
 			opts := MCPProxyOpts{Scanner: testScannerForHTTP(t), AuditLogger: logger, listenerStateTokenRequired: &required}
 			if tc.name == "capacity" {
@@ -764,3 +771,18 @@ func testMCPListenerSetupDenials(t *testing.T) {
 		})
 	}
 }
+
+func TestMCPListenerSSEReportsDownstreamFlushFailure(t *testing.T) {
+	out := &listenerFailedFlushWriter{ResponseRecorder: httptest.NewRecorder()}
+	adapted := &mcpListenerDenialWriter{ResponseWriter: out, descriptor: &mcpDenialAudit{}}
+	stream := &sseMessageWriter{w: adapted, responseWriter: adapted, flusher: out}
+	if err := stream.WriteMessage([]byte(`{"jsonrpc":"2.0","method":"notifications/resources/list_changed"}`)); !errors.Is(err, io.ErrClosedPipe) {
+		t.Fatalf("SSE flush error = %v, want closed pipe", err)
+	}
+}
+
+type listenerFailedFlushWriter struct {
+	*httptest.ResponseRecorder
+}
+
+func (*listenerFailedFlushWriter) FlushError() error { return io.ErrClosedPipe }

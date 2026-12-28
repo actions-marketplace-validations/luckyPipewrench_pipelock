@@ -22,6 +22,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/recorder"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
+	"github.com/luckyPipewrench/pipelock/internal/testwait"
 )
 
 // writeMCPCaptureProbeConfig writes a config that fires DLP (input args),
@@ -35,6 +36,8 @@ func writeMCPCaptureProbeConfig(t *testing.T) string {
 
 	configPath := filepath.Join(t.TempDir(), "pipelock.yaml")
 	content := `mode: balanced
+prompt_injection_detection:
+  enabled: true
 response_scanning:
   enabled: true
   action: block
@@ -82,13 +85,13 @@ func runMCPProxyStdin(t *testing.T, stdin string, args []string) (string, error)
 	select {
 	case err := <-done:
 		return stderr.String(), err
-	case <-time.After(mcpProxyRunHangBackstop):
+	case <-time.After(testwait.Deadline(mcpProxyRunHangBackstop)):
 		cancel()
 		select {
 		case err := <-done:
 			t.Fatalf("mcp proxy command did not complete within %s (hang backstop); Execute returned after cancellation with: %v",
 				mcpProxyRunHangBackstop, err)
-		case <-time.After(mcpProxyCancelGrace):
+		case <-time.After(testwait.Deadline(mcpProxyCancelGrace)):
 			t.Fatalf("mcp proxy command did not complete within %s and did not stop within %s after cancellation",
 				mcpProxyRunHangBackstop, mcpProxyCancelGrace)
 		}
@@ -398,6 +401,8 @@ func TestParseCaptureEscrowKey(t *testing.T) {
 		{name: "non-hex rejected", input: strings.Repeat("zz", escrowPublicKeyBytes), wantErr: true},
 		{name: "too short rejected", input: strings.Repeat("ab", 16), wantErr: true},
 		{name: "too long rejected", input: strings.Repeat("ab", 33), wantErr: true},
+		{name: "all-zero low-order rejected", input: strings.Repeat("00", escrowPublicKeyBytes), wantErr: true},
+		{name: "point-1 low-order rejected", input: "01" + strings.Repeat("00", escrowPublicKeyBytes-1), wantErr: true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

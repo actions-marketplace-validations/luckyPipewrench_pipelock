@@ -16,6 +16,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -23,6 +24,7 @@ import (
 
 	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
 	"github.com/luckyPipewrench/pipelock/internal/recorder"
@@ -1524,7 +1526,7 @@ func TestProxy_ReceiptEmission_PostFetchResponseScan(t *testing.T) {
 		Actor:      "test",
 	})
 
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8", "::1/128"}
 	cfg.ResponseScanning.Action = config.ActionBlock
@@ -1718,7 +1720,7 @@ func TestProxy_ReceiptEmission_PostFetchShieldOversize(t *testing.T) {
 		Actor:      "test",
 	})
 
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8", "::1/128"}
 	cfg.DLP.Patterns = nil
@@ -1745,12 +1747,14 @@ func TestProxy_ReceiptEmission_PostFetchShieldOversize(t *testing.T) {
 		t.Fatalf("parse upstream URL: %v", err)
 	}
 	wantReason := shieldOversizeBlockReason(upstreamURL.Hostname(), len(body), cfg.BrowserShield.MaxShieldBytes)
-	wantOutcome := receiptOutcomePattern("403", int64(len(body)), "shield_oversize")
 
 	handler := p.buildHandler(p.buildMux())
 	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/fetch?url="+upstream.URL+"/oversize", nil)
 	w := httptest.NewRecorder()
 	handler.ServeHTTP(w, req)
+	// bytes= is the upstream size; fetch adds the size it wrote to the client.
+	wantOutcome := receiptOutcomePattern("403", int64(len(body)), "shield_oversize") +
+		" delivered_bytes=" + strconv.Itoa(w.Body.Len())
 
 	if w.Code != http.StatusForbidden {
 		t.Fatalf("expected 403, got %d body=%s", w.Code, w.Body.String())
@@ -1959,7 +1963,7 @@ func TestProxy_ReceiptEmission_ForwardSizeExemptResponseScanBlock(t *testing.T) 
 		Actor:      "test",
 	})
 
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	cfg.ResponseScanning.Enabled = true
 	cfg.ResponseScanning.Action = config.ActionBlock

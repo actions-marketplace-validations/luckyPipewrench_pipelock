@@ -208,13 +208,14 @@ func TestProtocolLifecycleBodyParsingAndRouteRejection(t *testing.T) {
 	})
 
 	t.Run("request body reader failure blocks", func(t *testing.T) {
-		want := errors.New("body transport failed")
-		_, result := scanRequestBody(t.Context(), BodyScanRequest{
-			Body:     lifecycleFaultReader{err: want},
-			MaxBytes: 64,
-		})
-		if result.Clean || result.Action != config.ActionBlock || !strings.Contains(result.Reason, want.Error()) {
-			t.Fatalf("reader failure result = %+v, want block with transport error", result)
+		for cause, want := range map[error]string{
+			errors.New("body transport failed"): "read failed", // not repeated: it may quote the request
+			io.ErrUnexpectedEOF:                 "unexpected EOF",
+		} {
+			_, result := scanRequestBody(t.Context(), BodyScanRequest{Body: lifecycleFaultReader{err: cause}, MaxBytes: 64})
+			if result.Clean || result.Action != config.ActionBlock || result.Reason != "error reading request body: "+want {
+				t.Fatalf("reader failure result = %+v, want block with %q", result, want)
+			}
 		}
 	})
 
@@ -261,15 +262,16 @@ func TestProtocolLifecycleBodyParsingAndRouteRejection(t *testing.T) {
 		if err != nil {
 			t.Fatalf("CreateFormField: %v", err)
 		}
-		if _, err := io.WriteString(part, "oversized"); err != nil {
+		if _, err := io.WriteString(part, strings.Repeat("oversized", 12)); err != nil {
 			t.Fatalf("write part: %v", err)
 		}
 		if err := writer.Close(); err != nil {
 			t.Fatalf("close multipart writer: %v", err)
 		}
 
-		values, reason := extractMultipart([]byte(body.String()), writer.Boundary(), 2)
-		if values != nil || !strings.Contains(reason, "exceeds max_body_bytes") {
+		// The 45-byte part header fits; the 108-byte part body does not.
+		values, reason := extractMultipart([]byte(body.String()), writer.Boundary(), 64)
+		if values != nil || !strings.Contains(reason, "multipart part exceeds max_body_bytes") {
 			t.Fatalf("oversized part = (%v, %q), want rejection", values, reason)
 		}
 	})
@@ -277,7 +279,8 @@ func TestProtocolLifecycleBodyParsingAndRouteRejection(t *testing.T) {
 	t.Run("multipart parser caps part count", func(t *testing.T) {
 		var body strings.Builder
 		writer := multipart.NewWriter(&body)
-		for i := 0; i < maxMultipartParts; i++ {
+		// The documented cap is max 100 parts; one more is refused.
+		for i := 0; i <= maxMultipartParts; i++ {
 			part, err := writer.CreateFormField("field")
 			if err != nil {
 				t.Fatalf("CreateFormField: %v", err)

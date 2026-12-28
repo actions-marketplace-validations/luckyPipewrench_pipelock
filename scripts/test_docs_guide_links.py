@@ -12,6 +12,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from scripts.release_doc_versions import _load_registry, _source_values
+
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -33,7 +35,7 @@ class DocsGuideLinksTest(unittest.TestCase):
             (self.root / directory).mkdir(parents=True, exist_ok=True)
         for source in ("scripts/docs-check.sh", "examples/check_guide_links.py"):
             shutil.copyfile(ROOT / source, self.root / source)
-        for name in ("README.md", "CLAUDE.md", "CONTRIBUTING.md", "GOVERNANCE.md", "SECURITY.md"):
+        for name in ("README.md", "AGENTS.md", "CLAUDE.md", "CONTRIBUTING.md", "GOVERNANCE.md", "SECURITY.md"):
             (self.root / name).write_text("", encoding="utf-8")
         for name in (
             "guides/deployment-recipes.md", "guides/health.md", "guides/conductor.md", "guides/conductor-operator-runbook.md",
@@ -43,13 +45,17 @@ class DocsGuideLinksTest(unittest.TestCase):
             (self.root / "docs" / name).write_text("", encoding="utf-8")
         for name in ("ci-workflow.yaml", "ci-workflow-advanced.yaml"):
             shutil.copyfile(ROOT / "examples" / name, self.root / "examples" / name)
-        # The gate's unrelated brand, stats and Go checks remain in the script.
+        # The gate's unrelated brand, release registry and Go checks remain in the script.
         # Stub their executables so this test exercises only the documentation path.
         (self.root / "scripts/render_brand.py").write_text("print('brand-check fixture')\n", encoding="utf-8")
         (self.root / "scripts/check_kill_switch_source_count.py").write_text("", encoding="utf-8")
-        for command in ("make", "go"):
+        self.current_version = _source_values(ROOT, _load_registry(ROOT), None)["product"]
+        (self.root / "scripts/release_doc_versions.py").write_text(
+            f"print({self.current_version!r})\n", encoding="utf-8",
+        )
+        for command in ("go",):
             path = self.bin / command
-            path.write_text(f"#!/usr/bin/env bash\nprintf '%s\\n' '{command} fixture'\n", encoding="utf-8")
+            path.write_text(f"#!/usr/bin/env bash\nprintf '%s %s\\n' '{command} fixture' \"$*\"\n", encoding="utf-8")
             path.chmod(0o700)
         self.guide = self.root / "docs/guides/sample.md"
         self.readme = self.root / "examples/sample/README.md"
@@ -74,7 +80,7 @@ class DocsGuideLinksTest(unittest.TestCase):
         result = self.run_gate()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("example-guide-links: OK (1 guide/example relationships)", result.stdout)
-        for output in ("brand-check fixture", "make fixture", "go fixture", "docs-check: ok"):
+        for output in ("brand-check fixture", f"docs-check: release registry OK (v{self.current_version})", "go fixture", "AgentsRepoPathsExist(_RejectsDefects)?", "docs-check: ok"):
             self.assertIn(output, result.stdout)
 
     def test_missing_backlink_fails(self):
@@ -101,6 +107,33 @@ class DocsGuideLinksTest(unittest.TestCase):
         result = self.run_gate()
         self.assert_failure(result)
         self.assertIn("docs-check: failed: found stale gauntlet corpus count", result.stdout)
+
+    def test_stale_claim_in_agents_md_fails(self):
+        (self.root / "AGENTS.md").write_text("143 attack cases\n", encoding="utf-8")
+        result = self.run_gate()
+        self.assert_failure(result)
+        self.assertIn("docs-check: failed: found stale gauntlet corpus count", result.stdout)
+
+    def test_moving_image_tags_fail_for_both_release_namespaces(self):
+        for namespace in ("luckypipewrench", "pipelab-org"):
+            with self.subTest(namespace=namespace):
+                (self.root / "README.md").write_text(
+                    f"docker pull ghcr.io/{namespace}/pipelock:latest\n", encoding="utf-8",
+                )
+                result = self.run_gate()
+                self.assert_failure(result)
+                self.assertIn("moving Pipelock image tag", result.stdout)
+
+    def test_deployment_recipe_requires_digest_in_both_release_namespaces(self):
+        recipe = self.root / "docs/guides/deployment-recipes.md"
+        for namespace in ("luckypipewrench", "pipelab-org"):
+            with self.subTest(namespace=namespace):
+                recipe.write_text(
+                    f"    image: ghcr.io/{namespace}/pipelock:{self.current_version}\n", encoding="utf-8",
+                )
+                result = self.run_gate()
+                self.assert_failure(result)
+                self.assertIn("mutable Pipelock image tag in deployment recipe", result.stdout)
 
 
 if __name__ == "__main__":

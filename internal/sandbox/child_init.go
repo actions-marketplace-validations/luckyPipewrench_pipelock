@@ -24,6 +24,18 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/processexec"
 )
 
+// activatePrivateNetwork reports success only after the bridge can use loopback.
+func activatePrivateNetwork(needLoopback bool) {
+	if needLoopback {
+		if err := bringUpLoopback(); err != nil {
+			_, _ = fmt.Fprintf(os.Stderr, "[sandbox] loopback: %v\n", err)
+			_, _ = fmt.Fprintln(os.Stderr, "[sandbox] network: REFUSED (couldn't start the private network, command not run)")
+			exitSandboxProcess(1)
+		}
+	}
+	_, _ = fmt.Fprintln(os.Stderr, "[sandbox] network: ACTIVE (isolated namespace)")
+}
+
 // RunInit is the entry point for the MCP sandbox-init child process.
 // It applies all containment layers, then execs the real command.
 // This function does not return on success (syscall.Exec replaces the process).
@@ -109,11 +121,8 @@ func RunInit() {
 	llStatus, llErr := ApplyLandlock(policy, socketPath)
 	reportLayer(os.Stderr, llStatus, llErr)
 
-	// Set no_new_privs (MUST come before seccomp).
-	if err := SetNoNewPrivs(); err != nil {
-		_, _ = fmt.Fprintf(os.Stderr, "[sandbox] no_new_privs: %v\n", err)
-	}
-
+	// ApplySeccomp owns the pinned no_new_privs prerequisite. Setting it here
+	// could modify a different runtime thread before filter installation.
 	// Apply seccomp filter (syscall restriction).
 	// Strict mode blocks clone3 entirely (no namespace escape via BPF limitation).
 	scStatus, scErr := ApplySeccomp(strict)
@@ -134,15 +143,8 @@ func RunInit() {
 			"[sandbox] WARNING: best-effort network mode relies on HTTP(S)_PROXY env; a child process that clears those can bypass pipelock. "+
 				"For kernel-enforced isolation, run under a user namespace (CLONE_NEWUSER) or use the companion-proxy topology from `pipelock init sidecar`.\n")
 	} else {
-		_, _ = fmt.Fprintf(os.Stderr, "[sandbox] network: ACTIVE (isolated namespace)\n")
-		if socketPath != "" {
-			// MCP stdio servers only need loopback when the bridge is wired.
-			// Keeping it down otherwise preserves the empty-netns posture.
-			if err := bringUpLoopback(); err != nil {
-				_, _ = fmt.Fprintf(os.Stderr, "[sandbox] loopback: %v\n", err)
-				exitSandboxProcess(1)
-			}
-		}
+		// Stdio servers without a bridge keep the empty network namespace.
+		activatePrivateNetwork(socketPath != "")
 	}
 
 	// Report summary.
@@ -264,12 +266,15 @@ func runInitWithBridge(command, env []string, workspace, socketPath string, sigC
 	childCmd.Env = env
 	childCmd.Dir = workspace
 
-	if err := startSandboxTarget(childCmd, filesystem); err != nil {
+	target, err := startSandboxTarget(childCmd, filesystem)
+	if err != nil {
 		cancel()
 		bridge.Close()
 		_, _ = fmt.Fprintf(os.Stderr, "[sandbox] command error: %v\n", err)
 		exitSandboxProcess(1)
 	}
+
+	defer target.Close()
 
 	waitCh := make(chan error, 1)
 	go func() {
@@ -280,11 +285,15 @@ func runInitWithBridge(command, env []string, workspace, socketPath string, sigC
 		select {
 		case sig := <-sigCh:
 			if sig != nil && childCmd.Process != nil {
-				_ = childCmd.Process.Signal(sig)
+				if err := target.Signal(sig); err != nil && !errors.Is(err, os.ErrProcessDone) {
+					_, _ = fmt.Fprintf(os.Stderr, "[sandbox] forward signal: %v\n", err)
+				}
 			}
 		case err := <-waitCh:
 			cancel()
 			bridge.Close()
+			// exitBridgeChild can call os.Exit, which skips deferred calls.
+			target.Close()
 			exitBridgeChild(err)
 			return
 		}

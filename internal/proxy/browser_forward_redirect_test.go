@@ -215,7 +215,7 @@ func TestBrowserForwardRedirectLocationProvenance(t *testing.T) {
 				}
 				found := false
 				for _, rcpt := range recorded {
-					if rcpt.ActionRecord.Verdict == config.ActionBlock && rcpt.ActionRecord.Target == base+"/start" && rcpt.ActionRecord.Pattern == "ambiguous redirect location" {
+					if rcpt.ActionRecord.Verdict == config.ActionBlock && rcpt.ActionRecord.Target == base && rcpt.ActionRecord.Pattern == "ambiguous redirect location" {
 						if err := receipt.VerifyWithKey(rcpt, rph.pubHex); err != nil {
 							t.Fatalf("verify redirect block receipt: %v", err)
 						}
@@ -265,7 +265,10 @@ func TestBrowserForwardRedirectReplayAdmission(t *testing.T) {
 				}
 				origin.Start()
 				t.Cleanup(origin.Close)
-				client, base, _, _ := newBrowserContractProxyClient(t, origin.URL, allowBrowserRedirectOtherHost)
+				client, base, _, _ := newBrowserContractProxyClient(t, origin.URL, func(cfg *config.Config) {
+					allowBrowserRedirectOtherHost(cfg)
+					cfg.Taint.Enabled = false
+				})
 				resp, body, err := browserContractRequest(t, client, http.MethodPost, base+"/start", payload)
 				want := status
 				if crossOrigin {
@@ -310,6 +313,7 @@ func TestBrowserForwardRedirectActualRequestReadmitted(t *testing.T) {
 			t.Cleanup(origin.Close)
 			client, base, _, p := newBrowserContractProxyClient(t, origin.URL, func(cfg *config.Config) {
 				cfg.RequestBodyScanning.Action = config.ActionBlock
+				cfg.Taint.Enabled = false
 				cfg.DLP.Patterns = append(cfg.DLP.Patterns, config.DLPPattern{Name: "Synthetic auth marker", Regex: marker})
 				cfg.FlightRecorder.RequireReceipts = change == "receipt_unavailable"
 			})
@@ -444,7 +448,7 @@ func TestBrowserForwardRedirectAccountingAndFetchParity(t *testing.T) {
 				t.Fatalf("unique action IDs=%d, want %d", len(ids), len(responseIDs))
 			}
 			recorded := rph.findReceipts(t)
-			for n, id := range responseIDs {
+			for _, id := range responseIDs {
 				if id == "" {
 					t.Fatal("required receipt header missing")
 				}
@@ -452,7 +456,7 @@ func TestBrowserForwardRedirectAccountingAndFetchParity(t *testing.T) {
 				found := false
 				for _, rcpt := range recorded {
 					ar := rcpt.ActionRecord
-					if ar.ActionID == id && ar.Transport == mode && ar.Target == base+fmt.Sprintf("/hop/%d", n) && ar.Verdict == config.ActionAllow {
+					if ar.ActionID == id && ar.Transport == mode && ar.Target == base && ar.Verdict == config.ActionAllow {
 						found = true
 					}
 				}

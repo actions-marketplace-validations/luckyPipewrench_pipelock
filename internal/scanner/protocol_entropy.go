@@ -4,7 +4,6 @@
 package scanner
 
 import (
-	"fmt"
 	"math"
 	"net/url"
 	"regexp"
@@ -35,6 +34,14 @@ const (
 	// a static asset name before its path segment is scored. Rollup's default
 	// hash length is eight: src/utils/hashPlaceholders.ts, DEFAULT_HASH_SIZE.
 	maxAssetHashSlotLen = 8
+
+	// pathStructureDelimiters are the RFC 3986 section 3.3 path sub-delims except
+	// '+' (a Base64 character), plus ':' and '@'.
+	pathStructureDelimiters = "!$&'()*,;=:@"
+
+	// maxPathStructureDelimiters bounds the delimiters a segment may have set
+	// aside. The value is chosen, not published.
+	maxPathStructureDelimiters = 8
 )
 
 // assetExtensions are the static asset suffixes whose trailing build-hash
@@ -193,7 +200,10 @@ func assetEntropySubject(segment string) string {
 // pathSegmentEntropy measures one path segment. It reports the entropy and
 // whether it exceeded the gate.
 func (s *Scanner) pathSegmentEntropy(segment string) (float64, bool) {
-	subject := assetEntropySubject(segment)
+	return s.pathSubjectEntropy(assetEntropySubject(segment))
+}
+
+func (s *Scanner) pathSubjectEntropy(subject string) (float64, bool) {
 	if len(subject) < s.entropyMinLen {
 		return 0, false
 	}
@@ -220,30 +230,207 @@ func releaseFilenameEntropySubject(tag, segment string) string {
 	return before + after
 }
 
-// pathEntropy scores every segment, allowing a repeated release version only in
-// the final filename and only from its immediate predecessor. Earlier segments
-// are still scored in full. The original score is checked first: deleting text
-// can raise Shannon entropy and must never introduce a new block.
+// Package filename grammars are anchored and case-sensitive. Every expression
+// captures the version (including the package release) in group 2.
+var packageFilenameREs = []*regexp.Regexp{
+	// dpkg-name(1): package_version_architecture.package-type. A colon (epoch)
+	// never matches, which fails closed.
+	// https://man7.org/linux/man-pages/man1/dpkg-name.1.html
+	// Debian Policy 5.6.7 and 5.6.12 define package and version characters:
+	// https://www.debian.org/doc/debian-policy/ch-controlfields.html
+	// Require a digit first (Policy says "should"); a revision follows the
+	// last hyphen and is nonempty. Debian Policy 11.1 defers the architecture
+	// list to dpkg-architecture -L; every name it lists is lower-case
+	// alphanumerics joined by hyphens:
+	// https://www.debian.org/doc/debian-policy/ch-customized-programs.html#architecture-specification-strings
+	regexp.MustCompile(`^([a-z0-9][a-z0-9+.-]+)_([0-9][A-Za-z0-9.+~]*(?:-[A-Za-z0-9.+~-]*[A-Za-z0-9.+~])?)_([a-z0-9]+(?:-[a-z0-9]+)*)\.(?:deb|udeb)$`),
+	// RPM name-version-release.arch.rpm: the greedy name and hyphen-free
+	// version/release parse from the right. Name characters follow Fedora:
+	// https://docs.fedoraproject.org/en-US/packaging-guidelines/Naming/
+	// RPM's default _build_name_fmt defines the filename fields:
+	// https://github.com/rpm-software-management/rpm/blob/master/macros.in
+	// Version/release characters follow RPM's spec; require alphanumeric
+	// starts and an alphanumeric/underscore architecture as a strict subset:
+	// https://rpm.org/docs/latest/manual/spec.html
+	regexp.MustCompile(`^([A-Za-z0-9][A-Za-z0-9+._-]*)-([A-Za-z0-9][A-Za-z0-9._+~^]*-[A-Za-z0-9][A-Za-z0-9._+~^]*)\.([A-Za-z0-9_]+)\.rpm$`),
+	// Alpine pkgname-pkgver-rpkgrel.apk, with numeric pkgrel and the
+	// documented digit/dot/letter/suffix version grammar. Conservatively
+	// recognize only lower-case alphanumeric/hyphen package names:
+	// https://wiki.alpinelinux.org/wiki/APKBUILD_Reference#pkgname
+	// https://wiki.alpinelinux.org/wiki/APKBUILD_Reference#pkgver
+	// https://wiki.alpinelinux.org/wiki/APKBUILD_Reference#pkgrel
+	regexp.MustCompile(`^([a-z0-9][a-z0-9-]*)-([0-9]+(?:\.[0-9]+)*[a-z]?(?:_(?:alpha|beta|pre|rc|cvs|svn|git|hg|p)[0-9]*)*-r[0-9]+)\.apk$`),
+}
+
+const (
+	// PEP 427 and PEP 491 define the wheel filename and digit-led build tag.
+	// The PyPA binary distribution spec applies PEP 503 name normalization
+	// with underscores in place of hyphens, and accepts older dots and capitals.
+	wheelDistribution = `[A-Za-z0-9]+(?:[._][A-Za-z0-9]+)*`
+	wheelBuild        = `[0-9][A-Za-z0-9._]*`
+	// PEP 440 Appendix B canonical version, plus the normalized local label.
+	wheelNumber  = `(?:0|[1-9][0-9]*)`
+	wheelVersion = `(?:[1-9][0-9]*!)?` + wheelNumber + `(?:\.` + wheelNumber + `)*` +
+		`(?:(?:a|b|rc)` + wheelNumber + `)?(?:\.post` + wheelNumber + `)?(?:\.dev` + wheelNumber + `)?` +
+		`(?:\+[a-z0-9]+(?:\.[a-z0-9]+)*)?`
+
+	// PEP 425 names the Python implementations and defines version and ABI tags.
+	// PyPA packaging/tags.py defines the CPython ABI flags, abi3t, PyPy ABI,
+	// and GraalPy forms. GraalPy SOABI normalizes to graalpy_<pyver>_native,
+	// or graalpy<graalver>_<pyver>_native when it leads with a GraalPy version.
+	// Unknown implementation and ABI names keep their score.
+	// https://github.com/pypa/packaging/blob/main/src/packaging/tags.py
+	wheelPythonTag = `(?:py|cp|ip|pp|jy|graalpy)[0-9]+(?:_[0-9]+)*`
+	wheelABITag    = `none|abi3t?|cp[0-9]+t?d?m?u?|pypy[0-9]+_pp[0-9]+|graalpy(?:[0-9]+)?_[0-9]+_native`
+
+	// PEP 600 defines the legacy manylinux aliases and the numeric libc
+	// version slots. PEP 656 uses the same shape for musllinux. Architectures
+	// below come from PEP 425, PEP 600, and the PyPA manylinux image list.
+	// https://github.com/pypa/manylinux#readme
+	wheelX86Arch     = `(?:i686|x86_64)`
+	wheelLegacyArch  = `(?:i686|x86_64|aarch64|armv7l|ppc64|ppc64le|s390x)`
+	wheelLinuxArch   = `(?:i386|i686|x86_64|aarch64|armv7l|ppc64|ppc64le|s390x|riscv64)`
+	wheelPlatformTag = `any|win32|win_amd64|win_arm64|linux_` + wheelLinuxArch +
+		`|(?:manylinux|musllinux)_[0-9]+_[0-9]+_` + wheelLinuxArch +
+		`|manylinux(?:1|2010)_` + wheelX86Arch + `|manylinux2014_` + wheelLegacyArch +
+		// PyPA Platform Compatibility Tags specifies the macOS, Android and
+		// iOS tag families. CPython sysconfig publishes the Windows forms.
+		// https://packaging.python.org/en/latest/specifications/platform-compatibility-tags/
+		`|macosx_[0-9]+_[0-9]+_(?:arm64|i386|ppc|ppc64|x86_64|universal2?|intel|fat|fat3|fat64)` +
+		`|android_[1-9][0-9]*_(?:armeabi_v7a|arm64_v8a|x86|x86_64)` +
+		`|ios_[1-9][0-9]*_[0-9]+_(?:arm64_iphoneos|arm64_iphonesimulator|x86_64_iphonesimulator)` +
+		// packaging's Emscripten platform tag is
+		// pyemscripten_<PYEMSCRIPTEN_PLATFORM_VERSION>_wasm32. The sampled
+		// versions are underscore-separated numbers, as in pyemscripten_2026_0_wasm32.
+		`|pyemscripten_[0-9]+(?:_[0-9]+)*_wasm32`
+)
+
+// PEP 425 allows a dot-separated set in each tag field without a count limit.
+func wheelTagSet(tag string) string {
+	return `(?:` + tag + `)(?:\.(?:` + tag + `))*`
+}
+
+var wheelFilenameRE = regexp.MustCompile(`^(` + wheelDistribution + `-` + wheelVersion + `(?:-` + wheelBuild + `)?)-` +
+	wheelTagSet(wheelPythonTag) + `-` + wheelTagSet(wheelABITag) + `-` + wheelTagSet(wheelPlatformTag) + `$`)
+
+// wheelFilenameEntropySubject identifies a wheel or PEP 658 metadata suffix.
+// It returns a stem only when the complete basename matches the wheel grammar.
+// Compatibility tags are publisher-controlled, and a complete stem can still
+// pass the existing minimum-length or entropy check.
+func wheelFilenameEntropySubject(segment string) (stem string, wheel bool) {
+	filename, wheel := strings.CutSuffix(strings.TrimSuffix(segment, ".metadata"), ".whl")
+	if !wheel {
+		return "", false
+	}
+	match := wheelFilenameRE.FindStringSubmatchIndex(filename)
+	if match == nil {
+		return "", true
+	}
+	return filename[match[2]:match[3]], true
+}
+
+// packageFilenameEntropySubjects splits a recognized filename into its version
+// and the remaining bytes, preserving both surrounding separators. Each subject
+// is scored exactly as its own path segment would be, including the
+// minimum-length floor; a package version can contain arbitrary data.
+func packageFilenameEntropySubjects(segment string) (remainder, version string, ok bool) {
+	for _, re := range packageFilenameREs {
+		match := re.FindStringSubmatchIndex(segment)
+		if match != nil {
+			start, end := match[4], match[5] // Capture group 2.
+			return segment[:start] + segment[end:], segment[start:end], true
+		}
+	}
+	return "", "", false
+}
+
+// pathEntropy scores every segment. Only the final filename may discount a
+// repeated release version from its immediate predecessor, or split a package
+// version into a separately scored subject, or score a wheel stem. Earlier
+// segments are scored in full.
+// The original score is checked first: splitting or deleting text can raise
+// Shannon entropy and must never introduce a new block.
 func (s *Scanner) pathEntropy(path string) (float64, bool) {
 	return s.pathEntropySkipping(path, nil)
 }
 
+// pathSegmentStructureAllows reports whether a blocked request-path segment
+// passes once URL addressing syntax is accounted for. It never adds a block.
+// Identifiers such as composite site IDs are left to origin-issued ID relief.
+func (s *Scanner) pathSegmentStructureAllows(segment string) bool {
+	delimCount := 0
+	for i := 0; i < len(segment); i++ {
+		if strings.IndexByte(pathStructureDelimiters, segment[i]) >= 0 {
+			delimCount++
+		}
+	}
+	if delimCount == 0 || delimCount > maxPathStructureDelimiters {
+		return false
+	}
+	parts := strings.FieldsFunc(segment, func(r rune) bool {
+		return strings.ContainsRune(pathStructureDelimiters, r)
+	})
+	for _, p := range parts {
+		if _, blocked := s.pathSegmentEntropy(p); blocked {
+			return false
+		}
+	}
+	joined := strings.Join(parts, "")
+	if len(joined) < s.entropyMinLen || math.Log2(float64(len(joined))) <= s.entropyThreshold {
+		return false
+	}
+	_, blocked := s.pathSegmentEntropy(joined)
+	return !blocked
+}
+
 // pathEntropySkipping scores path like pathEntropy but leaves out each
 // segment skip accepts. Only a segment that would block is offered to skip.
+// It deliberately does not account for URL addressing syntax; only
+// requestPathEntropy does, for the request URL's own path.
 func (s *Scanner) pathEntropySkipping(path string, skip func(segment string) bool) (float64, bool) {
+	return s.pathEntropyScore(path, false, skip)
+}
+
+// requestPathEntropy scores the request URL's own path. Unlike paths of URLs
+// carried inside query values, it accounts for URL addressing syntax.
+func (s *Scanner) requestPathEntropy(path string, skip func(segment string) bool) (float64, bool) {
+	return s.pathEntropyScore(path, true, skip)
+}
+
+func (s *Scanner) pathEntropyScore(path string, structure bool, skip func(segment string) bool) (float64, bool) {
 	segments := strings.Split(path, "/")
 	for i, segment := range segments {
 		entropy, blocked := s.pathSegmentEntropy(segment)
+		if blocked && structure && s.pathSegmentStructureAllows(segment) {
+			blocked = false
+		}
 		if blocked && skip != nil && skip(segment) {
 			continue
 		}
 		if !blocked {
 			continue
 		}
-		if i > 0 && i == len(segments)-1 {
-			subject := releaseFilenameEntropySubject(segments[i-1], segment)
-			if subject != segment {
-				entropy, blocked = s.pathSegmentEntropy(subject)
+		if i == len(segments)-1 {
+			// A .whl suffix whose tags do not match stays on the whole-filename
+			// score, then the same release and package discounts as any other name.
+			if stem, wheel := wheelFilenameEntropySubject(segment); wheel && stem != "" {
+				entropy, blocked = s.pathSubjectEntropy(stem)
+			} else {
+				if i > 0 {
+					subject := releaseFilenameEntropySubject(segments[i-1], segment)
+					if subject != segment {
+						entropy, blocked = s.pathSegmentEntropy(subject)
+					}
+				}
+				if blocked {
+					if remainder, version, ok := packageFilenameEntropySubjects(segment); ok {
+						entropy, blocked = s.pathSegmentEntropy(remainder)
+						if versionEntropy, versionBlocked := s.pathSegmentEntropy(version); versionBlocked {
+							entropy = math.Max(entropy, versionEntropy)
+							blocked = true
+						}
+					}
+				}
 			}
 		}
 		if blocked {
@@ -398,16 +585,13 @@ func queryEntropyPairValues(pairs []queryEntropyPair, key string) []string {
 }
 
 // queryEntropyParamResult builds the block for a query value finding. The
-// reason keeps the queryEntropyParamReasonPrefix + quoted key shape that
-// remediation and explain consumers match on; a nested part is named after it.
-func (s *Scanner) queryEntropyParamResult(key string, f entropyFinding) Result {
-	reason := fmt.Sprintf(queryEntropyParamReasonPrefix+"%q (%.2f > %.2f threshold)", key, f.entropy, s.entropyThreshold)
-	if f.part != "" {
-		reason = fmt.Sprintf(queryEntropyParamReasonPrefix+"%q %s (%.2f > %.2f threshold)", key, f.part, f.entropy, s.entropyThreshold)
-	}
+// reason keeps queryEntropyParamReasonPrefix so remediation and explain still
+// match it, and names the parameter by position. A nested part is a
+// scanner-generated view name and is included after the position.
+func (s *Scanner) queryEntropyParamResult(position int, f entropyFinding) Result {
 	return Result{
 		Allowed: false,
-		Reason:  reason,
+		Reason:  queryEntropyPositionReason(queryEntropyParamReasonPrefix, position, f.part, f.entropy, s.entropyThreshold),
 		Scanner: ScannerEntropy,
 		Class:   ClassHeuristicEntropy,
 		Score:   math.Min(f.entropy/8.0, 1.0),

@@ -28,7 +28,10 @@ BUILD_GATE_RESULTS = (
     "CROSS_TARGET_RESULT",
     "HELM_RESULT",
     "BUILD_BINARIES_RESULT",
+    "FREEZE_RESULT",
+    "ARTIFACT_SMOKE_RESULT",
     "AGENT_REVIEW_CONTRACT_RESULT",
+    "BENCHMARK_SMOKE_RESULT",
 )
 # The subset a documentation-only pull request skips on purpose.
 DOCS_SKIPPABLE_RESULTS = (
@@ -37,6 +40,16 @@ DOCS_SKIPPABLE_RESULTS = (
     "CROSS_TARGET_RESULT",
     "HELM_RESULT",
     "BUILD_BINARIES_RESULT",
+    "FREEZE_RESULT",
+    "ARTIFACT_SMOKE_RESULT",
+    # Skippable only because the classifier ruled out benchmark inputs.
+    "BENCHMARK_SMOKE_RESULT",
+)
+# Additional tree-deterministic producers a verified identical-tree merge group
+# may skip; documentation-only pull requests still run them.
+QUEUE_SKIPPABLE_RESULTS = DOCS_SKIPPABLE_RESULTS + (
+    "LINT_POLICY_RESULT",
+    "CONFIG_EXAMPLES_RESULT",
 )
 
 
@@ -71,6 +84,46 @@ class CISecurityWorkflowTest(unittest.TestCase):
         self.cross_target = job_block(self.workflow, "test-cross-target")
         self.build_binaries = job_block(self.workflow, "build-binaries")
         self.build = job_block(self.workflow, "build")
+
+    def test_changed_test_classifier_fails_closed(self) -> None:
+        script = step_script(job_block(self.workflow, "test-changed-race-go126"), "Detect test source changes")
+        for event, merge_status, diff_status, want, output in (
+            ("pull_request", 0, 0, 0, "base=base\nhead=head\nchanged=false"),
+            ("merge_group", 0, 1, 0, "base=base\nhead=head\nchanged=true"),
+            ("pull_request", 1, 0, 1, ""),
+            ("pull_request", 0, 128, 128, "base=base\nhead=head"),
+            ("unknown", 0, 0, 1, ""),
+        ):
+            with self.subTest(event=event, merge=merge_status, diff=diff_status), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                git = root / "git"
+                git.write_text(
+                    "#!/bin/bash\n"
+                    'if [ "$1" = "-C" ]; then shift 2; fi\n'
+                    'case "$1" in\n'
+                    "  rev-parse) rev=\"${3%'^{commit}'}\"; if [ \"$rev\" = \"HEAD\" ]; then echo head; else echo \"$rev\"; fi ;;\n"
+                    '  rev-list) echo "head parent" ;;\n'
+                    '  merge-base) if [ "$MERGE_STATUS" -eq 0 ]; then echo base; fi; exit "$MERGE_STATUS" ;;\n'
+                    '  diff) exit "$DIFF_STATUS" ;;\n'
+                    "esac\n"
+                )
+                git.chmod(0o700)
+                target = root / "output"
+                target.touch()
+                env = {
+                    **os.environ,
+                    "PATH": str(root) + os.pathsep + os.environ["PATH"],
+                    "EVENT_NAME": event,
+                    "BASE_SHA": "base",
+                    "HEAD_SHA": "head",
+                    "PR_HEAD_SHA": "head",
+                    "MERGE_STATUS": str(merge_status),
+                    "DIFF_STATUS": str(diff_status),
+                    "GITHUB_OUTPUT": str(target),
+                }
+                result = subprocess.run(["bash", "-c", script], cwd=ROOT, env=env, capture_output=True, text=True)
+                self.assertEqual(result.returncode, want, result.stderr)
+                self.assertEqual(target.read_text().strip(), output)
 
     def assert_govulncheck_contract(self, job: str) -> None:
         self.assertIn(
@@ -113,6 +166,13 @@ exit "$DEFAULT_STATUS"
                 capture_output=True,
             )
             return result.returncode, calls.read_text(encoding="utf-8").splitlines()
+
+    def test_scanner_build_retries_modules_in_trusted_tree(self) -> None:
+        security = self.workflow.split("  security-scan:", 1)[1].split("  changed-files:", 1)[0]
+        script = step_script(security, "Build scanner from origin/main")
+        self.assertIn('git worktree add --detach "${build_tree}" "${main_sha}"', script)
+        self.assertLess(script.index('cd "${build_tree}"'), script.index("bash scripts/ci-retry.sh go mod download"))
+        self.assertLess(script.index("bash scripts/ci-retry.sh go mod download"), script.index("go build -o"))
 
     def test_required_govulncheck_covers_default_and_enterprise_reachability(self) -> None:
         # The required job must scan both graphs with the executable installed
@@ -185,7 +245,10 @@ exit "$DEFAULT_STATUS"
                 "test-cross-target",
                 "helm",
                 "build-binaries",
+                "freeze",
+                "artifact-smoke",
                 "agent-review-contract",
+                "benchmark-smoke",
             },
             {dependency.strip() for dependency in gate_needs.group(1).split(",")},
         )
@@ -198,10 +261,12 @@ exit "$DEFAULT_STATUS"
         result_names = BUILD_GATE_RESULTS
         base_env = os.environ.copy()
         base_env.update({name: "success" for name in result_names})
+        base_env["BENCHMARK_SMOKE_REQUIRED"] = "true"
         base_env.update({
             "CHANGED_FILES_RESULT": "success",
             "DOCS_ONLY": "false",
             "EVENT_NAME": "pull_request",
+            "QUEUE_TREE_TESTED": "false",
         })
         success = subprocess.run(
             ["bash", "-euo", "pipefail", "-c", script],
@@ -233,6 +298,7 @@ exit "$DEFAULT_STATUS"
         script = step_script(self.build, "Report required build evidence")
         base_env = os.environ.copy()
         base_env.update({name: "success" for name in BUILD_GATE_RESULTS})
+        base_env["BENCHMARK_SMOKE_REQUIRED"] = "true"
 
         def run(event: str, classifier: str) -> int:
             env = base_env.copy()
@@ -240,6 +306,7 @@ exit "$DEFAULT_STATUS"
                 "EVENT_NAME": event,
                 "CHANGED_FILES_RESULT": classifier,
                 "DOCS_ONLY": "false",
+                "QUEUE_TREE_TESTED": "false",
             })
             return subprocess.run(
                 ["bash", "-euo", "pipefail", "-c", script], check=False, env=env, text=True, capture_output=True
@@ -257,9 +324,11 @@ exit "$DEFAULT_STATUS"
         script = step_script(self.build, "Report required build evidence")
         base_env = os.environ.copy()
         base_env.update({name: "success" for name in BUILD_GATE_RESULTS})
+        base_env["BENCHMARK_SMOKE_REQUIRED"] = "true"
 
         def run(event: str, classifier: str, docs: str, **results: str) -> int:
-            env = base_env | {"EVENT_NAME": event, "CHANGED_FILES_RESULT": classifier, "DOCS_ONLY": docs} | results
+            env = base_env | {"EVENT_NAME": event, "CHANGED_FILES_RESULT": classifier, "DOCS_ONLY": docs,
+                              "BENCHMARK_SMOKE_REQUIRED": "false", "QUEUE_TREE_TESTED": "false"} | results
             return subprocess.run(
                 ["bash", "-euo", "pipefail", "-c", script], check=False, env=env, text=True, capture_output=True
             ).returncode
@@ -283,6 +352,107 @@ exit "$DEFAULT_STATUS"
             for name in sorted(set(BUILD_GATE_RESULTS) - set(DOCS_SKIPPABLE_RESULTS)):
                 with self.subTest(always_required=name):
                     self.assertNotEqual(0, run(event, "success", "true", **(skipped | {name: "skipped"})))
+
+    def test_queue_tree_reuse_skips_need_classifier_proof(self) -> None:
+        # A merge group whose exact tree a green pull request run already
+        # tested may skip what a documentation-only change skips, plus the
+        # benchmark smoke, but only on that event with an exact "true".
+        script = step_script(self.build, "Report required build evidence")
+        base_env = os.environ.copy() | {name: "success" for name in BUILD_GATE_RESULTS}
+        skipped = dict.fromkeys(QUEUE_SKIPPABLE_RESULTS, "skipped")
+
+        def run(event: str, classifier: str, tree: str, **results: str) -> int:
+            env = base_env | {"EVENT_NAME": event, "CHANGED_FILES_RESULT": classifier, "DOCS_ONLY": "false",
+                              "BENCHMARK_SMOKE_REQUIRED": "true", "QUEUE_TREE_TESTED": tree} | results
+            return subprocess.run(
+                ["bash", "-euo", "pipefail", "-c", script], check=False, env=env, text=True, capture_output=True
+            ).returncode
+
+        self.assertEqual(0, run("merge_group", "success", "true", **skipped))
+        for tree in ("false", "", "TRUE", "true "):
+            with self.subTest(tree=tree):
+                self.assertNotEqual(0, run("merge_group", "success", tree, **skipped))
+        for event in ("pull_request", "push"):
+            with self.subTest(event=event):
+                self.assertNotEqual(0, run(event, "success", "true", **skipped))
+        for classifier in ("failure", "cancelled", "skipped", ""):
+            with self.subTest(classifier=classifier):
+                self.assertNotEqual(0, run("merge_group", classifier, "true", **skipped))
+        # The reuse covers only "skipped": it cannot hide a failure.
+        for name in QUEUE_SKIPPABLE_RESULTS:
+            for evidence in ("failure", "cancelled", ""):
+                with self.subTest(failed=name, evidence=evidence):
+                    self.assertNotEqual(0, run("merge_group", "success", "true", **(skipped | {name: evidence})))
+        # Producers that still run on a reused queue run can never skip.
+        for name in sorted(set(BUILD_GATE_RESULTS) - set(QUEUE_SKIPPABLE_RESULTS)):
+            with self.subTest(always_required=name):
+                self.assertNotEqual(0, run("merge_group", "success", "true", **(skipped | {name: "skipped"})))
+
+    def test_govulncheck_runs_on_reused_queue_trees(self) -> None:
+        # Its verdict depends on the live vulnerability database, not only the
+        # tree, so a reused merge group must still run it.
+        condition = re.search(r"(?m)^    if: (.+)$", self.govulncheck)
+        self.assertIsNotNone(condition)
+        self.assertNotIn("queue_tree_tested", condition.group(1))
+        self.assertIn("docs_only != 'true'", condition.group(1))
+
+    def test_tested_tree_upload_cannot_red_build(self) -> None:
+        # Reuse is an optimization; a failed upload must fall back to the full
+        # queue suite rather than fail the required build check.
+        start = self.build.index("- name: Upload the tested tree")
+        step = self.build[start:].split("\n      - ", 1)[0]
+        self.assertIn("continue-on-error: true", step)
+        self.assertIn("actions/upload-artifact@", step)
+
+    def test_summary_accepts_reuse_skips_only_for_tree_independent_checks(self) -> None:
+        summary = job_block(self.workflow, "pipelock-ci-summary")
+        script = step_script(summary, "Report required check evidence")
+        results = {
+            "SECURITY_SCAN_RESULT": "success", "TEST_GO126_RESULT": "success", "TEST_GO127_RESULT": "success",
+            "MACOS_RESULT": "success", "LINT_RESULT": "success", "BUILD_RESULT": "success",
+            "GOVULNCHECK_RESULT": "success",
+        }
+
+        def run(event: str, tree: str, docs: str, **overrides: str) -> int:
+            with tempfile.TemporaryDirectory() as directory:
+                env = os.environ.copy() | results | {
+                    "EVENT_NAME": event, "CHANGED_FILES_RESULT": "success", "DOCS_ONLY": docs,
+                    "QUEUE_TREE_TESTED": tree, "GITHUB_STEP_SUMMARY": str(Path(directory) / "summary.md"),
+                } | overrides
+                return subprocess.run(
+                    ["bash", "-euo", "pipefail", "-c", script], check=False, env=env, text=True, capture_output=True,
+                ).returncode
+
+        reused = {"MACOS_RESULT": "skipped", "LINT_RESULT": "skipped"}
+        self.assertEqual(0, run("merge_group", "true", "false", **reused))
+        self.assertNotEqual(0, run("merge_group", "true", "false", **reused, GOVULNCHECK_RESULT="skipped"))
+        self.assertNotEqual(0, run("pull_request", "true", "false", **reused))
+        # A documentation-only change may still skip all three.
+        self.assertEqual(0, run("pull_request", "false", "true", **reused, GOVULNCHECK_RESULT="skipped"))
+
+    def test_benchmark_smoke_skip_needs_classifier_proof(self) -> None:
+        script = step_script(self.build, "Report required build evidence")
+        base_env = os.environ.copy() | {name: "success" for name in BUILD_GATE_RESULTS}
+
+        def run(event: str, classifier: str, required: str, smoke: str) -> int:
+            env = base_env | {"EVENT_NAME": event, "CHANGED_FILES_RESULT": classifier, "DOCS_ONLY": "false",
+                              "BENCHMARK_SMOKE_REQUIRED": required, "BENCHMARK_SMOKE_RESULT": smoke,
+                              "QUEUE_TREE_TESTED": "false"}
+            return subprocess.run(
+                ["bash", "-euo", "pipefail", "-c", script], check=False, env=env, text=True, capture_output=True
+            ).returncode
+
+        for event in ("pull_request", "merge_group"):
+            self.assertEqual(0, run(event, "success", "false", "skipped"))
+            self.assertEqual(0, run(event, "success", "true", "success"))
+            for required in ("true", "", "FALSE"):
+                with self.subTest(event=event, required=required):
+                    self.assertNotEqual(0, run(event, "success", required, "skipped"))
+            for smoke in ("failure", "cancelled", ""):
+                with self.subTest(event=event, smoke=smoke):
+                    self.assertNotEqual(0, run(event, "success", "false", smoke))
+        self.assertNotEqual(0, run("push", "skipped", "", "skipped"))
+        self.assertEqual(0, run("push", "skipped", "", "success"))
 
     def test_cross_target_compile_has_an_independent_timeout_and_required_gate(self) -> None:
         self.assertIn("timeout-minutes: 15", self.cross_target)

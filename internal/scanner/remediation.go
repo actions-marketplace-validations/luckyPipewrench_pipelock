@@ -74,6 +74,8 @@ const (
 	AuditBudgetTruncated                   = "budget_truncated"
 	AuditTLSResponseBlocked                = "tls_response_blocked"
 	AuditSessionDeny                       = "session_deny"
+	AuditRequestScanCapacity               = "request_scan_inflight_budget"
+	AuditTunnelCapacity                    = "tunnel_capacity"
 	AuditTLSHandshakeError                 = "tls_handshake_error"
 	AuditTLSAuthorityMismatch              = "tls_authority_mismatch"
 )
@@ -87,6 +89,136 @@ const (
 	DecideStructuralLabel = "decide"
 )
 
+// These reasons share a scanner label with a per-minute ceiling but are fixed
+// by a different setting, so guidance is chosen from the whole reason prefix.
+const (
+	RequestBodyTooLargePrefix = "request body Content-Length "
+	// Reasons for withholding a partial or not-modified upstream response.
+	UnboundPartialResponseReason     = "unbound partial response; request the complete resource"
+	UnboundNotModifiedResponseReason = "unbound not-modified response; request the complete resource"
+	WebSocketCapacityReason          = "too many active WebSocket connections"
+)
+
+// IncompleteFileGovernedSuffix is the terminal clause of an unread-upload
+// reason. Request-body inspection appends it. Guidance matches the whole
+// clause with HasSuffix so an earlier client-chosen substring cannot select it.
+const IncompleteFileGovernedSuffix = "governed by request_body_scanning.action=block with enforce=true (warn/audit retain delivery)"
+
+// UnscannedEncodingSuffix is the terminal clause of the reason for a request
+// body withheld because its Content-Encoding is not decoded. The client-chosen
+// encoding name is quoted earlier in the reason and can't supply this clause.
+const UnscannedEncodingSuffix = "compressed bodies cannot be scanned for secrets"
+
+// RequestMemoryReason is the reason for a request body whose scan was stopped
+// because it needed more memory than the process may use.
+const RequestMemoryReason = "request body is too large to scan within the proxy's memory limit"
+
+func requestMemoryGuidance() RemediationGuidance {
+	return RemediationGuidance{
+		OperatorKnob: "Give the proxy more memory: raise the memory limit of its container or service. Or send the content in smaller requests. `request_body_scanning.action` doesn't change this refusal, because the scan never finished.",
+		AgentReason:  protectiveCeilingAgentReason,
+	}
+}
+
+// IsUnreadBodyReason reports a body Pipelock withheld because it could not read
+// it, not because a finding matched. Both share the parse_error block reason.
+func IsUnreadBodyReason(reason string) bool {
+	base, _ := CutRefusalNotes(reason)
+	return strings.HasSuffix(reason, IncompleteFileGovernedSuffix) || strings.HasSuffix(reason, UnscannedEncodingSuffix) || isBodySizeLimitReason(reason) || base == RequestMemoryReason
+}
+
+// isBodySizeLimitReason recognizes the size refusals emitted by request-body inspection.
+func isBodySizeLimitReason(reason string) bool {
+	return strings.HasPrefix(reason, "request body exceeds max_body_bytes (") ||
+		strings.HasPrefix(reason, "multipart headers exceed max_body_bytes (") ||
+		strings.HasPrefix(reason, "multipart part exceeds max_body_bytes (")
+}
+
+// Request-body reasons that name a finding before an unread upload. The
+// entropy prefixes are the two forms contententropy.Reason writes.
+const (
+	secretAndUnreadPrefix          = "request body contains secret:"
+	injectionAndUnreadPrefix       = "request body contains prompt injection:"
+	addressAndUnreadPrefix         = "address poisoning detected:"
+	entropyAndUnreadPrefix         = "high entropy request body content"
+	opaqueEntropyAndUnreadPrefix   = "opaque "
+	opaqueEntropyAndUnreadContains = " request body content ("
+)
+
+// findingAndUnread is the finding a request-body reason names before an
+// unread upload or a scan that ran out of memory, with that finding's own operator and agent sentences.
+type findingAndUnread struct {
+	agent, knob string
+	immutable   bool
+}
+
+// guidance appends the sentences for the unread part of reason to the finding's own.
+func (f findingAndUnread) guidance(reason string) RemediationGuidance {
+	unread, knob := incompleteFileHoldGuidance(), f.knob
+	if ranOutOfMemory(reason) {
+		unread = requestMemoryGuidance()
+		knob = strings.Replace(knob, "then an unread upload", "then a scan stopped for memory", 1)
+	}
+	return RemediationGuidance{OperatorKnob: knob + " " + unread.OperatorKnob, AgentReason: f.agent + " " + unread.AgentReason, Immutable: f.immutable}
+}
+
+// ranOutOfMemory reports a reason that names a finding and then a scan stopped
+// for memory.
+func ranOutOfMemory(reason string) bool {
+	return strings.Contains(reason, "; "+RequestMemoryReason)
+}
+
+// inspectionLimitBeforeUnread is a fixed JSON inspection limit named before an
+// unread upload. Suppression cannot lift the limit.
+func inspectionLimitBeforeUnread() findingAndUnread {
+	limit := jsonInspectionLimitGuidance()
+	return findingAndUnread{limit.AgentReason, "The reason names a JSON inspection limit and then an unread upload. " + limit.OperatorKnob, true}
+}
+
+// decodeLimitBeforeUnread is the decoder depth limit named before an unread
+// upload. Suppression cannot lift it either.
+func decodeLimitBeforeUnread() findingAndUnread {
+	limit := decodeInspectionLimitGuidance()
+	return findingAndUnread{limit.AgentReason, "The reason names a decoder inspection limit and then an unread upload. " + limit.OperatorKnob, true}
+}
+
+func findingBeforeUnread(reason string) (findingAndUnread, bool) {
+	if !strings.Contains(reason, IncompleteFileGovernedSuffix) && !ranOutOfMemory(reason) {
+		return findingAndUnread{}, false
+	}
+	switch {
+	case strings.HasPrefix(reason, secretAndUnreadPrefix):
+		names := bodyRefusalNames(strings.TrimPrefix(reason, secretAndUnreadPrefix+" "))
+		if finding, ok := inspectionLimitUnreadFinding(names); ok {
+			return finding, true
+		}
+		return findingAndUnread{secretAgentReason, "The reason names a secret finding and then an unread upload. A path-scoped top-level `suppress:` entry applies to a non-core secret.", false}, true
+	case strings.HasPrefix(reason, RequestBodyInspectionLimitPrefix):
+		names, _, _ := strings.Cut(strings.TrimPrefix(reason, RequestBodyInspectionLimitPrefix), "; ")
+		return inspectionLimitUnreadFinding(names)
+	case strings.HasPrefix(reason, injectionAndUnreadPrefix):
+		return findingAndUnread{promptInjectionAgentReason, "The reason names a prompt-injection finding and then an unread upload. " + bodyPromptInjectionOperatorKnob, false}, true
+	case strings.HasPrefix(reason, addressAndUnreadPrefix):
+		return findingAndUnread{auditPolicyAgentReason, "The reason names an address-poisoning finding and then an unread upload. " + addressProtectionOperatorKnob, false}, true
+	case strings.HasPrefix(reason, entropyAndUnreadPrefix),
+		strings.HasPrefix(reason, opaqueEntropyAndUnreadPrefix) && strings.Contains(reason, opaqueEntropyAndUnreadContains):
+		return findingAndUnread{highEntropyAgentReason, "The reason names a high-entropy finding and then an unread upload. " + bodyEntropyOperatorKnob, false}, true
+	}
+	return findingAndUnread{}, false
+}
+
+// FindingAndUnreadAgentReason names a non-core secret, prompt-injection,
+// address-poisoning or high-entropy finding and then an unread upload. The
+// reason is free text; an audience note may follow the unread-file suffix, so
+// the suffix is not required to be terminal.
+func FindingAndUnreadAgentReason(reason string) (string, bool) {
+	f, ok := findingBeforeUnread(reason)
+	if !ok {
+		return "", false
+	}
+	return f.guidance(reason).AgentReason, true
+}
+
 const (
 	bodyDLPOperatorKnob        = "Request body DLP matched. For a non-core false positive, add a top-level `suppress:` entry with `rule:` set to the matched rule name and `path:` scoped to the request path. Core DLP matches cannot be suppressed; fix the core pattern's precision. A built-in provider-key pattern additionally checks the destination: the credential is allowed at its declared audience and reported everywhere else. Prefer sending it only to that audience. If a different destination is intentional, such as an internal relay you operate, a path-scoped `suppress:` entry does apply here; it warns at config load and every match stays audited."
 	bodyEntropyOperatorKnob    = "If the global `request_body_scanning.content_entropy_action` is `block`, an exact, expiring `content_entropy_warn_routes` entry can keep one HTTPS upload route visible without blocking it. With global `warn`, that route control is unavailable; use the existing warning or set the action to `block` when opaque traffic must stop. For a WebSocket-only endpoint, use `websocket_proxy.content_entropy_exclusions`."
@@ -96,16 +228,16 @@ const (
 	denialOfWalletToolCallsOperatorKnob    = "Raise `agents._default.budget.max_tool_calls_per_session` (or the matched `agents.<name>.budget.max_tool_calls_per_session`) if the DoW subject's per-window tool-call budget is intentionally higher."
 	denialOfWalletWallClockOperatorKnob    = "Raise `agents._default.budget.max_wall_clock_minutes` (or the matched `agents.<name>.budget.max_wall_clock_minutes`) if the DoW subject's per-window active time is intentionally longer-lived."
 	denialOfWalletRetriesOperatorKnob      = "Raise `agents._default.budget.max_retries_per_tool` (or the matched `agents.<name>.budget.max_retries_per_tool`) if repeated identical calls are expected."
-	responseScanOperatorKnob               = "For a non-core false-positive response finding, add a top-level `suppress:` entry with `rule:` set to the event's matched pattern and `path:` scoped to the exact request path. Core response floor matches cannot be suppressed; fix the core pattern's precision. `response_scanning.exempt_domains` is broader: it disables injection scanning for every response from that host."
+	responseScanOperatorKnob               = "For a non-core false-positive response finding, add a top-level `suppress:` entry with `rule:` set to the event's matched pattern and `path:` scoped to the exact request path. Core response floor matches cannot be suppressed; fix the core pattern's precision, or set `prompt_injection_detection.action: warn` (or `enabled: false`) to stop phrase matches from refusing responses on every path. For HTTP and WebSocket proxy traffic, `response_scanning.exempt_domains` is broader: phrase matches no longer refuse that host's responses, except A2A messages, and some other response checks can be skipped too, as the configuration reference lists."
 	headerDLPOperatorKnob                  = "For a non-core false-positive header finding, add a top-level `suppress:` entry with `rule:` set to the matched DLP pattern and `path:` scoped to the exact request path. Core DLP matches cannot be suppressed; fix the core pattern's precision. A built-in provider-key pattern additionally checks the destination: the credential is allowed at its declared audience and reported everywhere else. Prefer sending it only to that audience. If a different destination is intentional, such as an internal relay you operate, a path-scoped `suppress:` entry does apply here; it warns at config load and every match stays audited."
-	bodyPromptInjectionOperatorKnob        = "Correct the outbound request body. For a verified destination that must receive this content, add only that host to `request_body_scanning.trusted_hosts`; request-body scanning and its configured action still apply, but prompt-injection findings no longer force a block. An explicit `block` action still blocks."
+	bodyPromptInjectionOperatorKnob        = "Correct the outbound request body. Prompt-injection wording in a request body follows `request_body_scanning.action`: `warn` logs and forwards, `block` refuses. Set `prompt_injection_detection.action: warn` (or `enabled: false`) to stop phrase matches from refusing on every path. Secret findings keep their own enforcement."
 	addressProtectionOperatorKnob          = "After independently verifying the intended destination, add the exact address to `address_protection.allowed_addresses` (or the matched `agents.<name>.allowed_addresses`). Do not weaken similarity thresholds to approve one address."
 	chainDetectionOperatorKnob             = "If the event's named chain is expected, set that exact key under `tool_chain_detection.pattern_overrides` to `warn`; for a custom pattern, narrow its `sequence` or `action`. This changes only that named pattern."
 	provenanceOperatorKnob                 = "In `pipelock` mode, sign the tool metadata with an Ed25519 key present in `mcp_tool_provenance.trusted_keys`. `mcp_tool_provenance.action: warn` downgrades unsigned tools only; invalid signatures, verification errors, and malformed tools/list responses always fail closed. Sigstore trust fields are not consumed by this verifier, so they are not a remediation path."
 	mediaPolicyOperatorKnob                = "Tune the media control identified by the reason under `media_policy`: `strip_audio`, `strip_video`, `strip_images`, `allowed_image_types`, or `max_image_bytes`. Parse/read failures have no exemption; correct the malformed media or upstream response."
-	requestPolicyOperatorKnob              = "Edit the exact matched entry under `request_policy.rules` (the event reason names it), narrowing its route/predicate or changing that rule's action. For parser/opaque findings, tune only `request_policy.on_parse_error` or `request_policy.on_opaque_operation`; allowing either is broader and fail-open for matching body predicates."
+	requestPolicyOperatorKnob              = "Edit the exact matched entry under `request_policy.rules` (the event reason names it), narrowing its route/predicate or changing that rule's action. For a body in a content coding Pipelock does not decode, tune `request_policy.on_undecodable_encoding`. For parser/opaque findings, tune only `request_policy.on_parse_error` or `request_policy.on_opaque_operation`; allowing either is broader and fail-open for matching body predicates."
 	agentIdentityOperatorKnob              = "Use a non-reserved self-declared agent identity. Reserved control-actor names are a non-tunable identity boundary; there is no exemption knob."
-	taintPolicyOperatorKnob                = "After inspecting the recorded source and action, add a narrow, expiring `taint.trust_overrides` entry matching that source/action, or correct the source classification. Changing `taint.policy` weakens all taint decisions and is broader."
+	taintPolicyOperatorKnob                = "After inspecting the recorded source and action, add a narrow, expiring `taint.trust_overrides` entry matching that source/action, or correct the source classification. For HTTP requests, narrow the override with `graphql.operation_types` or `json_fields` for JSON, or `form_fields` for queryless form requests. Changing `taint.policy` weakens all taint decisions and is broader."
 	sessionAnomalyOperatorKnob             = "For a legitimate domain burst, raise the matched `session_profiling.domain_burst` threshold (global or per-agent) or the global-only `session_profiling.window_minutes`. For a behavioral baseline deviation, inspect the profile and explicitly relearn/ratify it with the baseline operator commands; do not auto-ratify an unexplained deviation."
 	adaptiveEnforcementOperatorKnob        = "Wait for the event's auto-recovery time, or inspect and reset only the affected identity session with the session operator commands after confirming the traffic is legitimate. Changing `adaptive_enforcement.levels` or thresholds affects every session and is broader."
 	mcpSessionBindingOperatorKnob          = "Refresh the MCP session only after verifying the server's current tool inventory. If inventory drift is intentionally non-blocking, change `mcp_session_binding.unknown_tool_action` (or `no_baseline_action` for a missing baseline) to `warn`; that applies to every matching inventory event."
@@ -113,27 +245,28 @@ const (
 	mcpInputDLPOperatorKnob                = "Remove the matched sensitive value from the MCP request. For a non-core false positive, inspect the exact `dlp.patterns` rule; `mcp_input_scanning.action` controls non-core input findings. Core credentials still hard-block unless redaction fully removes them; URL `exempt_domains` does not apply to MCP arguments."
 	mcpInputInjectionOperatorKnob          = "Correct the MCP tool arguments carrying the instruction. `mcp_input_scanning.action` controls this input scan; URL and response suppressions do not apply to MCP arguments."
 	mcpInputInspectionOperatorKnob         = "Correct the malformed or uninspectable MCP request and retry. `mcp_input_scanning.on_parse_error` covers only configurable protocol parse errors; malformed JSON, invalid UTF-8, duplicate keys and noncanonical protocol aliases always block."
-	mcpHeaderDLPOperatorKnob               = "Remove the matched credential from the MCP listener request header. Header values are checked by text DLP, including Authorization by default and Last-Event-ID, Mcp-Param-*, and Mcp-Session-Id regardless of generic header selection. `request_body_scanning.scan_headers`, `header_mode`, `sensitive_headers`, and `ignore_headers` select other headers; `mcp_input_scanning.action` and URL DLP `exempt_domains` do not govern this gate. Supply upstream credentials with the operator's `--header` option instead of client headers."
+	mcpHeaderDLPOperatorKnob               = "Remove the matched credential from the MCP listener request header. Header values are checked by text DLP, including Authorization by default and Last-Event-ID, Mcp-Param-*, and Mcp-Session-Id regardless of generic header selection. `request_body_scanning.scan_headers`, `header_mode`, `sensitive_headers`, and `ignore_headers` select full DLP on other headers, while forwarded listener headers retain the immutable core DLP floor when header scanning is enabled; `mcp_input_scanning.action` and URL DLP `exempt_domains` do not govern this gate. Supply upstream credentials with the operator's `--header` option instead of client headers."
 	mcpHeaderInjectionOperatorKnob         = "Correct the instruction in the decoded Mcp-Param-* listener request header. Only those decoded parameter values receive response injection scanning; `request_body_scanning` header selection does not disable it. Investigate the matched pattern before changing response scanning globally."
 	mcpHeaderInspectionOperatorKnob        = "The decoded MCP parameter header could not be scanned. Correct its encoding or restore scanner health and retry; suppression cannot make it scannable."
-	mcpResponseInspectionOperatorKnob      = "The MCP response could not be inspected safely. Correct the malformed upstream response or restore scanner health and retry; no pattern suppression repairs a failed inspection."
+	mcpResponseInspectionOperatorKnob      = "Check the destination before repeating the action. Inspect the MCP response format and scanner health. Pattern suppression cannot repair a failed inspection."
 	mcpProtocolOperatorKnob                = "Send one JSON-RPC request at a time. MCP batch requests are unsupported; no scanner or policy setting enables them."
 	mcpRedirectOperatorKnob                = "Inspect the matched `mcp_tool_policy.rules` redirect rule and its `mcp_tool_policy.redirect_profiles` entry. Use a supported single request and restore the named handler; a missing profile or failed handler blocks locally."
 	mcpRedirectOutputDLPOperatorKnob       = "Remove the matched credential from the redirect handler output. Inspect the configured `mcp_tool_policy.redirect_profiles` handler; request-side MCP input settings do not control its response."
 	mcpRedirectOutputInjectionOperatorKnob = "Remove the instruction from the redirect handler output. Inspect the configured `mcp_tool_policy.redirect_profiles` handler and the matched response pattern."
 	mcpDeferOperatorKnob                   = "Use defer only on MCP stdio or its stdio-to-HTTP bridge with top-level `defer.enabled: true`. Inspect the held action status, expiry, resolver decision, and matched `mcp_tool_policy.rules` action before retrying."
 	mcpToolScanningOperatorKnob            = "Inspect the flagged tools/list definition and correct it at the upstream server. Review `mcp_tool_scanning` settings only after confirming the definition is intended."
-	sniMismatchOperatorKnob                = "Correct the CONNECT hostname or TLS client so the SNI name matches the requested authority. `forward_proxy.sni_verification: false` disables domain-fronting protection for every tunnel and is not a narrow remediation."
+	sniMismatchOperatorKnob                = "Correct the CONNECT hostname or TLS client so the SNI name matches the requested authority. When the client asked for an IP address (category `address_mismatch`), the named host must resolve, through Pipelock's resolver, to that address. `forward_proxy.sni_verification: false` disables domain-fronting protection for every tunnel and is not a narrow remediation."
 	killSwitchOperatorKnob                 = "Inspect and clear every active kill-switch source. Config, API, remote kill, stale bundle, unresolved policy application, SIGUSR1, and sentinel-file sources are OR-composed, so every active source must clear. HTTP and intercepted-request gates consult `kill_switch.allowlist_ips` except during unresolved Conductor policy application, which requires successful policy recovery. Pipelock health, metrics, and main-listener API endpoints have their own exemption flags. Raw/MCP kill-switch gates do not consult those HTTP exemptions."
 	airlockOperatorKnob                    = "Inspect the affected session and wait for its configured `airlock.timers` recovery, or use the authenticated session operator command to lower/reset only that session after confirming the traffic is legitimate. Weakening global triggers or tiers is broader."
 	crossRequestEntropyOperatorKnob        = "For a verified high-entropy destination, add only that host to `cross_request_detection.entropy_budget.exempt_domains`, or raise `bits_per_window` if the session-wide volume is expected. Changing `action` to `warn` affects every entropy-budget finding."
-	crossRequestFragmentOperatorKnob       = "The fragment reassembly DLP path has no per-host or per-rule exemption. Correct the split secret-like payload; the only config relief is the broad `cross_request_detection.action: warn` (or disabling `fragment_reassembly`), which weakens this detector for every session."
+	crossRequestFragmentOperatorKnob       = "The fragment reassembly DLP path has no per-host or per-rule exemption. Correct the split secret-like payload; for a match that is not a core credential the only config relief is the broad `cross_request_detection.action: warn` (or disabling `fragment_reassembly`), which weakens this detector for every session. A reassembled core credential is refused whatever `action` and `enforce` say."
 	gitProtectionOperatorKnob              = "Add only the intended owner/repository to `git_protection.allowed_push_repos` after verifying the remote. Disabling `git_protection` permits pushes to every repository and is broader."
 	agentBudgetOperatorKnob                = "Raise only the limit named by the reason under the matched `agents.<name>.budget`: `max_requests_per_session`, `max_bytes_per_session`, or `max_unique_domains_per_session`. Zero disables that ceiling and is broader."
 	responseSizeOperatorKnob               = "Raise only the exact transport response ceiling named in the reason. A `response_scanning.size_exempt_domains` entry is not a universal override: fetch-handler response-size blocks do not consult it."
 	shieldOversizeOperatorKnob             = "Raise `browser_shield.max_shield_bytes` for the expected response size, or add only the trusted host to `browser_shield.exempt_domains`. Changing `browser_shield.oversize_action` to `warn` or `scan_head` permits incompletely shielded content and is broader."
 	contractOperatorKnob                   = "Correct the action to match the active contract, or inspect and ratify a narrowly updated contract through the contract operator workflow. Disabling contract enforcement or broadening the manifest without review is not a safe remediation."
-	sseStreamOperatorKnob                  = "For a non-core false-positive SSE finding, add a top-level `suppress:` entry for the matched response rule and exact path. Core response floor matches cannot be suppressed; fix the core pattern's precision. For event-size failures, raise `response_scanning.sse_streaming.max_event_bytes`; changing its action to `warn` affects every SSE finding."
+	sseStreamOperatorKnob                  = "For a non-core false-positive SSE finding, add a top-level `suppress:` entry for the matched response rule and exact path. Core response floor matches cannot be suppressed; fix the core pattern's precision, or set `prompt_injection_detection.action: warn` (or `enabled: false`) to stop phrase matches from refusing responses on every path. For event-size failures, raise `response_scanning.sse_streaming.max_event_bytes`; changing its action to `warn` affects every SSE finding."
+	sseStreamDLPOperatorKnob               = "The stream carried a secret-like value that inbound DLP matched. `prompt_injection_detection` and `response_scanning` suppress entries do not govern it: remove or rotate the value upstream, or tighten the DLP pattern if it is a false positive."
 	unscannableOperatorKnob                = "Remove or narrow the matching `response_scanning.unscannable_passthrough` entry to restore fail-closed scanning, or make the upstream response scannable. This event records an explicit full-content visibility gap; do not broaden the entry."
 	a2aScanOperatorKnob                    = "Correct the flagged A2A content. There is no per-finding suppression, and `a2a_scanning.action` is not a universal override: malformed/uninspectable payloads and hostname-exfiltration findings hard-block without consulting it."
 	a2aCardSignatureOperatorKnob           = "Sign the Agent Card with a key whose exact origin is authorized by `a2a_scanning.trusted_agent_card_keys`, or add the verified signer/origin pair there. Disabling signed-card requirements trusts every unsigned card and is broader."
@@ -167,7 +300,7 @@ const (
 		"There is no allow knob — reach the intended service by its ordinary routable or private address instead."
 
 	injectionTraversalOperatorKnob = "This sequence is never legitimate in a normal URL (header injection / directory escape). There is no exemption knob — the URL must be corrected at the source."
-	parseContextOperatorKnob       = "This is not a policy block: the request context was unavailable/cancelled, or the URL could not be parsed. Correct the input and retry."
+	parseContextOperatorKnob       = "This is not a policy block: the request context was unavailable/cancelled, or the input could not be parsed or fully scanned. Correct the input or unreadable body and retry."
 
 	// Query entropy shares the ScannerEntropy label with path entropy
 	// but is a distinct gate with a distinct knob. The table is keyed by label
@@ -221,7 +354,8 @@ type RemediationGuidance struct {
 // confused-deputy guards in remediation_test.go keep it correct.
 var remediationGuidance = map[string]RemediationGuidance{
 	ScannerDLP: {
-		OperatorKnob: "Add the destination host to that pattern's `dlp.patterns[].exempt_domains`. " +
+		OperatorKnob: "For a noisy custom pattern, prefer a format checksum in `dlp.patterns[].validator`, or require nearby labels with `dlp.patterns[].keywords` and `keyword_window` (Unicode scalar values on either side); keywords miss deliberately unlabeled values and cannot narrow built-in or core patterns. " +
+			"Add the destination host to the pattern's `dlp.patterns[].exempt_domains` only if each URL on that host may skip this pattern. To configure it for a built-in pattern, supply the full pattern definition; an entry with only the name and host list is invalid. " +
 			"URL DLP does NOT consult the top-level `suppress:` list (that is body-DLP and response-scanning only) — a `suppress:` entry here is inert. " +
 			"If the value is a long token in the query string, you may ALSO need `fetch_proxy.monitoring.query_entropy_param_exclusions` for an exact endpoint+parameter, or `fetch_proxy.monitoring.query_entropy_exclusions` as the broader host-wide fallback (a separate gate).",
 		OperatorBroader: "`tls_interception.passthrough_domains` exempts the host in one line but blinds Pipelock to ALL inner TLS (method, path, body, response) for that host — only acceptable for can't-scan-by-construction hosts, never as the fix for a single-pattern false positive.",
@@ -273,6 +407,14 @@ var remediationGuidance = map[string]RemediationGuidance{
 		Immutable:    true,
 		AgentReason:  protectedAddressAgentReason,
 	},
+	AuditRequestScanCapacity: {
+		OperatorKnob: "Too many uploads were being checked at once. Retry in a moment. If this happens often, raise `reverse_proxy.max_inflight_scan_bytes`. It must be at least `request_body_scanning.max_body_bytes`, and three times that for a compressed upload.",
+		AgentReason:  protectiveCeilingAgentReason,
+	},
+	AuditTunnelCapacity: {
+		OperatorKnob: "Too many connections were open through Pipelock at once. Close some and retry. The limit is fixed; no setting changes it.",
+		AgentReason:  protectiveCeilingAgentReason,
+	},
 	ScannerRateLimit: {
 		OperatorKnob: "This is a protective ceiling, not a threat detection. It counts requests per base domain, so every subdomain of a site shares one budget. Raise `fetch_proxy.monitoring.max_requests_per_minute`, retry after the window, or with named agent profiles (Pro) raise it for one agent with `agents.<name>.rate_limit.max_requests_per_minute`; an agent `rate_limit` block replaces both per-minute ceilings, so set `max_data_per_minute` there too if one is configured.",
 		AgentReason:  protectiveCeilingAgentReason,
@@ -311,7 +453,7 @@ var remediationGuidance = map[string]RemediationGuidance{
 	},
 	ScannerParser: {
 		OperatorKnob: parseContextOperatorKnob,
-		AgentReason:  "Request blocked: the URL could not be parsed.",
+		AgentReason:  "Request blocked: the input could not be parsed or fully scanned.",
 	},
 	ScannerBodyDLP: {
 		OperatorKnob: bodyDLPOperatorKnob,
@@ -425,13 +567,17 @@ func OperatorHintFor(label string) string {
 // entropy, while ScannerDenialOfWallet distinguishes budget-limit reasons.
 // Every other label falls through to the label-keyed table. This is the single
 // place that disambiguation lives, so explain, audit, and future consumers agree.
-// stripNestedURLReasonPrefix removes the "nested URL in query parameter %q: "
-// prefix so guidance routes on the INNER scanner reason. The parameter key is
+// stripNestedURLReasonPrefix removes the nested-URL parameter prefix so
+// guidance routes on the INNER scanner reason. Current reasons name the
+// parameter by position. Older reasons quoted the parameter key. That key is
 // attacker-chosen, and the SSRF routing below matches substrings such as
-// "metadata"; without this, a request naming its parameter "metadata" would be
-// explained with the immutable cloud-metadata guidance no matter what the
-// nested destination actually was.
+// "metadata"; without the strip, a stored reason whose parameter was named
+// "metadata" would be explained with the immutable cloud-metadata guidance
+// no matter what the nested destination actually was.
 func stripNestedURLReasonPrefix(reason string) string {
+	if inner, ok := stripNestedURLPositionPrefix(reason); ok {
+		return inner
+	}
 	open := nestedURLReasonPrefix + " \""
 	if !strings.HasPrefix(reason, open) {
 		return reason
@@ -458,6 +604,25 @@ func stripNestedURLReasonPrefix(reason string) string {
 	return reason
 }
 
+func stripNestedURLPositionPrefix(reason string) (string, bool) {
+	open := nestedURLReasonPrefix + " at position "
+	if !strings.HasPrefix(reason, open) {
+		return "", false
+	}
+	rest := reason[len(open):]
+	if rest == "" || rest[0] < '0' || rest[0] > '9' {
+		return "", false
+	}
+	i := 0
+	for i < len(rest) && rest[i] >= '0' && rest[i] <= '9' {
+		i++
+	}
+	if !strings.HasPrefix(rest[i:], ": ") {
+		return "", false
+	}
+	return rest[i+2:], true
+}
+
 // IsQueryEntropyResult reports whether an entropy finding came from a query
 // key or value. ScannerEntropy intentionally remains the shared audit/metrics
 // layer; this predicate gives public reason-code and remediation consumers the
@@ -474,13 +639,26 @@ func isQueryEntropyReason(reason string) bool {
 // GuidanceForResultWithPatterns uses exact structured finding names when the
 // caller has them, without interpreting display text as a pattern identifier.
 func GuidanceForResultWithPatterns(label, reason string, patterns []string) (RemediationGuidance, bool) {
+	stripped := stripNestedURLReasonPrefix(reason)
 	structured := false
 	for _, pattern := range patterns {
 		if strings.TrimSpace(pattern) == "" {
 			continue
 		}
 		structured = true
+		if pattern == UninspectableEncodedContentPattern {
+			if guidance, ok := compressionInspectionGuidance(stripped); ok {
+				return guidance, true
+			}
+			if _, combined := findingBeforeUnread(stripped); combined {
+				return decodeLimitBeforeUnread().guidance(stripped), true
+			}
+			return decodeInspectionLimitGuidance(), true
+		}
 		if (TextDLPMatch{PatternName: pattern}).IsInspectionLimit() {
+			if _, combined := findingBeforeUnread(stripped); combined {
+				return inspectionLimitBeforeUnread().guidance(stripped), true
+			}
 			return jsonInspectionLimitGuidance(), true
 		}
 	}
@@ -488,6 +666,67 @@ func GuidanceForResultWithPatterns(label, reason string, patterns []string) (Rem
 		return guidanceForResult(label, reason)
 	}
 	return GuidanceForResult(label, reason)
+}
+
+// queryValueLimitGuidance covers a URL refused because it carries more
+// non-empty query values than the split-credential search can cover.
+func queryValueLimitGuidance() RemediationGuidance {
+	return RemediationGuidance{
+		OperatorKnob: "Send fewer non-empty query values in one URL. The query search bound is fixed; a URL it cannot fully search is refused, not allowed unscanned.",
+		Immutable:    true,
+		AgentReason:  "Request blocked: the URL has more query values than Pipelock can fully inspect.",
+	}
+}
+
+func compressionInspectionGuidance(reason string) (RemediationGuidance, bool) {
+	// Compression details are complete clauses written by the scanner. Do not
+	// route a rule name or request-derived URL component based on a substring.
+	for line := range strings.SplitSeq(reason, "\n") {
+		for clause := range strings.SplitSeq(line, "; ") {
+			clause = strings.TrimPrefix(clause, "request body scan failed: ")
+			clause = strings.TrimPrefix(clause, "response scan incomplete: ")
+			clause = strings.TrimPrefix(clause, injectionInspectionPrefix)
+			if clause == compressionLimitReason {
+				if _, combined := findingBeforeUnread(reason); combined {
+					return RemediationGuidance{}, false
+				}
+				if strings.HasSuffix(reason, IncompleteFileGovernedSuffix) {
+					return incompleteFileHoldGuidance(), true
+				}
+				return RemediationGuidance{
+					OperatorKnob: "Reduce the total expanded size, split the content into smaller requests, or unpack nested archives before sending.",
+					AgentReason:  "Request blocked: compressed content exceeds the inspection limit.",
+					Immutable:    true,
+				}, true
+			}
+			if !strings.HasPrefix(clause, compressionKindReasonPrefix) || !strings.HasSuffix(clause, ") cannot be inspected") {
+				continue
+			}
+			if _, combined := findingBeforeUnread(reason); combined {
+				return RemediationGuidance{}, false
+			}
+			if strings.HasSuffix(reason, IncompleteFileGovernedSuffix) {
+				return incompleteFileHoldGuidance(), true
+			}
+			return RemediationGuidance{
+				OperatorKnob: "Unpack the content at its source and send readable text or an unencrypted archive in a supported format.",
+				AgentReason:  "Request blocked: the compressed content could not be inspected. Send it in a readable format.",
+				Immutable:    true,
+			}, true
+		}
+	}
+	return RemediationGuidance{}, false
+}
+
+// decodeInspectionLimitGuidance covers outbound content and URLs refused
+// because a decoder work bound was reached. The bounds are fixed and the
+// refusal holds under warn actions, audit mode and suppression.
+func decodeInspectionLimitGuidance() RemediationGuidance {
+	return RemediationGuidance{
+		OperatorKnob: "Send the content with fewer stacked encoding layers or split it into smaller requests. Decoder depth and work bounds are fixed; content that could not be fully decoded is refused, not allowed unscanned.",
+		Immutable:    true,
+		AgentReason:  "Request blocked: the encoded content exceeds what Pipelock can fully inspect.",
+	}
 }
 
 func jsonInspectionLimitGuidance() RemediationGuidance {
@@ -502,6 +741,48 @@ func jsonInspectionLimitGuidance() RemediationGuidance {
 // and HTTP/MCP fragment reassembly. Other reason text is not a pattern-name
 // authority.
 func isJSONInspectionLimitReason(label, reason string) bool {
+	if label == AuditCrossRequestFragment {
+		return reason == "cross-request fragment inspection limit exceeded" || reason == "fragment reassembly DLP match: "+UninspectableJSONNumberPattern ||
+			reason == "cross-request fragment refused: "+UninspectableJSONNumberPattern+"; reduce nesting or number size in the JSON tool arguments at their source (typed JSON number and depth limits are fixed)"
+	}
+	return inspectionLimitReasonNames(label, reason, jsonInspectionLimitInNames)
+}
+
+// Notes a request-body refusal can carry after its pattern names.
+const (
+	RefusalWarningNote    = "warning only: "
+	RefusalScanFailedNote = "request body scan failed: "
+)
+
+// CutRefusalNotes splits a refusal's pattern names from the notes after them.
+// It cuts only at a generated note, because a configured pattern name can
+// contain "; " itself.
+func CutRefusalNotes(names string) (patterns, notes string) {
+	end := len(names)
+	for _, note := range []string{RefusalWarningNote, RefusalScanFailedNote} {
+		if i := strings.Index(names, "; "+note); i >= 0 {
+			end = min(end, i)
+		}
+	}
+	return names[:end], strings.TrimPrefix(names[end:], "; ")
+}
+
+// bodyRefusalNames reads the ", "-joined pattern names at the start of a body
+// refusal, for finding a fixed inspection limit among them. Clauses follow the
+// names after "; ", so each entry is read only up to it. A limit written after
+// "; " inside a configured pattern name is therefore not taken for the limit.
+func bodyRefusalNames(rest string) string {
+	names, _ := CutRefusalNotes(rest)
+	entries := strings.Split(names, ", ")
+	for i := range entries {
+		entries[i], _, _ = strings.Cut(entries[i], "; ")
+	}
+	return strings.Join(entries, ", ")
+}
+
+// inspectionLimitReasonNames reports whether a generated reason of one of the
+// known formats lists a pattern accepted by inNames.
+func inspectionLimitReasonNames(label, reason string, inNames func(string) bool) bool {
 	switch label {
 	case AuditA2AScan, AuditA2AHeader, AuditA2AResponse:
 		// A2A joins generated finding parts with "; " after "a2a: "; only the
@@ -509,7 +790,7 @@ func isJSONInspectionLimitReason(label, reason string) bool {
 		if parts, ok := strings.CutPrefix(reason, "a2a: "); ok {
 			for part := range strings.SplitSeq(parts, "; ") {
 				if names, ok := strings.CutPrefix(part, "DLP: "); ok {
-					return jsonInspectionLimitInNames(names)
+					return inNames(names)
 				}
 				// Only generated URL counts and injection pattern names can
 				// precede DLP in buildA2AReason. Parser errors can quote a
@@ -527,21 +808,44 @@ func isJSONInspectionLimitReason(label, reason string) bool {
 		}
 	case ScannerBodyDLP:
 		if names, ok := strings.CutPrefix(reason, "request body contains secret: "); ok {
-			return jsonInspectionLimitInNames(names)
+			return inNames(bodyRefusalNames(names))
 		}
 	case ScannerDLP, ScannerCoreDLP:
 		for _, prefix := range []string{"DLP match: ", "core DLP match: ", "DLP: "} {
 			if names, ok := strings.CutPrefix(reason, prefix); ok {
-				// URL DLP emits severity; WebSocket DLP emits names only,
-				// optionally followed by its adaptive-enforcement annotation.
+				// URL DLP ("DLP match: " / "core DLP match: ") emits severity
+				// without body refusal notes; WebSocket/reverse body DLP
+				// ("DLP: ") can carry trailing refusal notes after the names.
+				if prefix == "DLP: " {
+					names = bodyRefusalNames(names)
+				}
 				names = strings.TrimSuffix(names, " (high)")
 				names = strings.TrimSuffix(names, " (escalated)")
-				return jsonInspectionLimitInNames(names)
+				return inNames(names)
 			}
 		}
-	case AuditCrossRequestFragment:
-		return reason == "cross-request fragment inspection limit exceeded" || reason == "fragment reassembly DLP match: "+UninspectableJSONNumberPattern ||
-			reason == "cross-request fragment refused: "+UninspectableJSONNumberPattern+"; reduce nesting or number size in the JSON tool arguments at their source (typed JSON number and depth limits are fixed)"
+	}
+	return false
+}
+
+// DecodeFragmentLimitOperatorReason is the MCP operator reason for reassembled
+// fragments refused at a decoder depth bound.
+const DecodeFragmentLimitOperatorReason = "cross-request fragment refused: " + UninspectableEncodedContentPattern + "; send the content with fewer stacked encoding layers (decoder depth bounds are fixed)"
+
+// isDecodeFragmentLimitReason recognizes the HTTP and MCP reasons emitted when
+// reassembled fragments hit a decoder depth bound.
+func isDecodeFragmentLimitReason(label, reason string) bool {
+	return label == AuditCrossRequestFragment &&
+		(reason == "fragment reassembly DLP match: "+UninspectableEncodedContentPattern || reason == DecodeFragmentLimitOperatorReason)
+}
+
+// decodeInspectionLimitInNames reports the decoder inspection limit in a
+// generated ", "-joined pattern-name list.
+func decodeInspectionLimitInNames(names string) bool {
+	for name := range strings.SplitSeq(names, ", ") {
+		if name == UninspectableEncodedContentPattern {
+			return true
+		}
 	}
 	return false
 }
@@ -555,17 +859,97 @@ func jsonInspectionLimitInNames(names string) bool {
 	return false
 }
 
+// RequestBodyInspectionLimitPrefix identifies a generated HTTP body refusal
+// whose DLP findings are all inspection limits.
+const RequestBodyInspectionLimitPrefix = "request body inspection limit reached: "
+
+// inspectionLimitUnreadFinding keeps the source-reviewed name priority:
+// a JSON inspection limit outranks a decoder limit in the same name list.
+func inspectionLimitUnreadFinding(names string) (findingAndUnread, bool) {
+	if jsonInspectionLimitInNames(names) {
+		return inspectionLimitBeforeUnread(), true
+	}
+	if decodeInspectionLimitInNames(names) {
+		return decodeLimitBeforeUnread(), true
+	}
+	return findingAndUnread{}, false
+}
+
+// requestBodyInspectionLimitGuidance is the same priority for a limit-only
+// reason that does not also name an unread upload.
+func requestBodyInspectionLimitGuidance(names string) (RemediationGuidance, bool) {
+	switch {
+	case jsonInspectionLimitInNames(names):
+		return jsonInspectionLimitGuidance(), true
+	case decodeInspectionLimitInNames(names):
+		return decodeInspectionLimitGuidance(), true
+	default:
+		return RemediationGuidance{}, false
+	}
+}
+
+func isCompressionReasonEnvelope(reason string) bool {
+	for _, prefix := range []string{
+		RequestBodyInspectionLimitPrefix,
+		urlInspectionLimitReason + "; ",
+		"fragment reassembly DLP match: " + UninspectableEncodedContentPattern + "; ",
+		"cross-request fragment refused: " + UninspectableEncodedContentPattern + "; ",
+		UninspectableEncodedContentPattern,
+		"DLP match: " + UninspectableEncodedContentPattern,
+		"request body scan failed: ",
+		"response scan incomplete: ",
+		injectionInspectionPrefix,
+		compressionLimitReason,
+		compressionKindReasonPrefix,
+	} {
+		if strings.HasPrefix(reason, prefix) {
+			return true
+		}
+	}
+	return strings.HasSuffix(reason, IncompleteFileGovernedSuffix)
+}
+
 func GuidanceForResult(label, reason string) (RemediationGuidance, bool) {
 	// Generic events retain only the emitted reason. Strip client-chosen query
 	// keys before recognizing the closed set of inspection-refusal formats.
-	if isJSONInspectionLimitReason(label, stripNestedURLReasonPrefix(reason)) {
-		return jsonInspectionLimitGuidance(), true
+	// A reason that also names an unread upload is routed by
+	// findingBeforeUnread, whatever order its pattern names take.
+	stripped := stripNestedURLReasonPrefix(reason)
+	if isCompressionReasonEnvelope(stripped) {
+		if guidance, ok := compressionInspectionGuidance(stripped); ok {
+			return guidance, true
+		}
+	}
+	if _, combined := findingBeforeUnread(stripped); !combined {
+		switch label {
+		case ScannerBodyDLP, ScannerDLP, ScannerContext:
+			if detail, ok := strings.CutPrefix(stripped, RequestBodyInspectionLimitPrefix); ok {
+				names, _, _ := strings.Cut(detail, "; ")
+				if guidance, ok := requestBodyInspectionLimitGuidance(names); ok {
+					return guidance, true
+				}
+			}
+		}
+	}
+	switch stripped {
+	case urlInspectionLimitReason:
+		return decodeInspectionLimitGuidance(), true
+	case querySubsequenceLimitReason:
+		return queryValueLimitGuidance(), true
+	}
+	if _, combined := findingBeforeUnread(stripped); !combined {
+		if isJSONInspectionLimitReason(label, stripped) {
+			return jsonInspectionLimitGuidance(), true
+		}
+		if inspectionLimitReasonNames(label, stripped, decodeInspectionLimitInNames) || isDecodeFragmentLimitReason(label, stripped) {
+			return decodeInspectionLimitGuidance(), true
+		}
 	}
 	return guidanceForResult(label, reason)
 }
 
 // hasQueryGrantValidityNote recognizes only a terminal annotation emitted by
-// queryGrantValidityNote. Pattern names precede the severity and audience
+// queryGrantValidityNoteWithMode. Pattern names precede the severity and audience
 // explanations end in a closing parenthesis, so neither supplies this suffix.
 func hasQueryGrantValidityNote(reason string) bool {
 	if !strings.HasPrefix(reason, "DLP match: ") {
@@ -584,9 +968,86 @@ func hasQueryGrantValidityNote(reason string) bool {
 	return false
 }
 
+func incompleteFileHoldGuidance() RemediationGuidance {
+	return RemediationGuidance{
+		OperatorKnob: "The upload could not be fully read. `request_body_scanning.action` set to `block` with `enforce` true withholds it. `action` `warn`, or `enforce` false, delivers it and keeps the observation. `max_body_bytes` bounds expansion and does not lift an unread member, an OLE container, or encryption.",
+		AgentReason:  "Request blocked: the upload could not be fully read.",
+	}
+}
+
+func unscannedEncodingGuidance() RemediationGuidance {
+	return RemediationGuidance{
+		OperatorKnob: "The request body used a Content-Encoding Pipelock does not decode, or a gzip or deflate body that did not decode completely, so it was not scanned. It is withheld under every `request_body_scanning.action` and `enforce` setting because no finding decided it. Configure the client to send the body without Content-Encoding, or as one complete gzip or deflate stream.",
+		AgentReason:  "Request blocked: the compressed request body could not be scanned. Send it without Content-Encoding.",
+	}
+}
+
+// subdomainReasonGuidance covers the subdomain refusals that
+// subdomain_entropy_threshold does not govern. The table entry's threshold
+// advice is right only for the label-entropy score: the encoded-label signals
+// and the malformed-host refusal ignore the threshold, so naming it there would
+// send the operator to a setting that changes nothing.
+func subdomainReasonGuidance(reason string) (RemediationGuidance, bool) {
+	switch {
+	case strings.HasPrefix(reason, subdomainEncodedLabelReasonPrefix),
+		strings.HasPrefix(reason, subdomainEncodedChunksReasonPrefix):
+		return RemediationGuidance{
+			OperatorKnob: "Add the host to `fetch_proxy.monitoring.subdomain_entropy_exclusions` (exact or `*.example.com` wildcard) only if every name under it may carry encoded-looking labels; the exclusion is checked before this signal. " +
+				"It comes from hex, base32 or chunked DNS labels rather than the entropy score, so raising `fetch_proxy.monitoring.subdomain_entropy_threshold` does not lift it.",
+			AgentReason: highEntropyAgentReason,
+		}, true
+	case reason == publicSuffixLookupFailedReason:
+		return RemediationGuidance{
+			OperatorKnob: "The hostname has an empty label or an invalid public suffix, so its registrable domain cannot be determined and the request is refused. Correct the hostname in the URL; `fetch_proxy.monitoring.subdomain_entropy_threshold` does not govern this refusal.",
+			AgentReason:  "Request blocked: the destination hostname is malformed.",
+		}, true
+	}
+	return RemediationGuidance{}, false
+}
+
 func guidanceForResult(label, reason string) (g RemediationGuidance, ok bool) {
 	nested := reason
 	reason = stripNestedURLReasonPrefix(reason)
+	switch {
+	case label == ScannerDataBudget && strings.HasPrefix(reason, RequestBodyTooLargePrefix):
+		return RemediationGuidance{
+			OperatorKnob: "The upload is larger than Pipelock is set to check. Send it in smaller requests, or raise `request_body_scanning.max_body_bytes`.",
+			AgentReason:  protectiveCeilingAgentReason,
+		}, true
+	case label == ScannerRateLimit && reason == WebSocketCapacityReason:
+		return RemediationGuidance{
+			OperatorKnob: "Too many WebSocket connections were open at once. Close some and retry, or raise `websocket_proxy.max_concurrent_connections` and restart Pipelock.",
+			AgentReason:  protectiveCeilingAgentReason,
+		}, true
+	}
+	if label == AuditTaintPolicy {
+		code, _, _ := strings.Cut(reason, " ")
+		if code == "task_permission_required" || code == "task_action_unavailable" ||
+			(strings.HasPrefix(code, "task_approval_") && code != "task_approval_granted") {
+			return RemediationGuidance{
+				OperatorKnob: "For a verified session, grant the exact operation with POST /api/v1/sessions/{key}/task. For eligible direct actions, configure an expiring `taint.trust_overrides` entry with `scope: action`, `after_hostile: true`, and an exact `action_match`.",
+				AgentReason:  auditPolicyAgentReason,
+			}, true
+		}
+	}
+	// An unread file is not a credential match. The published parse_error
+	// reason already covers input that could not be fully scanned, so this
+	// branch only replaces the operator and agent sentences. A reason that
+	// also names a secret keeps that finding first.
+	if f, ok := findingBeforeUnread(reason); ok {
+		return f.guidance(reason), true
+	}
+	if strings.HasSuffix(reason, IncompleteFileGovernedSuffix) {
+		return incompleteFileHoldGuidance(), true
+	}
+	if strings.HasSuffix(reason, UnscannedEncodingSuffix) {
+		return unscannedEncodingGuidance(), true
+	}
+	// A warning-only match found before the stop keeps its own scanner label, so
+	// this routes on the reason and not on the label.
+	if base, _ := CutRefusalNotes(reason); base == RequestMemoryReason {
+		return requestMemoryGuidance(), true
+	}
 	if label == AuditContract && reason == "MCP contract evaluation failed" {
 		return RemediationGuidance{
 			OperatorKnob: "The live-lock contract could not be evaluated. Restore the active contract loader or correct the invalid contract state and retry; changing a rule's allow/block action does not repair an evaluation failure.",
@@ -617,6 +1078,10 @@ func guidanceForResult(label, reason string) (g RemediationGuidance, ok bool) {
 			return RemediationGuidance{OperatorKnob: "The MCP listener refused the exchange. Check the client's Origin, Host, listener credential, HTTP method and Pipelock session token against the listener configuration, including `mcp_session_binding.listener_require_state_token`.", Immutable: true, AgentReason: auditRuntimeAgentReason}, true
 		case "MCP listener protocol refused":
 			return RemediationGuidance{OperatorKnob: "The MCP listener refused a malformed or inconsistent request. Correct the client's MCP headers, protocol version or JSON-RPC body; no scanner or policy setting relaxes protocol validation.", Immutable: true, AgentReason: auditRuntimeAgentReason}, true
+		case "MCP bridge routed notification refused":
+			return RemediationGuidance{OperatorKnob: "Send the routed MCP method as a JSON-RPC request with a non-null id. No scanner or policy setting allows its notification form.", Immutable: true, AgentReason: auditRuntimeAgentReason}, true
+		case "MCP bridge re-initialize refused":
+			return RemediationGuidance{OperatorKnob: "Start a new bridge process before initializing again. A modern bridge keeps its negotiated header contract for its lifetime; no scanner or policy setting allows a second initialize.", Immutable: true, AgentReason: auditRuntimeAgentReason}, true
 		case "MCP listener client-registry capacity exhausted (4096 clients); wait for listener idle expiry (24h) or session end":
 			return RemediationGuidance{OperatorKnob: "The MCP listener reached its fixed 4,096-client registry limit. Retained clients free a slot on listener idle expiry (24h) or session end; increasing `session_profiling.max_sessions` does not raise this registry limit. Configure authenticated principal state to bind one principal to one slot.", Immutable: true, AgentReason: auditRuntimeAgentReason}, true
 		case "MCP listener state capacity exhausted":
@@ -661,6 +1126,29 @@ func guidanceForResult(label, reason string) (g RemediationGuidance, ok bool) {
 	// reason so hot-path blocks such as URL length do not allocate a lowercase
 	// copy that no branch will inspect.
 	switch label {
+	case AuditMCPResponseInspection:
+		if reason == "response_timeout" {
+			return RemediationGuidance{
+				OperatorKnob: "Pipelock timed out waiting for the MCP reply. Check the destination for the intended change before repeating the action.",
+				AgentReason:  auditRuntimeAgentReason,
+			}, true
+		}
+		return GuidanceFor(label)
+	case ScannerParser:
+		// These prefixes are emitted by request-body inspection when its
+		// configured read ceiling prevents complete scanning.
+		if isBodySizeLimitReason(reason) {
+			return RemediationGuidance{
+				OperatorKnob: "Reduce the request body size, or raise `request_body_scanning.max_body_bytes` only to the largest verified body this route needs. Bodies over this ceiling block regardless of `request_body_scanning.action`.",
+				AgentReason:  protectiveCeilingAgentReason,
+			}, true
+		}
+		return GuidanceFor(label)
+	case ScannerSubdomainEntropy:
+		if g, ok := subdomainReasonGuidance(reason); ok {
+			return g, true
+		}
+		return GuidanceFor(label)
 	case AuditKillSwitch:
 		if reason == "conductor_apply_failure" {
 			return RemediationGuidance{
@@ -671,6 +1159,7 @@ func guidanceForResult(label, reason string) (g RemediationGuidance, ok bool) {
 		return GuidanceFor(label)
 	case AuditCrossRequestEntropy,
 		AuditResponseScan,
+		AuditSSEStream,
 		AuditMediaPolicy,
 		AuditRequestPolicy,
 		AuditReverseSubmit,
@@ -719,8 +1208,13 @@ func guidanceForResult(label, reason string) (g RemediationGuidance, ok bool) {
 			strings.Contains(lowerReason, "parse error"),
 			strings.Contains(lowerReason, "parse_error"):
 			return RemediationGuidance{
-				OperatorKnob: "This is a scan-integrity failure, not a pattern false positive: correct the compressed, unreadable, or malformed upstream response and retry. A `suppress:` entry cannot make content scannable; `response_scanning.exempt_domains` would disable scanning for every response from the host and is not a narrow fix.",
+				OperatorKnob: "This is a scan-integrity failure, not a pattern false positive: correct the compressed, unreadable, or malformed upstream response and retry. A `suppress:` entry cannot make content scannable; `response_scanning.exempt_domains` trusts the whole host, lets eligible responses stream unscanned, and is not a narrow fix.",
 				AgentReason:  auditRuntimeAgentReason,
+			}, true
+		case isSSEStreamDLPReason(lowerReason):
+			return RemediationGuidance{
+				OperatorKnob: sseStreamDLPOperatorKnob,
+				AgentReason:  auditContentAgentReason,
 			}, true
 		case strings.Contains(lowerReason, "size-exempt response scan") && strings.Contains(lowerReason, "inflight"):
 			return RemediationGuidance{
@@ -741,17 +1235,27 @@ func guidanceForResult(label, reason string) (g RemediationGuidance, ok bool) {
 			}, true
 		}
 	}
+	if label == AuditSSEStream && isSSEStreamDLPReason(lowerReason) {
+		return RemediationGuidance{
+			OperatorKnob: sseStreamDLPOperatorKnob,
+			AgentReason:  auditContentAgentReason,
+		}, true
+	}
 	if label == AuditMediaPolicy {
 		operatorKnob := ""
 		switch {
+		case strings.Contains(lowerReason, "svg requires complete"):
+			operatorKnob = "Pipelock delivers an SVG only after checking the whole document. If `media_policy.deliver_checked_svg` is false, set it to true or enable `browser_shield`. A partial response or one over `browser_shield.max_shield_bytes` can't be checked: request the complete file, or raise that limit."
+		case strings.Contains(lowerReason, "svg failed"):
+			operatorKnob = "The SVG has the problem the reason names. There is no exemption knob for active content or malformed markup: ask the site for an SVG without it, or for a PNG. For a character set problem, the document must be UTF-8 or UTF-16, and the header must agree."
 		case strings.Contains(lowerReason, "audio stripped"):
 			operatorKnob = "If this agent intentionally consumes audio, set `media_policy.strip_audio: false`. This permits all otherwise-allowed audio types because Pipelock cannot inspect instructions embedded in audio."
 		case strings.Contains(lowerReason, "video stripped"):
 			operatorKnob = "If this agent intentionally consumes video, set `media_policy.strip_video: false`. This permits all otherwise-allowed video types because Pipelock cannot inspect instructions embedded in video."
 		case strings.Contains(lowerReason, "images stripped"):
-			operatorKnob = "If this agent intentionally consumes images, set `media_policy.strip_images: false`; keep `allowed_image_types`, metadata stripping, and `max_image_bytes` constrained."
+			operatorKnob = "If this agent intentionally consumes images, set `media_policy.strip_images: false`; keep `allowed_image_types` and `max_image_bytes` constrained."
 		case strings.Contains(lowerReason, "not in allowed list"):
-			operatorKnob = "After verifying the format is required and non-active, add only that exact image media type to `media_policy.allowed_image_types`. SVG remains unsupported because it is active content."
+			operatorKnob = "After verifying the format is required and non-active, add only that exact image media type to `media_policy.allowed_image_types`. SVG can't be listed there: `media_policy.deliver_checked_svg` controls it."
 		case strings.Contains(lowerReason, "exceeds limit"):
 			operatorKnob = "Raise `media_policy.max_image_bytes` only to the largest verified image size the agent needs; the limit is the decompression-bomb and memory ceiling."
 		case strings.Contains(lowerReason, "parse error"),
@@ -770,7 +1274,8 @@ func guidanceForResult(label, reason string) (g RemediationGuidance, ok bool) {
 				OperatorKnob: "Raise `request_body_scanning.max_body_bytes` only to the largest verified request body this route needs; request-policy body predicates consume that same bounded-read ceiling.",
 				AgentReason:  protectiveCeilingAgentReason,
 			}, true
-		case strings.Contains(lowerReason, "could not be inspected"):
+		case strings.Contains(lowerReason, "could not be inspected"),
+			strings.HasPrefix(lowerReason, "error reading request body:"):
 			return RemediationGuidance{
 				OperatorKnob: "The request body could not be read and therefore cannot be forwarded intact. Correct the client/body stream and retry; `request_policy.on_parse_error` does not control read failures and no exemption can restore consumed bytes.",
 				AgentReason:  auditRuntimeAgentReason,
@@ -867,6 +1372,12 @@ func guidanceForResult(label, reason string) (g RemediationGuidance, ok bool) {
 			}, true
 		}
 	}
+	if label == ScannerEntropy && strings.HasPrefix(reason, "high entropy URL userinfo") {
+		return RemediationGuidance{
+			OperatorKnob: "Move the credential out of the URL and into an Authorization header supported by the destination. URL userinfo entropy reads only `fetch_proxy.monitoring.entropy_threshold`; raising it affects entropy checks globally.",
+			AgentReason:  highEntropyAgentReason,
+		}, true
+	}
 	if label == ScannerEntropy && isQueryEntropyReason(reason) {
 		knob := queryEntropyOperatorKnob
 		if strings.HasPrefix(reason, queryEntropyKeyReasonPrefix) {
@@ -946,9 +1457,10 @@ const nestedURLBudgetAgentReason = "a destination named inside this request coul
 func annotateNestedURLGuidance(g RemediationGuidance, label, reason, stripped string) RemediationGuidance {
 	// A resolution timeout already carries its own guidance and must not be
 	// annotated with the destination-knob sentence: no allowlist lifts a timeout.
-	// Test the STRIPPED reason, never the raw one. The raw reason still carries
-	// the query key, which the client chooses, so matching on it let a parameter
-	// named after the budget suppress the sentence on a genuine destination block.
+	// Test the STRIPPED reason, never the raw one. Historical reasons quoted the
+	// query key, which the client chooses, so matching on the raw text let a
+	// parameter named after the budget suppress the sentence on a genuine
+	// destination block.
 	if !containsLowerASCII(reason, "nested url in query parameter") {
 		return g
 	}
@@ -1001,6 +1513,22 @@ func containsLowerASCII(text, phrase string) bool {
 		}
 	}
 	return false
+}
+
+// isSSEStreamDLPReason reports whether a lowercased SSE stream finding reason
+// came from inbound DLP rather than prompt-injection wording.
+func isSSEStreamDLPReason(lowerReason string) bool {
+	// A2A joins finding fields with "; ". DLP can follow URL and wording fields.
+	if _, bodyReason, ok := strings.Cut(lowerReason, "a2a stream finding: a2a: "); ok &&
+		(strings.HasPrefix(bodyReason, "dlp: ") || strings.Contains(bodyReason, "; dlp: ")) {
+		return true
+	}
+	return strings.Contains(lowerReason, "sse stream finding: dlp:") ||
+		strings.Contains(lowerReason, "sse stream finding: cross-event dlp:") ||
+		strings.Contains(lowerReason, "a2a stream finding: dlp (action=warn):") ||
+		strings.Contains(lowerReason, "a2a stream finding: dlp in sse metadata:") ||
+		strings.Contains(lowerReason, "a2a stream finding: informational json card run (action=warn)") ||
+		strings.Contains(lowerReason, "a2a stream finding: cross-event dlp detected:")
 }
 
 // OperatorHintForResult is OperatorHintFor with Reason-based disambiguation. Use

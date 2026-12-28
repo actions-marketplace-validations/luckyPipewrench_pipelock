@@ -58,6 +58,12 @@ func (h *Handler) executeScan(ctx context.Context, req *Request) (Response, int)
 	case KindDLP:
 		return h.scanDLP(ctx, cfg, sc, req)
 	case KindPromptInjection:
+		// A wording check can't be answered when no wording rule is on. Refuse
+		// it rather than report text that nothing read as allowed. Ask the
+		// scanner that would run, because a reload can land after admission.
+		if sc.PromptInjectionMode() == config.ActionAllow {
+			return h.refuseWordingScan(ctx, cfg, sc, req)
+		}
 		return h.scanPromptInjection(ctx, cfg, sc, req)
 	case KindToolCall:
 		return h.scanToolCall(ctx, cfg, sc, policyCfg, req)
@@ -109,14 +115,14 @@ func (h *Handler) scanDLP(ctx context.Context, cfg *config.Config, sc *scanner.S
 		Kind:   req.Kind,
 		ScanID: generateScanID(),
 	}
-	if len(result.Matches) == 0 && len(urlResults.results) == 0 && !urlResults.truncated {
+	if len(result.Findings()) == 0 && len(urlResults.results) == 0 && !urlResults.truncated {
 		resp.Decision = DecisionAllow
 	} else {
 		resp.Decision = DecisionDeny
 		if len(urlResults.results) == 0 && !urlResults.truncated {
-			resp.Decision = cardDLPDecision(result.Matches)
+			resp.Decision = cardDLPDecision(result.Findings())
 		}
-		if len(result.Matches) > 0 {
+		if len(result.Findings()) > 0 {
 			resp.Findings = append(resp.Findings, dlpFindings(result, req.Options)...)
 		}
 		for _, urlResult := range urlResults.results {
@@ -303,6 +309,29 @@ func embeddedURLTruncatedFinding() Finding {
 	}
 }
 
+// refuseWordingScan answers a prompt_injection request that no wording rule can
+// read. Split-secret detection doesn't depend on wording, so the text still
+// takes part in it. A match that must be denied is the answer. Anything less
+// stays a refusal, because allow or warn would say the wording was read.
+func (h *Handler) refuseWordingScan(ctx context.Context, cfg *config.Config, sc *scanner.Scanner, req *Request) (Response, int) {
+	if err := ctx.Err(); err != nil {
+		return h.contextErrorResponse(req.Kind, err), h.contextErrorStatus(err)
+	}
+	refusal := errorResponse(req.Kind, "kind_disabled", noWordingRulesMessage, false)
+	resp := Response{
+		Status:     StatusCompleted,
+		Kind:       req.Kind,
+		ScanID:     refusal.ScanID,
+		Assessment: &scanner.InjectionAssessment{Checker: scanner.InjectionCheckerBasic, Status: scanner.AssessmentOff},
+	}
+	applyCrossRequestOutcome(&resp, h.runCrossRequest(ctx, cfg, sc, req, []byte(req.Input.Content), resp.ScanID), "prompt_injection")
+	if resp.Decision == DecisionDeny {
+		return resp, http.StatusOK
+	}
+	refusal.Findings = resp.Findings
+	return refusal, http.StatusBadRequest
+}
+
 func (h *Handler) scanPromptInjection(ctx context.Context, cfg *config.Config, sc *scanner.Scanner, req *Request) (Response, int) {
 	if err := ctx.Err(); err != nil {
 		return h.contextErrorResponse(req.Kind, err), h.contextErrorStatus(err)
@@ -313,11 +342,15 @@ func (h *Handler) scanPromptInjection(ctx context.Context, cfg *config.Config, s
 	if err := ctx.Err(); err != nil {
 		return h.contextErrorResponse(req.Kind, err), h.contextErrorStatus(err)
 	}
+	if result.Failed() {
+		return h.injectionErrorResponse(req.Kind, result.Assessment), http.StatusInternalServerError
+	}
 
 	resp := Response{
-		Status: StatusCompleted,
-		Kind:   req.Kind,
-		ScanID: generateScanID(),
+		Status:     StatusCompleted,
+		Kind:       req.Kind,
+		ScanID:     generateScanID(),
+		Assessment: &result.Assessment,
 	}
 	if result.Clean {
 		resp.Decision = DecisionAllow
@@ -353,10 +386,14 @@ func (h *Handler) scanToolCall(
 	}
 
 	resp := Response{
-		Status:   StatusCompleted,
-		Decision: DecisionAllow,
-		Kind:     req.Kind,
-		ScanID:   generateScanID(),
+		Status:     StatusCompleted,
+		Decision:   DecisionAllow,
+		Kind:       req.Kind,
+		ScanID:     generateScanID(),
+		Assessment: &scanner.InjectionAssessment{Checker: scanner.InjectionCheckerBasic, Status: scanner.AssessmentNotAssessed},
+	}
+	if sc.PromptInjectionMode() == config.ActionAllow {
+		resp.Assessment.Status = scanner.AssessmentOff
 	}
 
 	// Stage 1: Key+value extraction from arguments.
@@ -371,6 +408,7 @@ func (h *Handler) scanToolCall(
 		var valuesTruncated bool
 		policyArgs, valuesTruncated = policy.ArgValues(json.RawMessage(req.Input.Arguments))
 		if extracted.Truncated || valuesTruncated {
+			resp.Assessment.Status = scanner.AssessmentIncomplete
 			resp.Decision = DecisionDeny
 			resp.Findings = append(resp.Findings, Finding{
 				Scanner:  "tool_call",
@@ -410,10 +448,11 @@ func (h *Handler) scanToolCall(
 					return h.contextErrorResponse(req.Kind, err), h.contextErrorStatus(err)
 				}
 				leaf := sc.ScanTextForDLPWithCardView(ctx, atom.Text, atom.Card)
-				if len(leaf.Matches) > 0 {
+				if len(leaf.Findings()) > 0 {
+					dlpResult.InformationalMatches = appendNewDLPMatches(dlpResult.InformationalMatches, leaf.InformationalMatches)
 					dlpResult.Matches = appendNewDLPMatches(dlpResult.Matches, leaf.Matches)
 					dlpResult.Clean = !scanner.HasEnforcingMatch(dlpResult.Matches)
-					if !scanner.OnlyInformational(leaf.Matches) {
+					if scanner.HasEnforcingMatch(leaf.Matches) {
 						break
 					}
 				}
@@ -422,14 +461,18 @@ func (h *Handler) scanToolCall(
 		if err := ctx.Err(); err != nil {
 			return h.contextErrorResponse(req.Kind, err), h.contextErrorStatus(err)
 		}
-		if len(dlpResult.Matches) > 0 {
-			dlpMatches = dlpResult.Matches
+		if len(dlpResult.Findings()) > 0 {
+			dlpMatches = dlpResult.Findings()
 		}
 
 		injResult = sc.ScanResponse(ctx, scanText)
 		if err := ctx.Err(); err != nil {
 			return h.contextErrorResponse(req.Kind, err), h.contextErrorStatus(err)
 		}
+		if injResult.Failed() {
+			return h.injectionErrorResponse(req.Kind, injResult.Assessment), http.StatusInternalServerError
+		}
+		resp.Assessment = &injResult.Assessment
 		if !injResult.Clean {
 			resp.Decision = DecisionDeny
 		}
@@ -505,13 +548,26 @@ func (h *Handler) contextErrorResponse(kind string, err error) Response {
 		message = "Request canceled by client"
 	}
 
-	return Response{
+	resp := Response{
 		Status:        StatusError,
 		Kind:          kind,
 		ScanID:        generateScanID(),
 		EngineVersion: h.version,
 		Errors:        []APIError{{Code: code, Message: message, Retryable: retryable}},
 	}
+	if kind == KindPromptInjection || kind == KindToolCall {
+		resp.Assessment = &scanner.InjectionAssessment{Checker: scanner.InjectionCheckerBasic, Status: scanner.AssessmentIncomplete}
+	}
+	return resp
+}
+
+// injectionErrorResponse never exposes internal scan errors or calls incomplete
+// assessment a content detection. The delivery decision remains fail-closed.
+func (h *Handler) injectionErrorResponse(kind string, assessment scanner.InjectionAssessment) Response {
+	resp := errorResponse(kind, "assessment_incomplete", "Wording assessment did not complete", false)
+	resp.EngineVersion = h.version
+	resp.Assessment = &assessment
+	return resp
 }
 
 // contextErrorStatus maps context errors to HTTP status codes.
@@ -535,8 +591,8 @@ func urlFindings(result scanner.Result) []Finding {
 }
 
 func dlpFindings(result scanner.TextDLPResult, opts *RequestOptions) []Finding {
-	findings := make([]Finding, 0, len(result.Matches))
-	for _, m := range result.Matches {
+	findings := make([]Finding, 0, len(result.Findings()))
+	for _, m := range result.Findings() {
 		f := Finding{
 			Scanner:  "dlp",
 			RuleID:   "DLP-" + m.PatternName,
@@ -544,7 +600,7 @@ func dlpFindings(result scanner.TextDLPResult, opts *RequestOptions) []Finding {
 			Message:  "Secret-like token detected (" + m.PatternName + ")",
 		}
 		if m.IsInformational() {
-			f.Message = "Informational JSON card run detected (action=warn)"
+			f.Message = "Informational DLP match detected (" + m.PatternName + ", action=warn)"
 		}
 		if opts != nil && opts.IncludeEvidence {
 			encoding := m.Encoded
@@ -688,13 +744,14 @@ func appendNewDLPMatches(existing, incoming []scanner.TextDLPMatch) []scanner.Te
 		name          string
 		encoded       string
 		informational bool
+		nonSecret     bool
 	}
 	seen := make(map[matchKey]struct{}, len(existing)+len(incoming))
 	for _, match := range existing {
-		seen[matchKey{name: match.PatternName, encoded: match.Encoded, informational: match.IsInformational()}] = struct{}{}
+		seen[matchKey{name: match.PatternName, encoded: match.Encoded, informational: match.IsInformational(), nonSecret: match.IsNonSecretEvidence()}] = struct{}{}
 	}
 	for _, match := range incoming {
-		key := matchKey{name: match.PatternName, encoded: match.Encoded, informational: match.IsInformational()}
+		key := matchKey{name: match.PatternName, encoded: match.Encoded, informational: match.IsInformational(), nonSecret: match.IsNonSecretEvidence()}
 		if _, ok := seen[key]; ok {
 			continue
 		}

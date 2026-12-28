@@ -8,9 +8,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
-	"strings"
+	"slices"
 
 	"github.com/luckyPipewrench/pipelock/internal/cliutil"
 	"github.com/luckyPipewrench/pipelock/internal/config"
@@ -58,61 +59,106 @@ type cursorHookPayload struct {
 type hooksJSON struct {
 	Version int                    `json:"version"`
 	Hooks   map[string][]hookEntry `json:"hooks"`
+	raw     map[string]json.RawMessage
 }
 
-// hookEntry represents a single hook script in hooks.json.
-type hookEntry struct {
-	Command string   `json:"command"`
-	Args    []string `json:"args,omitempty"`
-	Timeout int      `json:"timeout,omitempty"`
-}
-
-// legacyHooksJSON represents the pre-v0.3.4 hooks.json format where hooks
-// was a flat array with an "event" field per entry.
-type legacyHooksJSON struct {
-	Hooks []legacyHookEntry `json:"hooks"`
-}
-
-type legacyHookEntry struct {
-	Event   string   `json:"event"`
-	Command string   `json:"command"`
-	Args    []string `json:"args,omitempty"`
-	Timeout int      `json:"timeout"`
-}
-
-// parseHooksJSON parses hooks.json data, supporting both the current v1 format
-// (hooks as a map keyed by event name) and the legacy pre-v0.3.4 format
-// (hooks as a flat array with an "event" field per entry).
-func parseHooksJSON(data []byte) (*hooksJSON, error) {
-	var hooks hooksJSON
-	if err := json.Unmarshal(data, &hooks); err == nil && (hooks.Hooks != nil || hooks.Version > 0) {
-		if hooks.Version == 0 {
-			hooks.Version = 1
-		}
-		if hooks.Hooks == nil {
-			hooks.Hooks = make(map[string][]hookEntry)
-		}
-		return &hooks, nil
+func (h hooksJSON) MarshalJSON() ([]byte, error) {
+	fields := maps.Clone(h.raw)
+	if fields == nil {
+		fields = make(map[string]json.RawMessage)
 	}
+	version, err := json.Marshal(h.Version)
+	if err != nil {
+		return nil, err
+	}
+	hooks, err := json.Marshal(h.Hooks)
+	if err != nil {
+		return nil, err
+	}
+	fields["version"] = version
+	fields["hooks"] = hooks
+	return json.Marshal(fields)
+}
 
-	// Try legacy format (pre-v0.3.4: hooks as array with event field).
-	var legacy legacyHooksJSON
-	if err := json.Unmarshal(data, &legacy); err != nil {
+// hookEntry keeps the original JSON for hooks belonging to the user.
+type hookEntry struct {
+	Type       string   `json:"type,omitempty"`
+	Command    string   `json:"command"`
+	Args       []string `json:"args,omitempty"`
+	Timeout    int      `json:"timeout,omitempty"`
+	FailClosed bool     `json:"failClosed,omitempty"`
+	raw        json.RawMessage
+}
+
+func (h *hookEntry) UnmarshalJSON(data []byte) error {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return err
+	}
+	hookField(fields, "type", &h.Type)
+	hookField(fields, "command", &h.Command)
+	hookField(fields, "args", &h.Args)
+	hookField(fields, "timeout", &h.Timeout)
+	hookField(fields, "failClosed", &h.FailClosed)
+	return h.raw.UnmarshalJSON(data)
+}
+
+func (h hookEntry) MarshalJSON() ([]byte, error) {
+	if h.raw != nil {
+		return h.raw, nil
+	}
+	type entry hookEntry
+	return json.Marshal(entry(h))
+}
+
+// parseHooksJSON accepts the current event map and the pre-v0.3.4 flat array.
+func parseHooksJSON(data []byte) (*hooksJSON, error) {
+	result := &hooksJSON{Version: 1, Hooks: make(map[string][]hookEntry)}
+	if err := json.Unmarshal(data, &result.raw); err != nil {
 		return nil, fmt.Errorf("unrecognized hooks.json format: %w", err)
 	}
-
-	result := &hooksJSON{
-		Version: 1,
-		Hooks:   make(map[string][]hookEntry),
-	}
-	for _, le := range legacy.Hooks {
-		if le.Event != "" {
-			result.Hooks[le.Event] = append(result.Hooks[le.Event], hookEntry{
-				Command: le.Command,
-				Args:    le.Args,
-				Timeout: le.Timeout,
-			})
+	if version, ok := result.raw["version"]; ok {
+		if err := json.Unmarshal(version, &result.Version); err != nil {
+			return nil, fmt.Errorf("parsing hooks.json version: %w", err)
 		}
+		result.Version = max(1, result.Version)
+	}
+
+	raw := result.raw["hooks"]
+	if len(raw) == 0 || string(raw) == "null" {
+		return result, nil
+	}
+	if raw[0] != '[' {
+		if err := json.Unmarshal(raw, &result.Hooks); err != nil {
+			return nil, fmt.Errorf("parsing hooks section: %w", err)
+		}
+		return result, nil
+	}
+
+	var legacy []map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &legacy); err != nil {
+		return nil, fmt.Errorf("parsing legacy hooks: %w", err)
+	}
+	for _, fields := range legacy {
+		var event string
+		if rawEvent, ok := fields["event"]; ok {
+			if err := json.Unmarshal(rawEvent, &event); err != nil {
+				return nil, fmt.Errorf("parsing legacy hook event: %w", err)
+			}
+		}
+		if event == "" {
+			return nil, errors.New("legacy hook has no event")
+		}
+		delete(fields, "event")
+		data, err := json.Marshal(fields)
+		if err != nil {
+			return nil, err
+		}
+		var hook hookEntry
+		if err := json.Unmarshal(data, &hook); err != nil {
+			return nil, fmt.Errorf("parsing legacy hook: %w", err)
+		}
+		result.Hooks[event] = append(result.Hooks[event], hook)
 	}
 	return result, nil
 }
@@ -174,14 +220,17 @@ decision. Diagnostics go to stderr only.`,
 // It guarantees valid JSON on stdout and exit 0 in all paths.
 func runCursorHook(cmd *cobra.Command, configFile string) error {
 	stdout := cmd.OutOrStdout()
+	refusals := hookRefusals{stderr: cmd.ErrOrStderr(), configFile: configFile, client: cursorClientName}
+	refuse := func(reason, agentMessage string, record hookRecord) {
+		writeResponse(stdout, cursorResponse{
+			Permission: decisionDeny, UserMessage: refusals.forPerson(reason, record), AgentMessage: record.forAgent(agentMessage),
+		})
+	}
 
 	// Panic recovery: always produce valid deny JSON.
 	defer func() {
 		if r := recover(); r != nil {
-			writeResponse(stdout, cursorResponse{
-				Permission:  decisionDeny,
-				UserMessage: "pipelock: internal error",
-			})
+			refuse("pipelock: internal error", "", hookRecord{})
 		}
 	}()
 
@@ -189,45 +238,36 @@ func runCursorHook(cmd *cobra.Command, configFile string) error {
 	reader := io.LimitReader(cmd.InOrStdin(), maxStdinBytes+1)
 	data, err := io.ReadAll(reader)
 	if err != nil {
-		writeResponse(stdout, cursorResponse{
-			Permission:  decisionDeny,
-			UserMessage: "pipelock: failed to read stdin",
-		})
+		refuse("pipelock: failed to read stdin", "", refusals.recordInputProblem("the hook input could not be read"))
 		return nil //nolint:nilerr // always exit 0
 	}
 
 	if len(data) > maxStdinBytes {
-		writeResponse(stdout, cursorResponse{
-			Permission:  decisionDeny,
-			UserMessage: "pipelock: input too large",
-		})
+		refuse("pipelock: input too large", "", refusals.recordInputProblem("the hook input was too large"))
 		return nil
 	}
 
 	// Parse the hook payload.
 	var payload cursorHookPayload
 	if err := json.Unmarshal(data, &payload); err != nil {
-		writeResponse(stdout, cursorResponse{
-			Permission:  decisionDeny,
-			UserMessage: "pipelock: invalid JSON input",
-		})
+		refuse("pipelock: invalid JSON input", "", refusals.recordInputProblem("the hook input was not valid JSON"))
 		return nil
 	}
 
 	// Load or build config.
 	cfg, err := loadCursorConfig(configFile)
 	if err != nil {
-		writeResponse(stdout, cursorResponse{
-			Permission:  decisionDeny,
-			UserMessage: "pipelock: config error: " + err.Error(),
-		})
+		refuse("pipelock: config error: "+err.Error(), "", hookRecord{})
 		return nil
 	}
+
+	refusals.logging = cfg.Logging
+	refusals.tool = cursorToolLabel(payload.HookEventName)
 
 	// Merge community rules into config before building scanner.
 	// Keep stdout JSON contract intact; warnings go to stderr.
 	if err := reportBundleLoadResult(cmd.ErrOrStderr(), cfg, rules.MergeIntoConfig(cfg, cliutil.Version)); err != nil {
-		writeResponse(stdout, cursorResponse{Permission: decisionDeny, UserMessage: "pipelock: " + err.Error()})
+		refuse("pipelock: "+err.Error(), "", refusals.recordProblem("an installed rule bundle could not be loaded"))
 		return nil
 	}
 
@@ -235,10 +275,19 @@ func runCursorHook(cmd *cobra.Command, configFile string) error {
 	action := payloadToAction(payload)
 
 	// Build scanner and policy. A shell command is code about to run, so its
-	// scanner treats an environment lookup assignment as code, not a credential.
-	sc, err := scanner.NewWithOptions(cfg, scanner.Options{ToolCommandEnvLookups: action.Kind == decide.EventShellExecution})
+	// scanner treats an environment lookup assignment as code, not a credential,
+	// and lets literal private destinations through the core SSRF floor.
+	// The allowlist is on this scanner only. The loaded config is not copied
+	// or mutated, so other event kinds built from the same file keep the floor.
+	shellEvent := action.Kind == decide.EventShellExecution
+	sc, err := scanner.NewWithOptions(cfg, scanner.Options{
+		ToolCommandEnvLookups: shellEvent,
+		ShellPrivateLiterals:  shellEvent,
+	})
 	if err != nil {
-		return fmt.Errorf("create scanner: %w", err)
+		const problem = "the checks could not start"
+		refuse("pipelock: "+problem, "", refusals.recordProblem(problem))
+		return nil
 	}
 	defer sc.Close()
 	pc := policy.New(cfg.MCPToolPolicy)
@@ -255,15 +304,29 @@ func runCursorHook(cmd *cobra.Command, configFile string) error {
 	decision := decide.Decide(cmd.Context(), cfg, sc, pc, action)
 	logIncompleteCheck(cmd, decision)
 
-	// Map to Cursor response.
-	resp := cursorResponse{
-		Permission:   string(decision.Outcome),
-		UserMessage:  decision.UserMessage,
-		AgentMessage: decision.AgentMessage,
+	if decision.Outcome == decide.Deny {
+		refuse(decision.SafeUserMessage(), decision.AgentMessage, refusals.recordDecision(decision))
+		return nil
 	}
 
-	writeResponse(stdout, resp)
+	writeResponse(stdout, cursorResponse{
+		Permission:   string(decision.Outcome),
+		UserMessage:  decision.SafeUserMessage(),
+		AgentMessage: decision.AgentMessage,
+	})
 	return nil
+}
+
+func cursorToolLabel(event string) string {
+	switch decide.EventKind(event) {
+	case decide.EventShellExecution:
+		return "shell command"
+	case decide.EventMCPExecution:
+		return hookToolMCP
+	case decide.EventReadFile:
+		return "file read"
+	}
+	return hookToolOther
 }
 
 // loadCursorConfig builds a config for the hook. With --config, loads the file
@@ -292,7 +355,7 @@ func loadCursorConfig(configFile string) (*config.Config, error) {
 		cfg.MCPInputScanning.Enabled = true
 		cfg.MCPInputScanning.Action = config.ActionBlock
 
-		// Enable response scanning for injection detection.
+		// Enable response scanning so the operator's own wording rules apply.
 		cfg.ResponseScanning.Enabled = true
 		cfg.ResponseScanning.Action = config.ActionBlock
 	}
@@ -462,6 +525,7 @@ func runCursorInstall(cmd *cobra.Command, global, project, dryRun bool, configFi
 	}
 
 	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Installed pipelock hooks to %s\n", targetPath)
+	_, _ = fmt.Fprint(cmd.OutOrStdout(), hookRoutingNote+hookRecordNote(resolvedConfig.Path, "pipelock cursor install"))
 	return nil
 }
 
@@ -515,20 +579,7 @@ func runCursorRemove(cmd *cobra.Command, global, project, dryRun bool) error {
 		return fmt.Errorf("parsing existing %s: %w", targetPath, err)
 	}
 
-	removed := 0
-	result := &hooksJSON{Version: existing.Version, Hooks: make(map[string][]hookEntry)}
-	if result.Version < 1 {
-		result.Version = 1
-	}
-	for event, entries := range existing.Hooks {
-		for _, h := range entries {
-			if isPipelockHook(h) {
-				removed++
-				continue
-			}
-			result.Hooks[event] = append(result.Hooks[event], h)
-		}
-	}
+	result, removed := removeCursorHooks(existing)
 	if removed == 0 {
 		_, _ = fmt.Fprintf(cmd.OutOrStdout(), "No pipelock hooks found in %s\n", targetPath)
 		return nil
@@ -575,34 +626,17 @@ func buildHookEntries(exe, configFile string) map[string][]hookEntry {
 			command += " --config " + shellQuote(configFile)
 		}
 		result[event] = []hookEntry{{
-			Command: command,
-			Timeout: cursorHookTimeout,
+			Command:    command,
+			Timeout:    cursorHookTimeout,
+			FailClosed: true,
 		}}
 	}
 	return result
 }
 
-// shellQuote wraps a string in single quotes if it contains characters
-// that would be split or interpreted by a POSIX shell. Embedded single
-// quotes are escaped with the '\" idiom.
+// shellQuote renders one argument for the shell that runs a hook command.
 func shellQuote(s string) string {
-	safe := true
-	for _, c := range s {
-		if !isShellSafe(c) {
-			safe = false
-			break
-		}
-	}
-	if safe {
-		return s
-	}
-	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
-}
-
-func isShellSafe(c rune) bool {
-	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-		(c >= '0' && c <= '9') || c == '/' || c == '.' ||
-		c == '_' || c == '-' || c == '+'
+	return cliutil.QuoteCommandArg(s, "linux")
 }
 
 // mergeHooks adds new pipelock entries to existing hooks. If a pipelock
@@ -611,31 +645,28 @@ func isShellSafe(c rune) bool {
 // hooks are preserved. Extra stale pipelock entries for the same event are
 // dropped (deduplication).
 func mergeHooks(existing *hooksJSON, newEntries map[string][]hookEntry) *hooksJSON {
-	// Preserve existing version if higher than 1 (future-proof).
-	version := existing.Version
-	if version < 1 {
-		version = 1
-	}
-	result := &hooksJSON{
-		Version: version,
-		Hooks:   make(map[string][]hookEntry),
-	}
-
-	// Preserve existing non-pipelock hooks per event.
-	for event, entries := range existing.Hooks {
-		for _, h := range entries {
-			if !isPipelockHook(h) {
-				result.Hooks[event] = append(result.Hooks[event], h)
-			}
-		}
-	}
-
-	// Add new pipelock entries (replaces any old pipelock entries).
+	result, _ := removeCursorHooks(existing)
 	for event, entries := range newEntries {
 		result.Hooks[event] = append(result.Hooks[event], entries...)
 	}
-
 	return result
+}
+
+func removeCursorHooks(existing *hooksJSON) (*hooksJSON, int) {
+	result := &hooksJSON{
+		Version: max(1, existing.Version),
+		Hooks:   make(map[string][]hookEntry, len(existing.Hooks)),
+		raw:     existing.raw,
+	}
+	removed := 0
+	for event, entries := range existing.Hooks {
+		kept := slices.DeleteFunc(slices.Clone(entries), isPipelockHook)
+		removed += len(entries) - len(kept)
+		if len(entries) == 0 || len(kept) != 0 {
+			result.Hooks[event] = kept
+		}
+	}
+	return result, removed
 }
 
 // isPipelockHook returns true if a hook entry is a pipelock cursor hook.
@@ -644,7 +675,7 @@ func mergeHooks(existing *hooksJSON, newEntries map[string][]hookEntry) *hooksJS
 // unrelated user hook that merely contains "cursor hook" mid-command is never
 // clobbered on install or remove.
 func isPipelockHook(h hookEntry) bool {
-	return isGeneratedPipelockHookCommand(h.Command, "cursor")
+	return (h.Type == "" || h.Type == "command") && isGeneratedPipelockHookCommand(h.Command, "cursor")
 }
 
 func cursorHooksDir(project bool) (string, error) {
@@ -662,27 +693,5 @@ func writeCursorHooksFile(targetDir, targetPath string, output []byte) error {
 	if err := os.MkdirAll(targetDir, 0o750); err != nil {
 		return fmt.Errorf("creating directory %s: %w", targetDir, err)
 	}
-	tmpFile, err := os.CreateTemp(targetDir, "hooks-*.json.tmp")
-	if err != nil {
-		return fmt.Errorf("creating temp file: %w", err)
-	}
-	tmpPath := tmpFile.Name()
-	if _, err := tmpFile.Write(output); err != nil {
-		_ = tmpFile.Close()
-		_ = os.Remove(tmpPath)
-		return fmt.Errorf("writing temp file: %w", err)
-	}
-	if err := tmpFile.Close(); err != nil {
-		_ = os.Remove(tmpPath)
-		return fmt.Errorf("closing temp file: %w", err)
-	}
-	if err := os.Chmod(tmpPath, 0o600); err != nil {
-		_ = os.Remove(tmpPath)
-		return fmt.Errorf("setting permissions: %w", err)
-	}
-	if err := os.Rename(tmpPath, targetPath); err != nil {
-		_ = os.Remove(tmpPath)
-		return fmt.Errorf("renaming temp file to %s: %w", targetPath, err)
-	}
-	return nil
+	return vscodeAtomicWrite(targetPath, output, targetDir)
 }

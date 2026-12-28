@@ -6,10 +6,14 @@ package scanner
 import (
 	"context"
 	"fmt"
+	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 
+	"github.com/google/uuid"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 )
 
 func benchConfig() *config.Config {
@@ -22,13 +26,55 @@ func benchConfig() *config.Config {
 }
 
 func benchResponseConfig() *config.Config {
-	cfg := benchConfig()
+	cfg := configtest.EnableBuiltInLanguageRules(benchConfig())
 	cfg.ResponseScanning.Enabled = true
 	cfg.ResponseScanning.Action = "warn"
 	return cfg
 }
 
 // --- URL scanning benchmarks ---
+
+// BenchmarkScan_ForwardDistinctParallel exercises a shared scanner with the
+// distinct destinations used by the concurrent forward-proxy receipt load.
+func BenchmarkScan_ForwardDistinctParallel(b *testing.B) {
+	s := MustNew(benchConfig())
+	b.Cleanup(s.Close)
+	credential := "ghp_" + strings.Repeat("A", 36)
+	if result := s.Scan(context.Background(), "http://r000001.load.example:41234/?wk="+credential); result.Allowed || result.Scanner != ScannerCoreDLP {
+		b.Fatalf("credential fixture did not reach core DLP: %+v", result)
+	}
+	var sequence atomic.Uint64
+	b.SetParallelism((128 + runtime.GOMAXPROCS(0) - 1) / runtime.GOMAXPROCS(0))
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			n := sequence.Add(1)
+			token := fmt.Sprintf("value%016d", n)
+			if n%20 == 0 {
+				token = credential
+			}
+			target := fmt.Sprintf("http://r%06d.load.example:41234/?wk=%s", n, token)
+			s.Scan(context.Background(), target)
+		}
+	})
+}
+
+// BenchmarkScanText_ForwardDistinctParallel covers receipt content inspection,
+// which also scans destination strings through the shared scanner.
+func BenchmarkScanText_ForwardDistinctParallel(b *testing.B) {
+	s := MustNew(benchConfig())
+	b.Cleanup(s.Close)
+	var sequence atomic.Uint64
+	b.SetParallelism((128 + runtime.GOMAXPROCS(0) - 1) / runtime.GOMAXPROCS(0))
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			n := sequence.Add(1)
+			target := fmt.Sprintf("http://r%06d.load.example:41234/ok?wk=s1-r0123456789abcdef-m%06d", n, n)
+			s.ScanTextForDLPQuiet(context.Background(), target)
+		}
+	})
+}
 
 func BenchmarkScan_AllowedURL(b *testing.B) {
 	s := MustNew(benchConfig())
@@ -79,10 +125,17 @@ func BenchmarkScan_BlockedByEntropy(b *testing.B) {
 }
 
 func BenchmarkScan_BlockedByURLLength(b *testing.B) {
-	s := MustNew(benchConfig())
+	cfg := benchConfig()
+	s := MustNew(cfg)
 	b.Cleanup(s.Close)
 
-	target := "https://example.com/" + strings.Repeat("a", 2100)
+	const prefix = "https://example.com/"
+	target := prefix + strings.Repeat("a", cfg.FetchProxy.Monitoring.MaxURLLength+1-len(prefix))
+	result := s.Scan(context.Background(), target)
+	wantReason := fmt.Sprintf("URL length %d exceeds maximum %d", len(target), cfg.FetchProxy.Monitoring.MaxURLLength)
+	if result.Allowed || result.Scanner != ScannerLength || result.Reason != wantReason {
+		b.Fatalf("fixture did not exercise URL length refusal: %+v", result)
+	}
 	b.ResetTimer()
 	for b.Loop() {
 		s.Scan(context.Background(), target)
@@ -368,6 +421,52 @@ func BenchmarkMatchDomain(b *testing.B) {
 // match. This is the cost profile that matters for legitimate traffic when
 // the subsequence-combination search size is changed.
 func BenchmarkScan_ManyQueryParamsAllowed(b *testing.B) {
+	benchmarkManyQueryParams(b, func(i int) string { return fmt.Sprintf("value%d-token", i) })
+}
+
+// BenchmarkScan_OrdinaryMix is the varied forward-proxy URL mix: a short
+// path, a long path, many query parameters, percent-encoding, a versioned
+// filename, and UUIDs. Every URL must stay allowed; this bench is a speed
+// measurement, not a detection fixture.
+func BenchmarkScan_OrdinaryMix(b *testing.B) {
+	s := MustNew(benchConfig())
+	b.Cleanup(s.Close)
+	var query strings.Builder
+	for i := range 12 {
+		if i > 0 {
+			query.WriteByte('&')
+		}
+		fmt.Fprintf(&query, "field%d=value%d-token", i, i)
+	}
+	urls := []string{
+		"https://example.com/ok",
+		"https://cdn.example.com/assets/v1/" + strings.Repeat("segment/", 24) + "app-1.2.3.min.js",
+		"https://api.example.com/search?" + query.String(),
+		"https://example.com/a%2Fb%2Fc?q=hello%20world&x=%252Fnext",
+		"https://example.com/pkg/lib-1.2.3.tgz",
+		"https://example.com/items/6ba7b810-9dad-11d1-80b4-00c04fd430c8?id=6ba7b811-9dad-11d1-80b4-00c04fd430c8",
+	}
+	for _, target := range urls {
+		if result := s.Scan(context.Background(), target); !result.Allowed {
+			b.Fatalf("mix URL was refused: %s (%s)", target, result.Reason)
+		}
+	}
+	b.ResetTimer()
+	var n int
+	for b.Loop() {
+		s.Scan(context.Background(), urls[n%len(urls)])
+		n++
+	}
+}
+
+func BenchmarkScan_ManyUUIDQueryParamsAllowed(b *testing.B) {
+	benchmarkManyQueryParams(b, func(i int) string {
+		return uuid.NewSHA1(uuid.NameSpaceURL, fmt.Appendf(nil, "field-%d", i)).String()
+	})
+}
+
+func benchmarkManyQueryParams(b *testing.B, value func(int) string) {
+	b.Helper()
 	s := MustNew(benchConfig())
 	b.Cleanup(s.Close)
 
@@ -376,11 +475,13 @@ func BenchmarkScan_ManyQueryParamsAllowed(b *testing.B) {
 		if i > 0 {
 			q.WriteByte('&')
 		}
-		fmt.Fprintf(&q, "field%d=value%d-token", i, i)
+		fmt.Fprintf(&q, "field%d=%s", i, value(i))
 	}
 	target := "https://example.com/api?" + q.String()
 	b.ResetTimer()
 	for b.Loop() {
-		s.Scan(context.Background(), target)
+		if result := s.Scan(context.Background(), target); !result.Allowed {
+			b.Fatalf("benchmark URL was refused: %s", result.Reason)
+		}
 	}
 }

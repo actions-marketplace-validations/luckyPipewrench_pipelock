@@ -5,6 +5,8 @@ package proxy
 
 import (
 	"bytes"
+	"compress/gzip"
+	"compress/zlib"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -43,9 +45,9 @@ func TestIssuerIDBlockObservation(t *testing.T) {
 	p := &Proxy{metrics: metrics.New(), logger: logger}
 	s := p.newObservedIssuerQueryStore()
 	origin, _ := url.Parse("https://api.vendor.example/items")
-	s.taintSentLocked("first")
-	s.taintSentLocked("first")
-	s.taintSentLocked("second")
+	s.freezeIDCallerLocked("first")
+	s.freezeIDCallerLocked("first")
+	s.freezeIDCallerLocked("second")
 	response := httptest.NewRecorder()
 	p.metrics.PrometheusHandler().ServeHTTP(response, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/metrics", nil))
 	if !strings.Contains(response.Body.String(), `pipelock_issuer_id_blocks_total{scope="session"} 2`) {
@@ -54,7 +56,7 @@ func TestIssuerIDBlockObservation(t *testing.T) {
 	if strings.Count(logs.String(), "anomaly detected") != 1 || strings.Contains(logs.String(), origin.Host) || strings.Contains(logs.String(), "first") {
 		t.Fatalf("expected one coalesced warning without identities or hosts, got %s", logs.String())
 	}
-	if !strings.Contains(logs.String(), "restart or disable and re-enable") {
+	if !strings.Contains(logs.String(), "only a restart resets history") {
 		t.Fatal("warning omitted recovery guidance")
 	}
 	fresh := p.newObservedIssuerQueryStore()
@@ -63,7 +65,7 @@ func TestIssuerIDBlockObservation(t *testing.T) {
 		t.Fatal("fresh store retained uncertainty or log coalescing")
 	}
 	plain := (&Proxy{}).newObservedIssuerQueryStore()
-	plain.taintSentLocked("first")
+	plain.freezeIDCallerLocked("first")
 }
 
 func (h *webPlatformHarness) send(upstream *httptest.Server, method, path, agent, contentType, body string) int {
@@ -381,12 +383,11 @@ func TestIssuerServerIDAddressing(t *testing.T) {
 			}
 		})
 	}
-	// Issuance accepts only bare IDs, even though lookup understands the
-	// addressing delimiter. A server returning a colon-bearing string cannot
-	// mint the bare value or its colon-addressed spelling.
+	// A literal colon is a pchar too. Returning a colon-bearing ID issues that
+	// exact value, never the different value with its final colon removed.
 	s.mintServerID("owner", origin, serverIDOther+":", now)
-	if s.serverIDIssued("owner", origin, serverIDOther+":") {
-		t.Fatal("mint accepted a delimiter as part of the ID")
+	if !s.serverIDIssued("owner", origin, serverIDOther+":") || s.serverIDIssued("owner", origin, serverIDOther) {
+		t.Fatal("literal colon ID changed identity")
 	}
 	for i := range issuerCookieMaxEntries {
 		s.mintServerID("owner", origin, fmt.Sprintf("object-identifier-%016d", i), now)
@@ -405,7 +406,7 @@ func TestIssuerServerIDHistoryRequired(t *testing.T) {
 	t.Run("mint requires recorded send", func(t *testing.T) {
 		s := newTestServerIDStore(t)
 		s.mintServerID("owner", origin, serverIDListed, now)
-		if len(s.ids) != 0 || len(s.sent) != 0 {
+		if len(s.ids) != 0 || len(s.history) != 0 {
 			t.Fatal("missing send history created ID authority or a history bucket")
 		}
 		s.recordSent("owner", origin, nil, nil, true, now)
@@ -423,7 +424,7 @@ func TestIssuerServerIDHistoryRequired(t *testing.T) {
 				t.Fatal("lookup admitted an unissued ID")
 			}
 		}
-		if len(s.sent) != 0 || len(s.sentUnreadable) != 0 || s.idCapacityReported || observations != 0 {
+		if len(s.history) != 0 || s.idCapacityReported || observations != 0 {
 			t.Fatal("read-only lookups changed history or capacity observations")
 		}
 		s.recordSent("peer", origin, nil, nil, true, now)
@@ -432,15 +433,16 @@ func TestIssuerServerIDHistoryRequired(t *testing.T) {
 			t.Fatal("lookups prevented a later real caller from learning an ID")
 		}
 	})
-	t.Run("orphaned IDs cannot restore history", func(t *testing.T) {
+	t.Run("exact proofs cannot restore learning history", func(t *testing.T) {
 		s := newTestServerIDStore(t)
 		s.recordSent("owner", origin, nil, nil, true, now)
 		s.mintServerID("owner", origin, serverIDListed, now)
 		if !s.serverIDIssued("owner", origin, serverIDListed) {
 			t.Fatal("positive control: recorded response ID unavailable")
 		}
-		delete(s.sent, "owner")
-		if s.serverIDIssued("owner", origin, serverIDListed) || len(s.sent) != 0 {
+		delete(s.history, "owner")
+		s.mintServerID("owner", origin, serverIDOther, now)
+		if !s.serverIDIssued("owner", origin, serverIDListed) || s.serverIDIssued("owner", origin, serverIDOther) || len(s.history) != 0 {
 			t.Fatal("orphaned ID restored missing history")
 		}
 	})
@@ -459,7 +461,7 @@ func TestIssuerServerIDStore(t *testing.T) {
 		}
 	})
 
-	t.Run("an unread body revokes ids minted before it", func(t *testing.T) {
+	t.Run("an unread body preserves ids minted before it", func(t *testing.T) {
 		s := newTestServerIDStore(t)
 		s.recordSent("a", origin, nil, nil, true, now)
 		s.mintServerID("a", origin, serverIDListed, now)
@@ -467,8 +469,8 @@ func TestIssuerServerIDStore(t *testing.T) {
 			t.Fatal("positive control: id not minted")
 		}
 		s.recordSent("a", origin, nil, nil, false, now)
-		if s.serverIDIssued("a", origin, serverIDListed) {
-			t.Fatal("id survived an unread body")
+		if !s.serverIDIssued("a", origin, serverIDListed) {
+			t.Fatal("known id lost after unread body")
 		}
 	})
 
@@ -502,6 +504,7 @@ func TestIssuerServerIDStore(t *testing.T) {
 		s := newTestServerIDStore(t)
 		other, _ := url.Parse("https://other.vendor.example/upload")
 		s.recordSent("a", other, nil, []byte(agentBlob), true, now)
+		s.recordSent("a", origin, nil, nil, true, now)
 		s.mintServerID("a", origin, agentBlob, now)
 		if !s.serverIDIssued("a", origin, agentBlob) {
 			t.Fatal("a value sent to a different origin blocked minting on this one")
@@ -532,13 +535,13 @@ func TestIssuerServerIDStore(t *testing.T) {
 		s.recordSent("existing", origin, nil, nil, true, now)
 		s.mintServerID("existing", origin, serverIDListed, now)
 		for i := 1; i < issuerUnreadableMaxSessions; i++ {
-			s.taintSentLocked(fmt.Sprintf("tainted-%d", i))
+			s.freezeIDCallerLocked(fmt.Sprintf("tainted-%d", i))
 		}
 		var events []string
 		s.observeIDBlock = func(scope string, log bool) { events = append(events, fmt.Sprintf("%s:%t", scope, log)) }
-		s.taintSentLocked("one-more")
+		s.freezeIDCallerLocked("one-more")
 		s.mintServerID("newcomer", origin, serverIDOther, now)
-		if s.serverIDIssued("newcomer", origin, serverIDOther) || len(s.sent) != issuerUnreadableMaxSessions {
+		if s.serverIDIssued("newcomer", origin, serverIDOther) || len(s.history) != issuerUnreadableMaxSessions {
 			t.Fatal("new bucket admitted past capacity")
 		}
 		if !s.serverIDIssued("existing", origin, serverIDListed) {
@@ -609,9 +612,9 @@ func TestIssuerServerIDStore(t *testing.T) {
 		if !s.serverIDIssued("a", origin, serverIDListed) {
 			t.Fatal("positive control: HTTPS origin did not mint an ID")
 		}
-		issued := len(s.ids["a"])
+		issued := s.idCount("a")
 		s.mintServerID("a", plain, serverIDOther, now)
-		if len(s.ids["a"]) != issued {
+		if s.idCount("a") != issued {
 			t.Fatal("plain http changed issued ID evidence")
 		}
 		if s.serverIDIssued("a", plain, serverIDListed) {
@@ -680,8 +683,117 @@ func TestIssuerServerIDUnmediatedSends(t *testing.T) {
 			t.Fatal("positive control: id not minted")
 		}
 		h.p.taintIssuerSessionForStream(h.cfg, agent, "127.0.0.1", envelope.ActorAuthBound, origin)
-		if store.serverIDIssued(session, origin, serverIDListed) {
-			t.Fatal("an id survived a websocket handshake")
+		if !store.serverIDIssued(session, origin, serverIDListed) {
+			t.Fatal("known id lost after websocket handshake")
 		}
 	})
+}
+
+// A gzip or deflate body is what the origin application reads. History has to
+// record that plaintext. Recording only the compressed bytes lets the origin
+// echo an identifier the session already sent, and path entropy then treats
+// the echo as server-issued.
+func TestIssuerHistorySeesPlaintextInsideCompressedRequest(t *testing.T) {
+	origin, err := url.Parse("https://api.vendor.example/v1/filters")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const agent = "mail-agent"
+	now := time.Now()
+	// Default compression of a short literal stores it unchanged. A repeated
+	// prefix is long enough that the default compressor stops storing the
+	// identifier as a contiguous byte string, which is what ordinary clients
+	// send.
+	plain := append(bytes.Repeat([]byte("note "), 40), []byte(agentBlob)...)
+	gzipBody := gzipIssuerBody(t, plain)
+	deflateBody := zlibIssuerBody(t, plain)
+	if bytes.Contains(gzipBody, []byte(agentBlob)) || bytes.Contains(deflateBody, []byte(agentBlob)) {
+		t.Fatal("fixture left the identifier visible in the compressed bytes")
+	}
+
+	type call struct {
+		name      string
+		encoding  string
+		body      []byte
+		intercept bool
+		// otherIDMinted is false when the coding cannot be decoded: learning
+		// stops, so an identifier that was not in the body cannot mint either.
+		otherIDMinted bool
+		// decodeLimit overrides the store's decoded-size limit when set.
+		decodeLimit int
+	}
+	corrupt := append([]byte(nil), gzipBody...)
+	corrupt[len(corrupt)-1] ^= 0xff
+	cases := []call{
+		{name: "identity", body: []byte(agentBlob), otherIDMinted: true},
+		{name: "gzip forward", encoding: "gzip", body: gzipBody, otherIDMinted: true},
+		{name: "x-gzip forward", encoding: "x-gzip", body: gzipBody, otherIDMinted: true},
+		{name: "deflate forward", encoding: "deflate", body: deflateBody, otherIDMinted: true},
+		{name: "gzip intercept", encoding: "gzip", body: gzipBody, intercept: true, otherIDMinted: true},
+		{name: "unsupported coding", encoding: "br", body: []byte("notes"), otherIDMinted: false},
+		{name: "truncated gzip", encoding: "gzip", body: gzipBody[:len(gzipBody)-6], otherIDMinted: false},
+		{name: "corrupt gzip checksum", encoding: "gzip", body: corrupt, otherIDMinted: false},
+		{name: "bytes after gzip", encoding: "gzip", body: append(append([]byte(nil), gzipBody...), "tail"...), otherIDMinted: false},
+		{name: "second gzip member", encoding: "gzip", body: append(append([]byte(nil), gzipBody...), gzipIssuerBody(t, []byte("more"))...), otherIDMinted: false},
+		{name: "bytes after deflate", encoding: "deflate", body: append(append([]byte(nil), deflateBody...), "tail"...), otherIDMinted: false},
+		{name: "decoded size over the limit", encoding: "gzip", body: gzipBody, decodeLimit: 16, otherIDMinted: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newWebPlatformHarness(t)
+			store := h.p.issuerStoreForUnmediatedSend()
+			if store == nil {
+				t.Fatal("issuer store not running")
+			}
+			if tc.decodeLimit > 0 {
+				store.bodyDecodeLimit = func() int { return tc.decodeLimit }
+			}
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "https://api.vendor.example/notes", bytes.NewReader(tc.body))
+			if tc.encoding != "" {
+				req.Header.Set("Content-Encoding", tc.encoding)
+			}
+			if tc.intercept {
+				recordIssuerRequestSent(&InterceptContext{
+					Proxy: h.p, Config: h.cfg, Agent: agent, ClientIP: "127.0.0.1", ActorAuth: envelope.ActorAuthBound,
+				}, req, tc.body)
+			} else {
+				h.p.recordIssuerForwardSent(h.cfg, agent, "127.0.0.1", envelope.ActorAuthBound, req, append([]byte(nil), tc.body...))
+			}
+			session := sessionKeyFor(h.cfg, agent, "127.0.0.1", envelope.ActorAuthBound)
+			store.mintServerID(session, origin, agentBlob, now)
+			if store.serverIDIssued(session, origin, agentBlob) {
+				t.Fatal("identifier carried to the origin was minted")
+			}
+			store.mintServerID(session, origin, serverIDListed, now)
+			if got := store.serverIDIssued(session, origin, serverIDListed); got != tc.otherIDMinted {
+				t.Fatalf("unrelated id minted=%v, want %v", got, tc.otherIDMinted)
+			}
+		})
+	}
+}
+
+func gzipIssuerBody(t *testing.T, plain []byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	w := gzip.NewWriter(&buf)
+	if _, err := w.Write(plain); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func zlibIssuerBody(t *testing.T, plain []byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	w := zlib.NewWriter(&buf)
+	if _, err := w.Write(plain); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
 }

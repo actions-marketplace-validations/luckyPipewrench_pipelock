@@ -20,6 +20,7 @@ import (
 
 	"github.com/luckyPipewrench/pipelock/enterprise/conductor/controlplane"
 	"github.com/luckyPipewrench/pipelock/internal/contract"
+	"github.com/luckyPipewrench/pipelock/internal/jsonscan"
 )
 
 const maxResponseBytes = 64 * 1024
@@ -96,12 +97,16 @@ func (c *Client) Enroll(ctx context.Context, reqBody Request) (Response, error) 
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
 		msg := fmt.Sprintf("enrollmentclient: enroll status=%d body=%s", resp.StatusCode, snippet(respBody, reqBody.Token))
 		if resp.StatusCode == http.StatusConflict {
-			msg += "; to re-enroll, first remove the existing enrollment: pipelock conductor follower remove --org-id <org> --fleet-id <fleet> --instance-id <instance> --environment <env>, then mint a new enrollment token and re-enroll"
+			msg += ". Ask an operator to check the identity and audit key ID with pipelock conductor fleet status --json before changing an enrollment." +
+				" Use pipelock conductor follower remove only for an authorized replacement. Removal stops trust in the enrolled signer."
 		}
 		return Response{}, errors.New(msg)
 	}
 	var out Response
 	if _, err := contract.ParseJSONStrict(respBody); err != nil {
+		return Response{}, fmt.Errorf("enrollmentclient: decode enroll response: %w", err)
+	}
+	if err := jsonscan.RejectDuplicateFieldsInValidatedJSON(respBody, &out); err != nil {
 		return Response{}, fmt.Errorf("enrollmentclient: decode enroll response: %w", err)
 	}
 	decoder := json.NewDecoder(bytes.NewReader(respBody))

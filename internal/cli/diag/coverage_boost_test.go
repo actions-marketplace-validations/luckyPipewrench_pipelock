@@ -71,6 +71,9 @@ func TestCheckCmd_WithConfig(t *testing.T) {
 	}
 
 	output := buf.String()
+	if want := fmt.Sprintf("Max URL length: %d bytes", config.Defaults().FetchProxy.Monitoring.MaxURLLength); !strings.Contains(output, want) {
+		t.Errorf("expected byte unit %q, got: %s", want, output)
+	}
 	if !strings.Contains(output, "Config validation: OK") {
 		t.Errorf("expected OK message, got: %s", output)
 	}
@@ -88,6 +91,29 @@ func TestCheckCmd_BadConfig(t *testing.T) {
 	err := root.Execute()
 	if err == nil {
 		t.Fatal("expected error for bad config")
+	}
+}
+
+func TestCheckCmdRejectsRetiredInjectionMaps(t *testing.T) {
+	for _, key := range []string{"checkers", "surfaces"} {
+		t.Run(key, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "pipelock.yaml")
+			yaml := "prompt_injection_detection: {" + key + ": {}}"
+			if err := os.WriteFile(path, []byte(yaml), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			cmd := CheckCmd()
+			cmd.SetArgs([]string{"--config", path})
+			err := cmd.Execute()
+			if err == nil {
+				t.Fatal("check accepted a retired config map")
+			}
+			for _, part := range []string{"prompt_injection_detection." + key, "prompt_injection_detection.enabled", "prompt_injection_detection.action"} {
+				if !strings.Contains(err.Error(), part) {
+					t.Errorf("diagnostic %q omits %q", err, part)
+				}
+			}
+		})
 	}
 }
 
